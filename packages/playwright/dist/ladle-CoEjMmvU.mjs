@@ -21,7 +21,17 @@ const LIMITS = {
 	maxShards: 64,
 	maxAncestors: 200,
 	/** A build that has not finalized by then expires. */
-	finalizeDeadlineMs: 216e5
+	finalizeDeadlineMs: 216e5,
+	/**
+	* A build still diffing this long after it finalized completes anyway: pairs not compared by
+	* then are errors, which ask for review. The diff consumer's worst case is about 25 minutes:
+	* a 25-pair message splits on each second attempt (25, 13, 7, 4, 2, 1: five failed attempts and
+	* five 30 s retry delays), the one pair is tried six times (max_retries 5, five 30 s delays),
+	* and the dead-letter consumer tries six more times (five 30 s delays): 17 attempts of at most a
+	* minute (the 60 s CPU limit) plus 7.5 minutes of delays. An hour more than doubles that, and
+	* also catches a message dropped unparsed or a dead letter that couldn't be recorded.
+	*/
+	diffDeadlineMs: 36e5
 };
 // ../shared/src/schemas.ts
 const Sha256Schema = z.string().regex(/^[0-9a-f]{64}$/, "must be a lowercase hex SHA-256");
