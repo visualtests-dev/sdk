@@ -3763,15 +3763,11 @@ const PR_REF = /^refs\/pull\/(\d+)\//;
 * commit, which its check run is posted on, comes from the event file.
 */
 async function gitContext(run, env, readText) {
-	const commit = await run("git", ["rev-parse", "HEAD"]);
+	const git = (...args) => run("git", [...trustWorkspace(env), ...args]);
+	const commit = await git("rev-parse", "HEAD");
 	let ancestors = [];
 	try {
-		ancestors = (await run("git", [
-			"rev-list",
-			"--first-parent",
-			"--max-count=200",
-			"HEAD^1"
-		])).split("\n").filter(Boolean);
+		ancestors = (await git("rev-list", "--first-parent", "--max-count=200", "HEAD^1")).split("\n").filter(Boolean);
 	} catch {}
 	const prMatch = env.GITHUB_REF?.match(PR_REF);
 	if (env.GITHUB_EVENT_NAME?.startsWith("pull_request") && prMatch && env.GITHUB_HEAD_REF) return {
@@ -3784,13 +3780,18 @@ async function gitContext(run, env, readText) {
 	};
 	return {
 		commit,
-		branch: env.GITHUB_REF_NAME || await run("git", [
-			"rev-parse",
-			"--abbrev-ref",
-			"HEAD"
-		]),
+		branch: env.GITHUB_REF_NAME || await git("rev-parse", "--abbrev-ref", "HEAD"),
 		ancestors
 	};
+}
+/**
+* In GitHub Actions, trust the job's own checkout for these read-only commands. A job in a
+* container (Playwright's image, say) runs as a different user than the one that owns the
+* checkout, and git then refuses the repository as "dubious ownership". `-c safe.directory` counts
+* only for this command and only for the workspace; the user's git config is left alone.
+*/
+function trustWorkspace(env) {
+	return env.GITHUB_ACTIONS === "true" && env.GITHUB_WORKSPACE ? ["-c", `safe.directory=${env.GITHUB_WORKSPACE}`] : [];
 }
 /**
 * On a `pull_request*` run, the pull request's number and head commit from the event payload at
