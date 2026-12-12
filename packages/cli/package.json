@@ -1,0 +1,27 @@
+{
+	"name": "@visualtests/cli",
+	"version": "0.0.0-gd5941f75ce32",
+	"description": "Upload screenshots to visualtests from CI: the `visualtests` command.",
+	"license": "MIT",
+	"homepage": "https://github.com/visualtests-dev/sdk/tree/main/packages/cli#readme",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/visualtests-dev/sdk.git",
+		"directory": "packages/cli"
+	},
+	"type": "module",
+	"engines": {
+		"node": ">=22"
+	},
+	"bin": {
+		"visualtests": "./bin/visualtests.js"
+	},
+	"files": [
+		"bin",
+		"dist"
+	],
+	"dependencies": {
+		"@modelcontextprotocol/server": "2.4.0",
+		"zod": "4.6.7"
+	}
+}
