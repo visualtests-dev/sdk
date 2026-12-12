@@ -1248,7 +1248,11 @@ const endpoints = {
 		body: WebhookPayloadSchema,
 		response: WebhookReceiptSchema,
 		status: [202],
-		errors: ["bad_webhook_signature", "github_unavailable"]
+		errors: [
+			"bad_webhook_signature",
+			"webhook_too_large",
+			"github_unavailable"
+		]
 	},
 	"github.installations.get": {
 		id: "github.installations.get",
