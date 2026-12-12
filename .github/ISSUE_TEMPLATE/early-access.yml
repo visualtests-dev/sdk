@@ -1,0 +1,42 @@
+name: Request early access
+description: Ask to enrol your organization's repositories in visualtests.
+title: "Early access: "
+labels: ["early-access"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        visualtests is in early access: we enrol organizations one at a time and reply on this issue.
+        This issue is public, so don't paste tokens, secrets or anything private.
+  - type: input
+    id: owner
+    attributes:
+      label: GitHub organization or user
+      description: The account that owns the repositories, as in github.com/<account>.
+      placeholder: acme
+    validations:
+      required: true
+  - type: textarea
+    id: repositories
+    attributes:
+      label: Repositories to enrol
+      description: One per line. You can add more later.
+      placeholder: |
+        acme/web
+        acme/design-system
+  - type: dropdown
+    id: testing
+    attributes:
+      label: What you test with
+      options:
+        - Playwright tests
+        - Ladle stories
+        - Both
+        - Other
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Optional. Roughly how many screenshots a build, your CI, anything we should know.
+    validations:
+      required: false

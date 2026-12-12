@@ -3639,7 +3639,8 @@ var ApiClient = class {
 			...options.headers,
 			...accessHeaders(this.access)
 		};
-		if (this.token) headers.authorization = `Bearer ${this.token}`;
+		const token = typeof this.token === "function" ? await this.token() : this.token;
+		if (token) headers.authorization = `Bearer ${token}`;
 		let body = options.body;
 		if (options.json !== void 0) {
 			headers["content-type"] = "application/json";
@@ -3892,6 +3893,45 @@ function formatGitHubLog(log, api, color) {
 	lines.push(`Rendered the way GitHub shows it: ${api.replace(/\/+$/, "")}/v1/dev/github/preview`);
 	return lines.join("\n");
 }
+// src/oidc.ts
+/** The audience the service accepts (`OIDC_AUDIENCE` in the service's wrangler.jsonc). */
+const OIDC_AUDIENCE = "visualtests";
+/** A token is renewed this long before its `exp`, so none lapses while a request is in flight. */
+const RENEW_BEFORE_MS = 6e4;
+/**
+* A token source for the job's OIDC token, or undefined outside a job that may request one.
+* GitHub's tokens last minutes and an upload that waits for its result can outlast one, so the
+* token is fetched on the first request and again once it's near its expiry, not once up front.
+*/
+function githubOidcToken(env, fetch, now = Date.now) {
+	const url = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+	const bearer = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+	if (!url || !bearer) return void 0;
+	let cached;
+	return async () => {
+		if (cached && now() < cached.expires - RENEW_BEFORE_MS) return cached.token;
+		const request = new URL(url);
+		request.searchParams.set("audience", OIDC_AUDIENCE);
+		const response = await fetch(request, { headers: { authorization: `bearer ${bearer}` } });
+		if (!response.ok) throw new Error(`GitHub refused an OIDC token (${response.status}); the job needs \`permissions: id-token: write\``);
+		const { value } = await response.json();
+		if (typeof value !== "string" || !value) throw new Error("GitHub's OIDC token response has no token");
+		cached = {
+			token: value,
+			expires: expiresAt(value)
+		};
+		return value;
+	};
+}
+/** A JWT's `exp` in milliseconds, or 0 when it can't be read: such a token is fetched afresh each time. */
+function expiresAt(jwt) {
+	try {
+		const payload = JSON.parse(atob((jwt.split(".")[1] ?? "").replace(/-/g, "+").replace(/_/g, "/")));
+		return typeof payload.exp === "number" ? payload.exp * 1e3 : 0;
+	} catch {
+		return 0;
+	}
+}
 // src/upload.ts
 /** Statuses after which a build no longer changes on its own. */
 const SETTLED = /* @__PURE__ */ new Set([
@@ -4097,7 +4137,6 @@ function formatSeedReport(report, elapsedMs) {
 	}
 	return lines.join("\n");
 }
-// src/cli.ts
 const USAGE = `Usage:
   visualtests upload <dir> --suite <name> [options]
   visualtests demo [--api <url>] [--token <token>]
@@ -4108,8 +4147,9 @@ const USAGE = `Usage:
 
 Upload options:
   --suite <name>         the suite these screenshots belong to (required)
-  --api <url>            service URL (default $VISUALTESTS_API, else http://localhost:8787)
-  --token <token>        API token or OIDC token (default $VISUALTESTS_TOKEN)
+  --api <url>            service URL (default $VISUALTESTS_API, else https://api.visualtests.dev)
+  --token <token>        API token or OIDC token (default $VISUALTESTS_TOKEN, else, in GitHub
+                         Actions with \`permissions: id-token: write\`, the job's OIDC token)
                          Behind Cloudflare Access (staging), also set VISUALTESTS_ACCESS_CLIENT_ID
                          and VISUALTESTS_ACCESS_CLIENT_SECRET to a service token
   --commit <sha>         rendered commit (default: git rev-parse HEAD)
@@ -4127,7 +4167,8 @@ Upload options:
   --fail-on-changes      exit 1 when the build needs review
 
   demo                   uploads a synthetic baseline on main, then a pull request that
-                         changes one screenshot, against a local service
+                         changes one screenshot, against a local service; it and the dev
+                         commands default to $VISUALTESTS_API, else http://localhost:8787
 
   dev seed               loads the demo dataset (two organizations, three repositories,
                          every build status) into a local service and prints each
@@ -4165,11 +4206,12 @@ async function runCli(argv, deps) {
 		deps.out(USAGE);
 		return values.help ? 0 : 2;
 	}
-	const token = values.token ?? deps.env.VISUALTESTS_TOKEN;
-	const api = values.api ?? deps.env.VISUALTESTS_API ?? "http://localhost:8787";
+	const local = command === "dev" || command === "demo";
+	const api = values.api ?? deps.env.VISUALTESTS_API ?? (local ? "http://localhost:8787" : "https://api.visualtests.dev");
 	if (command === "dev") return devCommand(dir, target, api, values, deps);
+	const token = (values.token || deps.env.VISUALTESTS_TOKEN || void 0) ?? (command === "upload" ? githubOidcToken(deps.env, deps.fetch) : void 0);
 	if (!token) {
-		deps.err("set --token or VISUALTESTS_TOKEN (locally: `just seed` prints one)");
+		deps.err(command === "upload" ? "no token: in GitHub Actions, give the job `permissions: id-token: write`; elsewhere, set --token or VISUALTESTS_TOKEN" : "set --token or VISUALTESTS_TOKEN");
 		return 2;
 	}
 	let access;

@@ -10,11 +10,20 @@ the differences on the pull request.
 | [`@visualtests/cli`](packages/cli)               | The `visualtests` command: uploads screenshots from CI |
 
 Capturing never touches the network, so Playwright's sharding, retries and `--last-failed` work as
-usual; uploading is a separate step.
+usual; uploading is a separate step. In GitHub Actions, give the job `id-token: write` and
+`visualtests upload` authenticates with the job's OIDC token on its own; it uploads to
+`https://api.visualtests.dev` by default.
+
+## Early access
+
+visualtests is in early access, and we enrol organizations one at a time.
+[Request access](https://github.com/visualtests-dev/sdk/issues/new?template=early-access.yml) with
+the issue form; the [quick start](https://visualtests.dev/docs/) walks through the rest.
 
 ## Install
 
-The packages aren't on npm yet. Install them from this repository with pnpm:
+The packages aren't on npm yet. Install them from this repository with pnpm (npm can't install a
+package from a subdirectory of a repository):
 
 ```bash
 pnpm add -D "@visualtests/playwright@github:visualtests-dev/sdk#path:/packages/playwright"

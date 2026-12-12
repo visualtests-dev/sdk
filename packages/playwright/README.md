@@ -20,7 +20,7 @@ Every screenshot is:
   recorded, so a comparison can show when the environment changed.
 
 `@playwright/test` (>= 1.50) is a peer dependency. Install the browser once with
-`npx playwright install chromium`.
+`pnpm exec playwright install chromium`.
 
 ## In Playwright tests
 
@@ -52,8 +52,8 @@ export default defineConfig<VisualtestsOptions>({
 ```
 
 ```bash
-npx playwright test
-npx visualtests upload visualtests --suite pages
+pnpm exec playwright test
+pnpm exec visualtests upload visualtests --suite pages
 ```
 
 With several projects (say `desktop` and `mobile`), which run the same tests, each project's
@@ -70,10 +70,10 @@ Without the fixture: `screenshot(page, name, options)`, `stabilize(page)` and `f
 ## Ladle stories
 
 ```bash
-npx ladle build
-npx visualtests-capture ladle build --out visualtests     # a build directory, served locally
-npx visualtests-capture ladle http://localhost:61000 --out visualtests   # or a running Ladle
-npx visualtests upload visualtests --suite components
+pnpm exec ladle build
+pnpm exec visualtests-capture ladle build --out visualtests     # a build directory, served locally
+pnpm exec visualtests-capture ladle http://localhost:61000 --out visualtests   # or a running Ladle
+pnpm exec visualtests upload visualtests --suite components
 ```
 
 Every story in `meta.json` is captured at every viewport (default `desktop=1280x800` and
