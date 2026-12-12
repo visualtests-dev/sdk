@@ -210,6 +210,11 @@ const BuildSchema = z.object({
 	error: z.string().nullable(),
 	week: z.string(),
 	reference_build_id: z.string().nullable(),
+	/**
+	* No reference because the nearest builds on its ancestors are older than
+	* `REFERENCE_MAX_AGE_WEEKS`: every screenshot is new until the base branch runs again.
+	*/
+	baseline_expired: z.boolean(),
 	shards: z.number().int().positive(),
 	shards_registered: z.array(z.number().int().nonnegative()),
 	shards_finalized: z.array(z.number().int().nonnegative()),
@@ -399,9 +404,8 @@ const DiffSettingsSchema = z.object({
 	min_cluster_pixels: z.number().int().min(0).max(LIMITS.maxPixels),
 	max_changed_ratio: z.number().min(0).max(1)
 });
-/** One suite's settings: the comparison settings, plus how its builds are kept and accepted. */
+/** One suite's settings: the comparison settings, plus how its builds are accepted. */
 const SuiteSettingsSchema = DiffSettingsSchema.extend({
-	retention_weeks: z.number().int().min(1).max(520),
 	base_branch: z.string().min(1).max(255),
 	auto_accept_base_branch: z.boolean(),
 	/**
@@ -648,7 +652,7 @@ const lenientInteger = (description, check) => ({
 z.object({ ok: z.literal(true) });
 const BuildListSchema = z.array(BuildSchema);
 z.object({ 
-/** The SHA-256 of every image not yet stored this week: upload these. */
+/** The SHA-256 of every image not stored this week or last (`DEDUP_WINDOW_WEEKS`): upload these. */
 missing: z.array(Sha256Schema) });
 z.object({
 	/** False when the pack was already stored (a retry). */
