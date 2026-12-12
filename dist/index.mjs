@@ -1,5 +1,5 @@
 import { expect, test as test$1 } from "@playwright/test";
-import { _ as readSidecar, a as selected, c as watchStoryPage, d as screenshot, f as FROZEN_TIME, g as mergeSidecar, h as stabilize, i as listStories, l as serveStatic, m as geometry, n as StoryOptionsSchema, o as storyViewports, p as freeze, r as captureLadle, s as waitForStory, t as DEFAULT_VIEWPORTS, u as captureMeta, v as toIgnoreRects } from "./ladle-DiAJWuMJ.mjs";
+import { _ as readSidecar, a as selected, c as watchStoryPage, d as screenshot, f as FROZEN_TIME, g as mergeSidecar, h as stabilize, i as listStories, l as serveStatic, m as geometry, n as StoryOptionsSchema, o as storyViewports, p as freeze, r as captureLadle, s as waitForStory, t as DEFAULT_VIEWPORTS, u as captureMeta, v as toIgnoreRects } from "./ladle-BFxOhGuB.mjs";
 // src/fixture.ts
 /**
 * The fixture's setup: freeze the page, then hand the test a `screenshot` bound to it. Each
