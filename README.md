@@ -22,12 +22,13 @@ the issue form; the [quick start](https://visualtests.dev/docs/) walks through t
 
 ## Install
 
-The packages aren't on npm yet. Install them from this repository with pnpm (npm can't install a
-package from a subdirectory of a repository):
+The packages aren't on npm yet. Each one is published on its own branch of this repository, so any
+package manager installs it from GitHub:
 
 ```bash
-pnpm add -D "@visualtests/playwright@github:visualtests-dev/sdk#path:/packages/playwright"
-pnpm add -D "@visualtests/cli@github:visualtests-dev/sdk#path:/packages/cli"
+pnpm add -D github:visualtests-dev/sdk#playwright github:visualtests-dev/sdk#cli
+# or
+npm install -D github:visualtests-dev/sdk#playwright github:visualtests-dev/sdk#cli
 ```
 
 Node 22 or later. `@playwright/test` 1.50 or later is a peer dependency of the Playwright SDK.
@@ -35,7 +36,8 @@ Node 22 or later. `@playwright/test` 1.50 or later is a peer dependency of the P
 ## About this repository
 
 The SDK is developed in the visualtests monorepo, alongside the service whose API it speaks, and
-each change is built and published here. `SOURCE` names the commit it was built from. Issues are
+each change is built and published here: the `main` branch holds every package, and the `cli` and
+`playwright` branches each hold one, ready to install. `SOURCE` names the commit it was built from. Issues are
 welcome here; pull requests can't be merged into the built output, so describe the change in an
 issue instead.
 
