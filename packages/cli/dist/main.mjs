@@ -935,6 +935,16 @@ const BillingResultSchema = z.object({
 	billing: BillingKindSchema,
 	workos_org_id: z.string().nullable()
 });
+const SetEarlyAccessSchema = z.object({ 
+/** True approves the organization for early access; false withdraws it. */
+approved: z.boolean() });
+const EarlyAccessSchema = z.object({
+	id: z.string(),
+	slug: z.string(),
+	approved: z.boolean(),
+	/** When it was first approved (ISO 8601); null when it isn't. */
+	approved_at: z.string().nullable()
+});
 /** `/v1/repos/{org}/{repo}`: a repository a credential can't use is answered as if it didn't exist. */
 const SlugSchema = z.string().regex(/^[\w.-]{1,100}$/);
 const repositoryParams = {
@@ -1478,6 +1488,18 @@ const endpoints = {
 		body: GrantCreditsSchema,
 		response: GrantResultSchema,
 		status: [201],
+		errors: ["forbidden", "organization_not_found"]
+	},
+	"admin.organizations.early_access": {
+		id: "admin.organizations.early_access",
+		method: "PUT",
+		path: "/v1/admin/organizations/{org}/early-access",
+		summary: "Staff only: approve an organization for early access, or withdraw it. Its members (as GitHub says at sign-in) may sign in.",
+		access: "session",
+		params: adminOrganizationParams,
+		body: SetEarlyAccessSchema,
+		response: EarlyAccessSchema,
+		status: [200],
 		errors: ["forbidden", "organization_not_found"]
 	},
 	"stripe.webhook": {
