@@ -32,7 +32,14 @@ const LIMITS = {
 	* minute (the 60 s CPU limit) plus 7.5 minutes of delays. An hour more than doubles that, and
 	* also catches a message dropped unparsed or a dead letter that couldn't be recorded.
 	*/
-	diffDeadlineMs: 36e5
+	diffDeadlineMs: 36e5,
+	/**
+	* A re-run build (`rerun_of`) takes the shards that haven't registered from the previous attempt
+	* once nothing has registered or finalized for its settle window: at least this, plus how long
+	* the previous attempt's shards took to arrive, at most `rerunSettleMaxMs`.
+	*/
+	rerunSettleMinMs: 3e5,
+	rerunSettleMaxMs: 18e5
 };
 // ../shared/src/schemas.ts
 const Sha256Schema = z.string().regex(/^[0-9a-f]{64}$/, "must be a lowercase hex SHA-256");
@@ -82,11 +89,20 @@ z.object({
 	shards: z.number().int().min(1).max(LIMITS.maxShards).default(1),
 	/** The same nonce joins the same build, so a re-run shard doesn't start a new one. */
 	nonce: z.string().min(1).max(200).optional(),
+	/**
+	* The nonce of the previous attempt's build, when this build is a CI re-run (GitHub Actions
+	* attempt N names attempt N-1's). Shards that don't upload to this build within its settle
+	* window are reused from that build (docs/github.md, "Re-runs").
+	*/
+	rerun_of: z.string().min(1).max(200).optional(),
 	/** For a pull request build: the head commit its check run goes on. */
 	github: GitHubContextSchema.optional()
 }).refine((build) => build.github === void 0 || build.pr === void 0 || build.pr === build.github.pr, {
 	message: "pr and github.pr name different pull requests",
 	path: ["github", "pr"]
+}).refine((build) => build.rerun_of === void 0 || build.nonce !== void 0 && build.nonce !== build.rerun_of, {
+	message: "rerun_of needs a nonce of this build's own, other than the one it names",
+	path: ["rerun_of"]
 });
 z.object({ screenshots: z.array(ScreenshotEntrySchema).min(1).max(LIMITS.screenshotsPerBuild).refine((entries) => new Set(entries.map((entry) => entry.name)).size === entries.length, "names must be unique") });
 z.object({
@@ -109,7 +125,8 @@ const BUILD_STATUSES = [
 	"accepted",
 	"rejected",
 	"expired",
-	"failed"
+	"failed",
+	"superseded"
 ];
 /** Where one image lives: a byte range in a pack. */
 const LocationSchema = z.object({
@@ -205,6 +222,22 @@ const ReviewRequestSchema = z.object({
 	via: z.enum(REVIEW_VIA).optional(),
 	client: z.string().min(1).max(200).optional()
 });
+/**
+* A re-run build's link to the previous attempt (`rerun_of` at create). Shards that don't register
+* by `settles_at` are filled from `build_id` (`inherited_shards`): their screenshots as that build
+* registered them, compared with this build's reference.
+*/
+const RerunSchema = z.object({
+	/** The previous attempt's build, or null when none matched (`refused` says why). */
+	build_id: z.string().nullable(),
+	build_number: z.number().int().positive().nullable(),
+	/** Shards taken from the previous attempt, because their jobs didn't upload to this build. */
+	inherited_shards: z.array(z.number().int().nonnegative()),
+	/** While shards are missing: when they will be taken from the previous attempt. */
+	settles_at: z.number().int().nullable(),
+	/** Why no shard can be taken from the previous attempt; the build then waits for every shard. */
+	refused: z.string().nullable()
+});
 /** A build as the API returns it. */
 const BuildSchema = z.object({
 	id: z.string(),
@@ -229,6 +262,8 @@ const BuildSchema = z.object({
 	shards: z.number().int().positive(),
 	shards_registered: z.array(z.number().int().nonnegative()),
 	shards_finalized: z.array(z.number().int().nonnegative()),
+	/** A CI re-run's link to the previous attempt's build; null (or absent) for any other build. */
+	rerun: RerunSchema.nullable().optional(),
 	counts: CountsSchema,
 	/** Decisions on this build's changes, approved automatically or by a reviewer. */
 	review: z.object({

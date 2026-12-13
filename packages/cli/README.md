@@ -50,8 +50,10 @@ branch of the repository.
 
 Shards of one job join one build. `--shard` is counted from 0 and Playwright's `--shard=i/n` from
 1, so a shard uploads with `--shard $((i - 1)) --shards n`. The last shard to upload waits for the
-result; the others say which shards the build still waits for. A re-run starts a new build, so
-re-run every shard's job, not only the failed ones. Outside GitHub Actions, give every shard the
+result; the others say which shards the build still waits for. A re-run starts a new build;
+re-running only the failed jobs is fine, because shards whose jobs don't upload again are reused
+from the previous attempt's build a few minutes after the last one that does. Outside GitHub
+Actions, give every shard the
 same `--nonce`; jobs of a matrix that upload the same suite without sharding it need a `--suite`
 each.
 

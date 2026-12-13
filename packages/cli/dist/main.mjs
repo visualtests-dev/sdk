@@ -40,7 +40,14 @@ const LIMITS = {
 	* minute (the 60 s CPU limit) plus 7.5 minutes of delays. An hour more than doubles that, and
 	* also catches a message dropped unparsed or a dead letter that couldn't be recorded.
 	*/
-	diffDeadlineMs: 36e5
+	diffDeadlineMs: 36e5,
+	/**
+	* A re-run build (`rerun_of`) takes the shards that haven't registered from the previous attempt
+	* once nothing has registered or finalized for its settle window: at least this, plus how long
+	* the previous attempt's shards took to arrive, at most `rerunSettleMaxMs`.
+	*/
+	rerunSettleMinMs: 3e5,
+	rerunSettleMaxMs: 18e5
 };
 // ../shared/src/schemas.ts
 const Sha256Schema = z.string().regex(/^[0-9a-f]{64}$/, "must be a lowercase hex SHA-256");
@@ -90,11 +97,20 @@ const CreateBuildSchema = z.object({
 	shards: z.number().int().min(1).max(LIMITS.maxShards).default(1),
 	/** The same nonce joins the same build, so a re-run shard doesn't start a new one. */
 	nonce: z.string().min(1).max(200).optional(),
+	/**
+	* The nonce of the previous attempt's build, when this build is a CI re-run (GitHub Actions
+	* attempt N names attempt N-1's). Shards that don't upload to this build within its settle
+	* window are reused from that build (docs/github.md, "Re-runs").
+	*/
+	rerun_of: z.string().min(1).max(200).optional(),
 	/** For a pull request build: the head commit its check run goes on. */
 	github: GitHubContextSchema.optional()
 }).refine((build) => build.github === void 0 || build.pr === void 0 || build.pr === build.github.pr, {
 	message: "pr and github.pr name different pull requests",
 	path: ["github", "pr"]
+}).refine((build) => build.rerun_of === void 0 || build.nonce !== void 0 && build.nonce !== build.rerun_of, {
+	message: "rerun_of needs a nonce of this build's own, other than the one it names",
+	path: ["rerun_of"]
 });
 const RegisterShardSchema = z.object({ screenshots: z.array(ScreenshotEntrySchema).min(1).max(LIMITS.screenshotsPerBuild).refine((entries) => new Set(entries.map((entry) => entry.name)).size === entries.length, "names must be unique") });
 z.object({
@@ -117,7 +133,8 @@ const BUILD_STATUSES = [
 	"accepted",
 	"rejected",
 	"expired",
-	"failed"
+	"failed",
+	"superseded"
 ];
 /** Where one image lives: a byte range in a pack. */
 const LocationSchema = z.object({
@@ -213,6 +230,27 @@ const ReviewRequestSchema = z.object({
 	via: z.enum(REVIEW_VIA).optional(),
 	client: z.string().min(1).max(200).optional()
 });
+/**
+* A re-run build's link to the previous attempt (`rerun_of` at create). Shards that don't register
+* by `settles_at` are filled from `build_id` (`inherited_shards`): their screenshots as that build
+* registered them, compared with this build's reference.
+*/
+const RerunSchema = z.object({
+	/** The previous attempt's build, or null when none matched (`refused` says why). */
+	build_id: z.string().nullable(),
+	build_number: z.number().int().positive().nullable(),
+	/** Shards taken from the previous attempt, because their jobs didn't upload to this build. */
+	inherited_shards: z.array(z.number().int().nonnegative()),
+	/** While shards are missing: when they will be taken from the previous attempt. */
+	settles_at: z.number().int().nullable(),
+	/** Why no shard can be taken from the previous attempt; the build then waits for every shard. */
+	refused: z.string().nullable()
+});
+/** Shard numbers in words: "shard 1", "shards 0 and 2", "shards 0, 1 and 3". */
+function shardList(shards) {
+	if (shards.length === 1) return `shard ${shards[0]}`;
+	return `shards ${shards.slice(0, -1).join(", ")} and ${shards.at(-1)}`;
+}
 /** A build as the API returns it. */
 const BuildSchema = z.object({
 	id: z.string(),
@@ -237,6 +275,8 @@ const BuildSchema = z.object({
 	shards: z.number().int().positive(),
 	shards_registered: z.array(z.number().int().nonnegative()),
 	shards_finalized: z.array(z.number().int().nonnegative()),
+	/** A CI re-run's link to the previous attempt's build; null (or absent) for any other build. */
+	rerun: RerunSchema.nullable().optional(),
 	counts: CountsSchema,
 	/** Decisions on this build's changes, approved automatically or by a reviewer. */
 	review: z.object({
@@ -1170,6 +1210,7 @@ const endpoints = {
 			"build_not_found",
 			"build_closed",
 			"shard_finalized",
+			"shard_inherited",
 			"too_many_screenshots"
 		]
 	},
@@ -1696,7 +1737,8 @@ const STATUS_TEXT = {
 	accepted: "every change approved",
 	rejected: "a change was rejected",
 	expired: "expired before every shard finished uploading",
-	failed: "failed"
+	failed: "failed",
+	superseded: "superseded by a CI re-run's build: review that one"
 };
 /** The review UI's page for a build, optionally opened at one screenshot and region. */
 function reviewUrl(origin, repo, build, name, region = 0) {
@@ -4133,7 +4175,8 @@ const SETTLED = /* @__PURE__ */ new Set([
 	"accepted",
 	"rejected",
 	"expired",
-	"failed"
+	"failed",
+	"superseded"
 ]);
 /** The build was still running when `uploadShard` stopped waiting for it. */
 var StillRunning = class extends Error {
@@ -4186,10 +4229,18 @@ async function uploadShard(options) {
 		await uploadMissing(client, created.id, screenshots, again, log);
 		finalized = (await client.finalize(created.id, shard)).build;
 	}
-	if (options.wait === false || SETTLED.has(finalized.status) || finalized.status === "pending") return finalized;
-	const deadline = now() + (options.timeoutMs ?? 6e5);
+	if (options.wait === false) return finalized;
+	const timeout = options.timeoutMs ?? 6e5;
+	let deadline = now() + timeout;
 	let build = finalized;
+	const rerun = options.waitForRerun === true;
+	if (rerun && build.status === "pending" && build.rerun?.settles_at) {
+		const at = new Date(build.rerun.settles_at).toISOString().slice(11, 19);
+		log(`Build #${build.number} is a re-run: shards that haven't uploaded by ${at} UTC are reused from build #${build.rerun.build_number} of the previous attempt. Waiting for the result.`);
+	}
 	while (!SETTLED.has(build.status)) {
+		if (build.status === "pending" && !(rerun && build.rerun?.settles_at)) return build;
+		deadline = Math.max(deadline, (build.rerun?.settles_at ?? 0) + timeout);
 		if (now() >= deadline) throw new StillRunning(build);
 		await sleep(options.pollMs ?? 1e3);
 		build = await client.getBuild(created.id);
@@ -4357,8 +4408,9 @@ Upload options:
   --shards <n>           how many shards the build has, 1 to ${LIMITS.maxShards} (default 1)
   --nonce <key>          joins shards into one build (default: $GITHUB_RUN_ID, $GITHUB_JOB and
                          the suite, and $GITHUB_RUN_ATTEMPT on a re-run, which starts a new
-                         build: re-run every shard's job); required for --shards outside
-                         GitHub Actions, and for shards that run as separate jobs
+                         build that reuses the previous attempt's shards whose jobs weren't
+                         re-run); required for --shards outside GitHub Actions, and for
+                         shards that run as separate jobs
   --no-wait              don't wait for the result
   --timeout <minutes>    how long to wait for the result (default 10); then exit 0, saying
                          where the build is, or 2 with --fail-on-changes
@@ -4465,6 +4517,7 @@ async function runCli(argv, deps) {
 				screenshots,
 				shard: flags.shard,
 				wait: !values["no-wait"],
+				waitForRerun: failOnChanges,
 				timeoutMs: flags.timeoutMinutes * 6e4,
 				sleep: deps.sleep,
 				log: deps.out,
@@ -4480,7 +4533,8 @@ async function runCli(argv, deps) {
 					} } : {},
 					ancestors: values.ancestor ?? git?.ancestors ?? [],
 					shards: flags.shards,
-					nonce: flags.nonce
+					nonce: flags.nonce,
+					...flags.rerunOf === void 0 ? {} : { rerun_of: flags.rerunOf }
 				}
 			});
 		} catch (error) {
@@ -4515,10 +4569,24 @@ function uploadFlags(values, env) {
 	if (!(timeoutMinutes > 0 && Number.isFinite(timeoutMinutes))) return `--timeout is how many minutes to wait for the result, more than 0, not ${values.timeout}`;
 	const runId = env.GITHUB_RUN_ID;
 	if (values.nonce === void 0 && !runId && shards > 1) return "--shards needs --nonce outside GitHub Actions: give every shard of the build the same one (your CI's run id and the suite, say)";
-	return {
+	if (values.nonce !== void 0 || !runId) return {
 		shard,
 		shards,
-		nonce: values.nonce ?? (runId ? actionsNonce(env, runId, values.suite) : crypto.randomUUID()),
+		nonce: values.nonce ?? crypto.randomUUID(),
+		timeoutMinutes
+	};
+	const attempt = Number(env.GITHUB_RUN_ATTEMPT ?? "1");
+	const nonce = actionsNonce(env, runId, attempt, values.suite);
+	return attempt > 1 ? {
+		shard,
+		shards,
+		nonce,
+		rerunOf: actionsNonce(env, runId, attempt - 1, values.suite),
+		timeoutMinutes
+	} : {
+		shard,
+		shards,
+		nonce,
 		timeoutMinutes
 	};
 }
@@ -4530,12 +4598,14 @@ function uploadFlags(values, env) {
 *
 * A re-run keeps the run id, so from the second attempt on every shard uses a nonce with the
 * attempt in it, all together: some shards joining the first attempt's build and the others a
-* new one would leave the new build waiting for shards that went to the old one.
+* new one would leave the new build waiting for shards that went to the old one. The re-run
+* names the previous attempt's nonce too (`rerun_of`), so shards whose jobs "Re-run failed jobs"
+* didn't run are taken from that attempt's build.
 */
-function actionsNonce(env, runId, suite) {
+function actionsNonce(env, runId, attempt, suite) {
 	return [
 		runId,
-		env.GITHUB_RUN_ATTEMPT && env.GITHUB_RUN_ATTEMPT !== "1" ? env.GITHUB_RUN_ATTEMPT : void 0,
+		attempt > 1 ? String(attempt) : void 0,
 		env.GITHUB_JOB || void 0,
 		suite
 	].filter((part) => part !== void 0).join(":");
@@ -4608,6 +4678,8 @@ function changeLines(results) {
 */
 async function report(client, build, deps) {
 	deps.out(summary(build));
+	const inherited = build.rerun?.inherited_shards ?? [];
+	if (inherited.length) deps.out(`Reused ${shardList(inherited)} from build #${build.rerun?.build_number}, the previous attempt`);
 	if (build.status === "pending") deps.err(waitingFor(build, deps.env.GITHUB_RUN_ATTEMPT));
 	if (build.counts.changed === 0) return;
 	for (const line of changeLines(await client.results(build.id))) deps.out(line);
@@ -4615,8 +4687,14 @@ async function report(client, build, deps) {
 /** Which shards a pending build still waits for, and what completes it. */
 function waitingFor(build, attempt) {
 	const missing = Array.from({ length: build.shards }, (_, i) => i).filter((i) => !build.shards_finalized.includes(i));
-	const rerun = attempt && attempt !== "1" ? " A re-run starts a new build, so re-run every shard's job, not only the failed ones." : "";
-	return `warning: build #${build.number} is waiting for shard ${missing.join(", ")} (of 0 to ${build.shards - 1}); it completes when they upload, and the last shard to upload reports the result.${rerun}`;
+	return `warning: build #${build.number} is waiting for shard ${missing.join(", ")} (of 0 to ${build.shards - 1}); it completes when they upload, and the last shard to upload reports the result.${rerunAdvice(build, attempt)}`;
+}
+/** What a pending re-run does about its missing shards. */
+function rerunAdvice(build, attempt) {
+	const rerun = build.rerun;
+	if (rerun?.settles_at) return ` This is a re-run: shards whose jobs haven't uploaded by ${new Date(rerun.settles_at).toISOString().slice(11, 19)} UTC are reused from build #${rerun.build_number} of the previous attempt.`;
+	if (rerun?.refused) return ` This re-run can't reuse the previous attempt's shards (${rerun.refused}): re-run all jobs.`;
+	return attempt && attempt !== "1" ? " A re-run starts a new build: re-run every shard's job." : "";
 }
 function exitCode(build, failOnChanges) {
 	if ([

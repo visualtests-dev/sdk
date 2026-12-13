@@ -101,8 +101,9 @@ steps:
   - run: pnpm exec visualtests upload test-results --suite pages --shard $(( ${{ matrix.shardIndex }} - 1 )) --shards 4
 ```
 
-The last shard to upload waits for the result. A re-run starts a new build, so re-run every
-shard's job, not only the failed ones.
+The last shard to upload waits for the result. A re-run starts a new build: re-running only the
+failed jobs is fine, because shards whose jobs don't upload again are reused from the previous
+attempt's build a few minutes after the last one that does.
 
 ## Ladle stories
 
