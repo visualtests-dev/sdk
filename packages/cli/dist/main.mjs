@@ -371,11 +371,6 @@ const BuildSchema = z.object({
 	error: z.string().nullable(),
 	week: z.string(),
 	reference_build_id: z.string().nullable(),
-	/**
-	* No reference because the nearest builds on its ancestors are older than
-	* `REFERENCE_MAX_AGE_WEEKS`: every screenshot is new until the base branch runs again.
-	*/
-	baseline_expired: z.boolean(),
 	shards: z.number().int().positive(),
 	shards_registered: z.array(z.number().int().nonnegative()),
 	shards_finalized: z.array(z.number().int().nonnegative()),
@@ -602,6 +597,10 @@ z.object({
 	build: z.string(),
 	/** Unique per message. A split message's halves are `<chunk>.0` and `<chunk>.1`. */
 	chunk: z.string().regex(/^c_[0-9a-f]{32}(\.[01])*$/),
+	/**
+	* The build's ISO week, which named the packs a consumer wrote before images had objects of
+	* their own. Read by nothing now; still sent, so a consumer from before reads new messages.
+	*/
 	week: z.string(),
 	settings: DiffSettingsSchema.extend({ key: z.string() }),
 	pairs: z.array(DiffPairSchema).min(1).max(25)
@@ -619,7 +618,7 @@ z.object({
 	size_changed: z.boolean(),
 	regions: z.array(RegionSchema$1),
 	fingerprint: z.string().nullable(),
-	/** SHA-256 of the mask PNG, which is in this message's mask pack. */
+	/** SHA-256 of the mask PNG, which the consumer stored with this message's results. */
 	mask_sha256: Sha256Schema.nullable(),
 	error: z.string().nullable()
 });
@@ -882,10 +881,10 @@ const lenientInteger = (description, check) => ({
 const HealthSchema = z.object({ ok: z.literal(true) });
 const BuildListSchema = z.array(BuildSchema);
 const RegisterResultSchema = z.object({ 
-/** The SHA-256 of every image not stored this week or last (`DEDUP_WINDOW_WEEKS`): upload these. */
+/** The SHA-256 of every image the repository doesn't hold (docs/retention.md): upload these. */
 missing: z.array(Sha256Schema) });
 const UploadPackResultSchema = z.object({
-	/** False when the pack was already stored (a retry). */
+	/** False when every image in the pack was already stored (a retry). */
 	stored: z.boolean(),
 	images: z.number().int().positive()
 });
@@ -1397,7 +1396,7 @@ const endpoints = {
 		id: "packs.upload",
 		method: "PUT",
 		path: "/v1/builds/{id}/packs/{sha256}",
-		summary: "Upload a pack of images (see the pack format in packages/shared/src/pack.ts).",
+		summary: "Upload a pack of images (see the pack format in packages/shared/src/pack.ts); each is stored on its own.",
 		access: "upload",
 		params: {
 			id: buildId,
@@ -3311,10 +3310,35 @@ const installation = {
 		pull_requests: "write",
 		metadata: "read"
 	},
-	events: ["check_run", "repository"],
+	events: [
+		"check_run",
+		"pull_request",
+		"repository"
+	],
 	suspended_at: null
 };
 const { storefront, checkout, docs } = OCTO_SHOP.repositories;
+/** Pull request #2 of `storefront`, closed (merged, unless overridden) on 2027-01-22. */
+function pull(overrides) {
+	return {
+		id: 0x59682f02,
+		number: 2,
+		state: "closed",
+		merged: true,
+		merged_at: "2027-01-22T15:00:00Z",
+		closed_at: "2027-01-22T15:00:00Z",
+		updated_at: "2027-01-22T15:00:00Z",
+		head: {
+			ref: "feature",
+			sha: "2".repeat(40)
+		},
+		base: {
+			ref: "main",
+			sha: "1".repeat(40)
+		},
+		...overrides
+	};
+}
 /** Deliveries by `<event>.<action>`. */
 const GITHUB_WEBHOOKS = {
 	"installation.created": {
@@ -3435,6 +3459,51 @@ const GITHUB_WEBHOOKS = {
 				status: "completed",
 				conclusion: "action_required"
 			},
+			repository: storefront,
+			installation: { id: OCTO_SHOP.installation },
+			sender
+		}
+	},
+	"pull_request.closed": {
+		event: "pull_request",
+		payload: {
+			action: "closed",
+			number: 2,
+			pull_request: pull({
+				state: "closed",
+				merged: true,
+				merged_at: "2027-01-22T15:00:00Z"
+			}),
+			repository: storefront,
+			installation: { id: OCTO_SHOP.installation },
+			sender
+		}
+	},
+	"pull_request.closed_unmerged": {
+		event: "pull_request",
+		payload: {
+			action: "closed",
+			number: 2,
+			pull_request: pull({
+				state: "closed",
+				merged: false,
+				merged_at: null
+			}),
+			repository: storefront,
+			installation: { id: OCTO_SHOP.installation },
+			sender
+		}
+	},
+	"pull_request.reopened": {
+		event: "pull_request",
+		payload: {
+			action: "reopened",
+			number: 2,
+			pull_request: pull({
+				state: "open",
+				closed_at: null,
+				updated_at: "2027-01-23T08:00:00Z"
+			}),
 			repository: storefront,
 			installation: { id: OCTO_SHOP.installation },
 			sender

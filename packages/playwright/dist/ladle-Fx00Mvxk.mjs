@@ -357,11 +357,6 @@ const BuildSchema = z.object({
 	error: z.string().nullable(),
 	week: z.string(),
 	reference_build_id: z.string().nullable(),
-	/**
-	* No reference because the nearest builds on its ancestors are older than
-	* `REFERENCE_MAX_AGE_WEEKS`: every screenshot is new until the base branch runs again.
-	*/
-	baseline_expired: z.boolean(),
 	shards: z.number().int().positive(),
 	shards_registered: z.array(z.number().int().nonnegative()),
 	shards_finalized: z.array(z.number().int().nonnegative()),
@@ -588,6 +583,10 @@ z.object({
 	build: z.string(),
 	/** Unique per message. A split message's halves are `<chunk>.0` and `<chunk>.1`. */
 	chunk: z.string().regex(/^c_[0-9a-f]{32}(\.[01])*$/),
+	/**
+	* The build's ISO week, which named the packs a consumer wrote before images had objects of
+	* their own. Read by nothing now; still sent, so a consumer from before reads new messages.
+	*/
 	week: z.string(),
 	settings: DiffSettingsSchema.extend({ key: z.string() }),
 	pairs: z.array(DiffPairSchema).min(1).max(25)
@@ -605,7 +604,7 @@ z.object({
 	size_changed: z.boolean(),
 	regions: z.array(RegionSchema),
 	fingerprint: z.string().nullable(),
-	/** SHA-256 of the mask PNG, which is in this message's mask pack. */
+	/** SHA-256 of the mask PNG, which the consumer stored with this message's results. */
 	mask_sha256: Sha256Schema.nullable(),
 	error: z.string().nullable()
 });
@@ -807,10 +806,10 @@ const lenientInteger = (description, check) => ({
 z.object({ ok: z.literal(true) });
 const BuildListSchema = z.array(BuildSchema);
 z.object({ 
-/** The SHA-256 of every image not stored this week or last (`DEDUP_WINDOW_WEEKS`): upload these. */
+/** The SHA-256 of every image the repository doesn't hold (docs/retention.md): upload these. */
 missing: z.array(Sha256Schema) });
 z.object({
-	/** False when the pack was already stored (a retry). */
+	/** False when every image in the pack was already stored (a retry). */
 	stored: z.boolean(),
 	images: z.number().int().positive()
 });
