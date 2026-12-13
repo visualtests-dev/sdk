@@ -27,8 +27,9 @@ Every screenshot is:
 - **described:** browser and version, viewport, device scale factor, OS and architecture are
   recorded, so a comparison can show when the environment changed.
 
-`@playwright/test` (>= 1.50) is a peer dependency. Install the browser once with
-`pnpm exec playwright install chromium`.
+Install it with the CLI that uploads its screenshots, `pnpm add -D @visualtests/playwright
+@visualtests/cli` (or `npm install -D`). `@playwright/test` (>= 1.50) is a peer dependency. Install
+the browser once with `pnpm exec playwright install chromium`.
 
 ## In Playwright tests
 
