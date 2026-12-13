@@ -1566,11 +1566,7 @@ function crc32(bytes) {
 	return (crc ^ 0xffffffff) >>> 0;
 }
 // ../shared/src/sidecar.ts
-/**
-* The sidecar a capture run writes next to its PNGs. `visualtests upload` reads every one under
-* the uploaded directory; names in it are relative to the sidecar's own directory.
-*/
-const SIDECAR_FILE = "visualtests.json";
+/** What a capture records about one screenshot besides its pixels. */
 const SidecarEntrySchema = z.object({
 	/** Rectangles the comparison ignores, in image pixels. */
 	ignore: z.array(RectSchema).max(LIMITS.ignoreRectsPerScreenshot).default([]),
@@ -1579,7 +1575,42 @@ const SidecarEntrySchema = z.object({
 	/** Two captures of the same page differed. */
 	unstable: z.boolean().optional()
 });
-const SidecarSchema = z.object({
+/**
+* The file beside each screenshot: `<file>.png` is described by `<file>.png.visualtests.json` in
+* the same directory. `visualtests upload` pairs the two and never uploads the JSON; when a
+* directory has any, it uploads only the PNGs that have one, under the name the sidecar gives.
+*/
+const SIDECAR_SUFFIX = ".visualtests.json";
+/** The Playwright test that wrote a screenshot. Kept out of what is uploaded. */
+const SidecarTestSchema = z.object({
+	/** Playwright's `testId`; it differs between `--repeat-each` repeats. */
+	id: z.string(),
+	/**
+	* The project and title path: one test across its retries and repeats, and unique in a run
+	* (Playwright refuses two tests with the same title in one file). Upload compares this.
+	*/
+	title: z.string(),
+	retry: z.number().int().nonnegative(),
+	repeat: z.number().int().nonnegative()
+});
+const ScreenshotSidecarSchema = SidecarEntrySchema.extend({
+	version: z.literal(2),
+	/**
+	* The screenshot's name. The Playwright fixture writes into Playwright's per-test output
+	* folder, whose path isn't the name; without one, the name is the PNG's path.
+	*/
+	name: ScreenshotNameSchema.optional(),
+	/** The PNG this describes; upload refuses a pair that doesn't match (an interrupted capture). */
+	sha256: Sha256Schema.optional(),
+	test: SidecarTestSchema.optional()
+});
+/**
+* The shared sidecar earlier versions of `@visualtests/playwright` wrote, one per directory.
+* `visualtests upload` still reads it; names in it are relative to its own directory, and a
+* screenshot's own `<name>.png.visualtests.json` wins over its entry here.
+*/
+const LEGACY_SIDECAR_FILE = "visualtests.json";
+const LegacySidecarSchema = z.object({
 	version: z.literal(1),
 	screenshots: z.record(ScreenshotNameSchema, SidecarEntrySchema)
 });
@@ -3735,27 +3766,59 @@ function backoff(attempt, retryAfter) {
 }
 // src/files.ts
 /**
-* Every `.png` under a directory, named by its path without the extension:
-* `screens/pages/home/desktop.png` becomes `pages/home/desktop`.
+* The screenshots in a directory.
 *
-* A `visualtests.json` sidecar (written by `@visualtests/playwright`) anywhere under the directory
-* adds ignore rectangles and capture metadata to the screenshots next to and below it; an
-* `unstable` capture is sent as `meta.unstable`.
+* Where `@visualtests/playwright` captured (any `<file>.png.visualtests.json` sidecar beside its
+* PNG under the directory): exactly the PNGs that have a sidecar, named by it. The fixture writes
+* into Playwright's `test-results`, whose other PNGs (failure screenshots, say) aren't screenshots
+* to compare. The sidecar adds ignore rectangles and capture metadata, and an `unstable` capture
+* is sent as `meta.unstable`. Sidecars are never uploaded, and one without its PNG is ignored.
+* When a name was taken more than once, see `pickScreenshots`.
+*
+* Otherwise (another tool's PNGs): every `.png`, named by its path without the extension, so
+* `screens/pages/home/desktop.png` becomes `pages/home/desktop`. A `visualtests.json` there
+* (the shared sidecar earlier versions of the capture SDK wrote) adds ignore rectangles and
+* metadata to the screenshots next to and below it.
 */
 async function readScreenshots(dir) {
 	const all = await readdir(dir, {
 		recursive: true,
 		withFileTypes: true
 	});
-	const files = all.filter((file) => file.isFile() && file.name.toLowerCase().endsWith(".png")).map((file) => join(file.parentPath, file.name)).sort();
-	const sidecars = await readSidecars(dir, all.filter((file) => file.isFile() && file.name === "visualtests.json").map((file) => file.parentPath));
+	const paths = new Set(all.filter((file) => file.isFile()).map((file) => join(file.parentPath, file.name)));
+	const pngs = [...paths].filter((path) => path.toLowerCase().endsWith(".png")).sort();
+	const captured = pngs.filter((path) => paths.has(`${path}${SIDECAR_SUFFIX}`));
+	let found;
+	if (captured.length) {
+		const candidates = [];
+		for (const path of captured) {
+			const sidecar = await readSidecar(`${path}${SIDECAR_SUFFIX}`);
+			candidates.push({
+				path,
+				name: sidecar.name ?? pathName(dir, path),
+				test: sidecar.test,
+				extra: sidecar
+			});
+		}
+		found = pickScreenshots(candidates);
+	} else {
+		const legacy = await readLegacySidecars(dir, all.filter((file) => file.isFile() && file.name === "visualtests.json").map((file) => file.parentPath));
+		found = pngs.map((path) => {
+			const name = pathName(dir, path);
+			return {
+				path,
+				name,
+				extra: legacy.get(name)
+			};
+		});
+	}
 	const screenshots = [];
-	for (const path of files) {
+	for (const { path, name, extra } of found) {
 		const bytes = new Uint8Array(await readFile(path));
 		const header = readPngHeader(bytes);
 		if (!header.ok) throw new Error(`${path}: ${header.error}`);
-		const name = slashed(relative(dir, path)).replace(/\.png$/i, "");
 		const sha256 = await sha256Hex(bytes);
+		if (extra?.sha256 !== void 0 && extra.sha256 !== sha256) throw new Error(`${path}${SIDECAR_SUFFIX} describes another image than ${path} (an interrupted capture?); capture again`);
 		const { width, height } = header.header;
 		const entry = {
 			name,
@@ -3764,7 +3827,6 @@ async function readScreenshots(dir) {
 			height,
 			ignore: []
 		};
-		const extra = sidecars.get(name);
 		if (extra) {
 			entry.ignore = extra.ignore;
 			const meta = extra.unstable ? {
@@ -3781,24 +3843,64 @@ async function readScreenshots(dir) {
 	}
 	return screenshots;
 }
+/**
+* One PNG per screenshot name, sorted by name. Playwright keeps every attempt's output, so a test
+* can leave a name more than once: its last retry wins, and of `--repeat-each` repeats, the last
+* repeat. Refused: one name taken by two different tests (compared by title, which a test keeps
+* across retries and repeats), and names differing only in case, which macOS and Windows store as
+* one file. The capture SDK can't see these: each test writes into its own output folder, and
+* shards run on other machines.
+*/
+function pickScreenshots(candidates) {
+	const byName = /* @__PURE__ */ new Map();
+	for (const one of candidates) {
+		const key = one.name.toLowerCase();
+		const other = byName.get(key);
+		if (!other) {
+			byName.set(key, one);
+			continue;
+		}
+		const mine = one.test?.title ?? one.path;
+		const theirs = other.test?.title ?? other.path;
+		if (one.name !== other.name) throw new Error(`screenshots "${other.name}" (${theirs}) and "${one.name}" (${mine}) differ only in case: macOS and Windows store them as one file; give each its own name`);
+		if (mine !== theirs) throw new Error(`screenshot "${one.name}" was taken by two tests, ${theirs} and ${mine}; give each test's screenshots their own names`);
+		if (attempt(one) > attempt(other)) byName.set(key, one);
+	}
+	return [...byName.values()].sort((a, b) => a.name < b.name ? -1 : 1);
+}
+/** Later repeats win, then later retries. Only one test's candidates are compared. */
+function attempt(candidate) {
+	const test = candidate.test;
+	return test.repeat * 1e6 + test.retry;
+}
+/** A screenshot's own sidecar. */
+async function readSidecar(path) {
+	const parsed = ScreenshotSidecarSchema.safeParse(await readJson(path));
+	if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
+	return parsed.data;
+}
+async function readJson(path) {
+	try {
+		return JSON.parse(await readFile(path, "utf8"));
+	} catch (error) {
+		throw new Error(`${path}: ${error.message}`);
+	}
+}
+function pathName(dir, path) {
+	return slashed(relative(dir, path)).replace(/\.png$/i, "");
+}
 /** A file's bytes once more, refused if they aren't the ones that were hashed. */
 async function readAgain(path, sha256) {
 	const bytes = new Uint8Array(await readFile(path));
 	if (await sha256Hex(bytes) !== sha256) throw new Error(`${path} changed after it was read; capture again`);
 	return bytes;
 }
-/** Sidecar entries by full screenshot name. */
-async function readSidecars(dir, sidecarDirs) {
+/** Legacy `visualtests.json` entries by full screenshot name. */
+async function readLegacySidecars(dir, sidecarDirs) {
 	const entries = /* @__PURE__ */ new Map();
 	for (const sidecarDir of sidecarDirs.toSorted()) {
-		const path = join(sidecarDir, SIDECAR_FILE);
-		let json;
-		try {
-			json = JSON.parse(await readFile(path, "utf8"));
-		} catch (error) {
-			throw new Error(`${path}: ${error.message}`);
-		}
-		const parsed = SidecarSchema.safeParse(json);
+		const path = join(sidecarDir, LEGACY_SIDECAR_FILE);
+		const parsed = LegacySidecarSchema.safeParse(await readJson(path));
 		if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
 		const prefix = slashed(relative(dir, sidecarDir));
 		for (const [name, entry] of Object.entries(parsed.data.screenshots)) entries.set(prefix ? `${prefix}/${name}` : name, entry);
