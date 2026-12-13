@@ -28,13 +28,32 @@ permissions:
 steps:
   - uses: actions/checkout@v4
     with:
-      fetch-depth: 50 # the ancestors visualtests compares against
+      fetch-depth: 201 # the last 200 commits, among which the build finds its reference
   # … install dependencies and run your Playwright tests …
   - run: pnpm exec visualtests upload visualtests --suite pages
 ```
 
+With less history (`actions/checkout` fetches one commit by default) the CLI warns that the clone is
+shallow, and the build may find no reference to compare with.
+
 On a pull request the CLI reads the pull request and its head commit from the event, so the check
-run and comment land on the pull request. Shards of one job (`--shard`, `--shards`) join one build.
+run and comment land on the pull request. A pull request from a fork gets no OIDC token from
+GitHub (nor secrets), so it can't upload; its screenshots are compared once the change is on a
+branch of the repository.
+
+Shards of one job join one build. `--shard` is counted from 0 and Playwright's `--shard=i/n` from
+1, so a shard uploads with `--shard $((i - 1)) --shards n`. The last shard to upload waits for the
+result; the others say which shards the build still waits for. A re-run starts a new build, so
+re-run every shard's job, not only the failed ones. Outside GitHub Actions, give every shard the
+same `--nonce`; jobs of a matrix that upload the same suite without sharding it need a `--suite`
+each.
+
+Elsewhere the branch comes from GitLab, Buildkite, Jenkins or CircleCI's variables, else git; on
+a detached HEAD with none of them, pass `--branch`.
+
+The CLI waits up to 10 minutes for the result (`--timeout <minutes>`). If the build is still
+running then, it prints where to find it and exits 0, or 2 with `--fail-on-changes`, since the
+result isn't known.
 
 Run `visualtests --help` for every option.
 

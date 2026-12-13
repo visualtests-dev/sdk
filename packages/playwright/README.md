@@ -2,16 +2,20 @@
 
 Deterministic screenshots for visualtests, from Playwright tests or from Ladle stories. Capture
 writes PNGs and a `visualtests.json` sidecar to a directory; `visualtests upload <dir>` sends them.
-Capture never touches the network, so Playwright's sharding, retries and `--last-failed` work as
-usual.
+Capture never touches the network, so Playwright's sharding and retries work as usual. Upload the
+whole suite, though: a build is the suite's complete set, so a run that captured only some tests
+(`--last-failed`, `--grep`) uploads a build in which every screenshot it didn't capture is removed.
 
 Every screenshot is:
 
 - **stabilised:** animations, transitions and the caret off (injected CSS plus Playwright's
-  `animations: "disabled"`); web fonts and images loaded (lazy images made eager); the network
-  idle; and the page the same size on two consecutive checks;
+  `animations: "disabled"`); then up to 5 s for the network to go idle (`networkIdleTimeout`), up
+  to 10 s for web fonts and images to load (`assetTimeout`; lazy images made eager), and the page
+  the same size on two consecutive checks. A wait that runs out doesn't fail the capture: the
+  result's `stabilized` says which, and the double capture below catches what moved;
 - **frozen** when you ask (the fixture and `captureLadle` do by default): `Date` fixed through
-  `page.clock`, `Math.random` seeded, and optionally timers stopped;
+  `page.clock`, `Math.random` seeded, and optionally timers stopped. The fixture freezes every
+  test's `page` as it's made, so before a `beforeEach` hook or the test navigates;
 - **masked:** `mask` elements are painted over and `ignore` elements left visible; both become
   ignore rectangles in image pixels (scroll offset and device scale factor included) that the
   comparison skips;
@@ -64,8 +68,34 @@ Each screenshot's sidecar entry is merged into `visualtests.json` under a lock a
 parallel workers and retries are safe and there is no `afterAll` to forget. Start from an empty
 directory (or delete it) so screenshots of removed tests don't linger.
 
+Names are file paths, so a name two different tests use in one run fails the second test (a retry
+of the same test may write it again), and so does a name differing from another only in case,
+which macOS and Windows store as one file. `: * ? < > | \ "` and control characters are refused:
+Windows can't put them in a file name.
+
 Without the fixture: `screenshot(page, name, options)`, `stabilize(page)` and `freeze(page)` (call
 `freeze` before `page.goto`). Compose the fixture into your own with `test.extend(fixtures())`.
+
+### Sharded in CI
+
+Playwright's shards are counted from 1 and the upload's from 0. Each shard uploads its own
+screenshots, and the shards of one job join one build:
+
+```yaml
+strategy:
+  matrix:
+    shardIndex: [1, 2, 3, 4]
+steps:
+  - uses: actions/checkout@v5
+    with:
+      fetch-depth: 201 # the last 200 commits, among which the build finds its reference
+  # … install dependencies …
+  - run: pnpm exec playwright test --shard=${{ matrix.shardIndex }}/4
+  - run: pnpm exec visualtests upload visualtests --suite pages --shard $(( ${{ matrix.shardIndex }} - 1 )) --shards 4
+```
+
+The last shard to upload waits for the result. A re-run starts a new build, so re-run every
+shard's job, not only the failed ones.
 
 ## Ladle stories
 
@@ -82,8 +112,13 @@ name=WIDTHxHEIGHT[@SCALE]` (repeatable), `--include` and `--exclude` (story id p
 `--concurrency`, `--timeout`, `--no-stability-check`. From code: `captureLadle({ buildDir | url,
 outDir, viewports, include, exclude, concurrency })`.
 
-A story is captured once Ladle has set `data-storyloaded` **and** removed its Suspense spinner:
-Ladle sets the attribute when the story module loads, before React has replaced the fallback.
+A story is captured once it has rendered: Ladle has set `data-storyloaded` **and** removed its
+Suspense spinner (the attribute comes first, when the story module loads), React has no work
+queued (the story renders a commit after the spinner goes), and the story's `waitFor` selector,
+if it has one, is on the page. A story counts as having thrown when the page has an uncaught
+error or unhandled rejection (not the browser's "ResizeObserver loop" notice), or when Ladle's
+error boundary rendered nothing and React logged an error; one that renders nothing without an
+error is reported as rendering nothing.
 
 Stories can set options under `meta.visualtests` (Ladle reads `meta` statically, so use literals):
 

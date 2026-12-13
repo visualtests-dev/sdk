@@ -18,10 +18,42 @@ declare const SidecarSchema: z.ZodObject<{
   }, z.core.$strip>>;
 }, z.core.$strip>;
 type Sidecar = z.infer<typeof SidecarSchema>;
+interface LockOptions {
+  /**
+   * A merge holds the lock for milliseconds, so a lock held by the same owner for this long
+   * (default 10 s) was left by a process that crashed, and is taken over.
+   */
+  staleMs?: number;
+}
+/** Who is writing a screenshot: one test of one test run. */
+export interface Owner {
+  /** The test run; entries a different run left behind don't count. */
+  run: string;
+  /** The test, the same across its retries (Playwright's `testId`). */
+  test: string;
+  /** How to name the test in an error. */
+  title: string;
+}
+export interface MergeOptions extends LockOptions {
+  /** Refuse names another test of the same run already wrote, or that differ from one only in case. */
+  owner?: Owner;
+}
+/** Which test of the run wrote each name, kept beside the sidecar; `visualtests upload` ignores it. */
+export declare const OWNERS_FILE = ".visualtests-owners.json";
+/**
+ * Merge entries into `<dir>/visualtests.json`, replacing entries of the same name.
+ *
+ * Playwright runs tests in several worker processes that all write the same sidecar, so the
+ * read-modify-write happens under a lock file (created exclusively, so one writer has it), and the
+ * file is replaced by a rename, so a reader never sees half of it.
+ */
+export declare function mergeSidecar(dir: string, entries: Readonly<Record<string, SidecarEntry>>, options?: MergeOptions): Promise<Sidecar>;
+/** The sidecar in a directory, or an empty one when there is none yet. */
+export declare function readSidecar(dir: string): Promise<Sidecar>;
 export interface StabilizeOptions {
   /** How long to wait for the network to go idle before capturing anyway (default 5 s). */
   networkIdleTimeout?: number;
-  /** How long to wait for fonts and images (default 10 s). */
+  /** How long to wait for fonts and images before capturing anyway (default 10 s). */
   assetTimeout?: number;
   /** How many times to check the layout size before capturing anyway (default 20). */
   layoutChecks?: number;
@@ -31,14 +63,17 @@ export interface StabilizeOptions {
 export interface Stabilized {
   /** The network went idle within the timeout. */
   networkIdle: boolean;
+  /** Web fonts and images loaded (or failed) within the timeout. */
+  assetsLoaded: boolean;
   /** The page had the same size on two consecutive checks. */
   layoutSettled: boolean;
 }
 export type Geometry = [scrollWidth: number, scrollHeight: number, innerWidth: number, innerHeight: number, devicePixelRatio: number, scrollX: number, scrollY: number];
 /**
  * Get a page ready for a deterministic screenshot: animations, transitions and the caret off;
- * fonts and images loaded; the network idle; and the layout the same size twice in a row.
- * Waits that time out don't fail the capture: the double capture catches what they missed.
+ * the network idle; fonts and images loaded; and the layout the same size twice in a row.
+ * Waits that time out don't fail the capture: the result says which, and the double capture
+ * catches what they missed.
  */
 export declare function stabilize(page: Page, options?: StabilizeOptions): Promise<Stabilized>;
 export declare function geometry(page: Page): Promise<Geometry>;
@@ -78,6 +113,11 @@ export interface ScreenshotOptions extends StabilizeOptions {
    * `captureLadle`, which writes one sidecar at the end.
    */
   record?: (name: string, entry: SidecarEntry) => void;
+  /**
+   * The test taking it, so a name another test of the same run took (or one differing only in
+   * case) fails instead of overwriting it. The Playwright fixture sets it.
+   */
+  owner?: Owner;
 }
 export interface CaptureResult {
   name: string;
@@ -103,25 +143,35 @@ export declare function screenshot(page: Page, name: string, options?: Screensho
 export declare function captureMeta(page: Page, width: number, height: number, scale: number): Promise<Meta>;
 export interface Visualtests {
   /** `screenshot(page, name, options)` for this test's page, into `visualtestsDir`. */
-  screenshot(name: string, options?: Omit<ScreenshotOptions, "outDir" | "record">): Promise<CaptureResult>;
+  screenshot(name: string, options?: Omit<ScreenshotOptions, "outDir" | "record" | "owner">): Promise<CaptureResult>;
 }
 export interface VisualtestsOptions {
   /** Where screenshots and the sidecar go (default `visualtests`); upload it with `visualtests upload`. */
   visualtestsDir: string;
-  /** Freeze `Date` and `Math.random` (and timers, if asked) before the test navigates; `false` to not. */
+  /**
+   * Freeze `Date` and `Math.random` (and timers, if asked) on every test's page as it's made, so
+   * before any hook or test navigates it; `false` to not.
+   */
   visualtestsFreeze: FreezeOptions | false;
 }
 export interface VisualtestsFixtures extends VisualtestsOptions {
   visualtests: Visualtests;
 }
 /**
- * The fixture's setup: freeze the page, then hand the test a `screenshot` bound to it. Each
+ * The fixture's setup: freeze the page (unless `visualtestsFreeze` is false; the fixtures freeze it
+ * earlier, when the page is made), then hand the test a `screenshot` bound to it. Each
  * screenshot's entry is merged into the sidecar under a lock as it is taken, so parallel workers,
  * retries and crashed runs all leave a consistent `visualtests.json`.
  */
 export declare function setupVisualtests(page: Page, options: VisualtestsOptions & {
   project?: string;
+  owner?: Owner;
 }): Promise<Visualtests>;
+/**
+ * The test taking screenshots, for `screenshot`'s collision check. Playwright's workers are child
+ * processes of the run's runner process, so its pid names the run; a retry keeps the `testId`.
+ */
+export declare function ownerOf(testInfo: Pick<TestInfo, "testId" | "titlePath">, run?: string): Owner;
 /**
  * The folder a test's screenshots go under: its project's name when the config has several
  * projects, which run the same tests (say desktop and mobile) and would otherwise write the same
@@ -278,21 +328,4 @@ export interface StaticServer {
  * `index.html`; anything outside the directory or missing is a 404.
  */
 export declare function serveStatic(dir: string): Promise<StaticServer>;
-export interface LockOptions {
-  /**
-   * A merge holds the lock for milliseconds, so a lock still there after this long (default 10 s)
-   * was left by a process that crashed, and is taken over.
-   */
-  staleMs?: number;
-}
-/**
- * Merge entries into `<dir>/visualtests.json`, replacing entries of the same name.
- *
- * Playwright runs tests in several worker processes that all write the same sidecar, so the
- * read-modify-write happens under a lock directory (`mkdir` is atomic), and the file is replaced
- * by a rename, so a reader never sees half of it.
- */
-export declare function mergeSidecar(dir: string, entries: Readonly<Record<string, SidecarEntry>>, options?: LockOptions): Promise<Sidecar>;
-/** The sidecar in a directory, or an empty one when there is none yet. */
-export declare function readSidecar(dir: string): Promise<Sidecar>;
-export { expect };
+export { type LockOptions, expect };

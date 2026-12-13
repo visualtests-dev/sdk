@@ -1,8 +1,9 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { chromium } from "@playwright/test";
 import { z } from "zod";
 import { arch, platform, release } from "node:os";
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 // ../shared/src/limits.ts
 /** Hard limits that protect the service regardless of plan. See issue #1, "Limits". */
@@ -1015,18 +1016,81 @@ function toIgnoreRects(boxes, frame) {
 	}
 	return rects;
 }
+// src/lock.ts
+/**
+* Run `body` holding the lock at `lock`: a file created exclusively, holding a token for its
+* holder. A lock whose token stays the same for `staleMs` is taken over by renaming it aside
+* (only one waiter's rename can succeed) and checking it was the stale one. A holder removes the
+* lock only while it still holds its own token, so a writer that was taken over never removes
+* the lock of the writer that took over.
+*/
+async function withLock(lock, options, body) {
+	const staleMs = options.staleMs ?? 1e4;
+	const token = `${process.pid}.${randomUUID()}`;
+	let seen;
+	let since = Date.now();
+	for (;;) {
+		try {
+			await writeFile(lock, token, { flag: "wx" });
+			break;
+		} catch (error) {
+			if (error.code !== "EEXIST") throw error;
+		}
+		const holder = await holderOf(lock);
+		if (holder !== seen) {
+			seen = holder;
+			since = Date.now();
+		} else if (Date.now() - since > staleMs) {
+			await takeOver(lock, holder, token);
+			seen = void 0;
+			continue;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 5 + Math.random() * 20));
+	}
+	try {
+		return await body();
+	} finally {
+		if (await holderOf(lock) === token) await rm(lock, { force: true });
+	}
+}
+/** The lock's token; "" when it's gone, being written, or isn't a file (an older version's directory). */
+function holderOf(lock) {
+	return readFile(lock, "utf8").catch(() => "");
+}
+/**
+* Move a stale lock aside and delete it. If what was moved is no longer the stale lock (another
+* waiter took over and locked again in between), it goes back, unless a newer lock is there.
+*/
+async function takeOver(lock, stale, token) {
+	const aside = `${lock}.${token}.stale`;
+	try {
+		await rename(lock, aside);
+	} catch {
+		return;
+	}
+	if (await holderOf(aside) !== stale) try {
+		await link(aside, lock);
+	} catch {}
+	await rm(aside, {
+		recursive: true,
+		force: true
+	});
+}
 // src/sidecar.ts
+/** Which test of the run wrote each name, kept beside the sidecar; `visualtests upload` ignores it. */
+const OWNERS_FILE = ".visualtests-owners.json";
 /**
 * Merge entries into `<dir>/visualtests.json`, replacing entries of the same name.
 *
 * Playwright runs tests in several worker processes that all write the same sidecar, so the
-* read-modify-write happens under a lock directory (`mkdir` is atomic), and the file is replaced
-* by a rename, so a reader never sees half of it.
+* read-modify-write happens under a lock file (created exclusively, so one writer has it), and the
+* file is replaced by a rename, so a reader never sees half of it.
 */
 async function mergeSidecar(dir, entries, options = {}) {
 	await mkdir(dir, { recursive: true });
 	const path = join(dir, SIDECAR_FILE);
 	return withLock(`${path}.lock`, options, async () => {
+		if (options.owner) await claim(dir, Object.keys(entries), options.owner);
 		const current = await readSidecar(dir);
 		const merged = Object.entries({
 			...current.screenshots,
@@ -1036,11 +1100,35 @@ async function mergeSidecar(dir, entries, options = {}) {
 			version: 1,
 			screenshots: Object.fromEntries(merged)
 		};
-		const temporary = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-		await writeFile(temporary, `${JSON.stringify(next, null, "	")}\n`);
-		await rename(temporary, path);
+		await replace(path, `${JSON.stringify(next, null, "	")}\n`);
 		return next;
 	});
+}
+/**
+* Record `owner` as the writer of `names`, or throw when another test of the same run wrote one
+* of them, or a name that differs only in case: macOS and Windows file systems store those as one
+* file, so one screenshot would silently replace the other.
+*/
+async function claim(dir, names, owner) {
+	const path = join(dir, OWNERS_FILE);
+	let owners = {};
+	try {
+		owners = JSON.parse(await readFile(path, "utf8"));
+	} catch {}
+	const mine = Object.entries(owners).filter(([, other]) => other.run === owner.run);
+	for (const name of names) for (const [taken, other] of mine) {
+		if (taken.toLowerCase() !== name.toLowerCase()) continue;
+		if (taken !== name) throw new Error(`screenshot "${name}" differs only in case from "${taken}" (written by ${other.title}): macOS and Windows store them as one file; rename one`);
+		if (other.test !== owner.test) throw new Error(`screenshot "${name}" was already written by another test in this run (${other.title}); give each test's screenshots their own names`);
+	}
+	const next = Object.fromEntries([...mine, ...names.map((name) => [name, owner])]);
+	await replace(path, `${JSON.stringify(next)}\n`);
+}
+/** Write a file through a temporary one and a rename, so a reader never sees half of it. */
+async function replace(path, text) {
+	const temporary = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+	await writeFile(temporary, text);
+	await rename(temporary, path);
 }
 /** The sidecar in a directory, or an empty one when there is none yet. */
 async function readSidecar(dir) {
@@ -1058,33 +1146,6 @@ async function readSidecar(dir) {
 	const parsed = SidecarSchema.safeParse(JSON.parse(text));
 	if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
 	return parsed.data;
-}
-async function withLock(lock, options, body) {
-	const staleMs = options.staleMs ?? 1e4;
-	let started = Date.now();
-	for (;;) try {
-		await mkdir(lock);
-		break;
-	} catch (error) {
-		if (error.code !== "EEXIST") throw error;
-		if (Date.now() - started > staleMs) {
-			await rm(lock, {
-				recursive: true,
-				force: true
-			});
-			started = Date.now();
-			continue;
-		}
-		await new Promise((resolve) => setTimeout(resolve, 5 + Math.random() * 20));
-	}
-	try {
-		return await body();
-	} finally {
-		await rm(lock, {
-			recursive: true,
-			force: true
-		});
-	}
 }
 // src/agent.ts
 /** Animations, transitions and the caret off; scrolling instant. */
@@ -1159,7 +1220,8 @@ function ladleStoryState(waitFor) {
 /**
 * An init script that records, before any page script runs, what `ladleStoryState` reads:
 *
-* - Uncaught errors and unhandled rejections, in the page, as they happen. Playwright's
+* - Uncaught errors and unhandled rejections, in the page, as they happen (not the browser's
+*   "ResizeObserver loop" notices, which nothing threw). Playwright's
 *   `pageerror` reaches Node on its own schedule; recorded here, an error thrown while the story
 *   rendered is seen by the same check that would otherwise call the story ready.
 * - What the page passes to `console.error`, where React reports errors an error boundary caught.
@@ -1174,7 +1236,12 @@ function ladleStoryState(waitFor) {
 const WATCH_PAGE = `(() => {
 	const uncaught = (window.__visualtestsUncaught = []);
 	const describe = (value) => (value instanceof Error ? value.message : String(value));
-	window.addEventListener("error", (event) => uncaught.push(describe(event.error ?? event.message)));
+	window.addEventListener("error", (event) => {
+		// A ResizeObserver whose callback resized what it observes leaves notifications for the next
+		// frame, and the browser reports that as an error event: a notice, not something that threw.
+		if (/^ResizeObserver loop/.test(event.message)) return;
+		uncaught.push(describe(event.error ?? event.message));
+	});
 	window.addEventListener("unhandledrejection", (event) => uncaught.push(describe(event.reason)));
 
 	const original = console.error;
@@ -1221,13 +1288,14 @@ const FIRST_ERROR = `(window.__visualtestsUncaught || [])[0] || (window.__visual
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /**
 * Get a page ready for a deterministic screenshot: animations, transitions and the caret off;
-* fonts and images loaded; the network idle; and the layout the same size twice in a row.
-* Waits that time out don't fail the capture: the double capture catches what they missed.
+* the network idle; fonts and images loaded; and the layout the same size twice in a row.
+* Waits that time out don't fail the capture: the result says which, and the double capture
+* catches what they missed.
 */
 async function stabilize(page, options = {}) {
 	await page.addStyleTag({ content: STABILIZE_CSS });
 	const networkIdle = await page.waitForLoadState("networkidle", { timeout: options.networkIdleTimeout ?? 5e3 }).then(() => true).catch(() => false);
-	await withTimeout(page.evaluate(WAIT_FOR_ASSETS), options.assetTimeout ?? 1e4, "fonts and images to load");
+	const assetsLoaded = await within(page.evaluate(WAIT_FOR_ASSETS), options.assetTimeout ?? 1e4);
 	let previous = "";
 	let layoutSettled = false;
 	for (let check = 0; check < (options.layoutChecks ?? 20); check++) {
@@ -1242,19 +1310,21 @@ async function stabilize(page, options = {}) {
 	}
 	return {
 		networkIdle,
+		assetsLoaded,
 		layoutSettled
 	};
 }
 function geometry(page) {
 	return page.evaluate(PAGE_GEOMETRY);
 }
-async function withTimeout(promise, ms, what) {
+/** Whether `promise` resolves within `ms`; it rejecting (the page closed, say) still throws. */
+async function within(promise, ms) {
 	let timer;
-	const timeout = new Promise((_, reject) => {
-		timer = setTimeout(() => reject(/* @__PURE__ */ new Error(`timed out after ${ms} ms waiting for ${what}`)), ms);
+	const timeout = new Promise((resolve) => {
+		timer = setTimeout(() => resolve(false), ms);
 	});
 	try {
-		return await Promise.race([promise, timeout]);
+		return await Promise.race([promise.then(() => true), timeout]);
 	} finally {
 		clearTimeout(timer);
 	}
@@ -1274,6 +1344,8 @@ async function freeze(page, options = {}) {
 	if (options.random !== false) await page.addInitScript({ content: seededRandom(options.random ?? 1) });
 }
 // src/screenshot.ts
+/** Characters Windows doesn't allow in a file name; `/` separates folders everywhere. */
+const NOT_ON_WINDOWS = /[:*?<>|\\"]/;
 /**
 * Take a deterministic screenshot: stabilise the page, turn `mask` and `ignore` elements into
 * ignore rectangles, capture twice to detect instability, and write `<outDir>/<name>.png` plus
@@ -1281,6 +1353,8 @@ async function freeze(page, options = {}) {
 */
 async function screenshot(page, name, options = {}) {
 	if (!ScreenshotNameSchema.safeParse(name).success || name.split("/").some((part) => part === "." || part === "..")) throw new Error(`invalid screenshot name ${JSON.stringify(name)}: use printable path segments like "pages/home"`);
+	const bad = NOT_ON_WINDOWS.exec(name)?.[0];
+	if (bad !== void 0) throw new Error(`invalid screenshot name ${JSON.stringify(name)}: ${JSON.stringify(bad)} can't be in a file name on Windows (nor can : * ? < > | \\ or ")`);
 	const outDir = options.outDir ?? "visualtests";
 	const fullPage = options.fullPage ?? false;
 	const stabilized = await stabilize(page, options);
@@ -1314,15 +1388,15 @@ async function screenshot(page, name, options = {}) {
 		...options.meta
 	};
 	const path = join(outDir, `${name}.png`);
-	await mkdir(dirname(path), { recursive: true });
-	await writeFile(path, bytes);
 	const entry = {
 		ignore,
 		meta,
 		...unstable ? { unstable } : {}
 	};
 	if (options.record) options.record(name, entry);
-	else await mergeSidecar(outDir, { [name]: entry });
+	else await mergeSidecar(outDir, { [name]: entry }, { owner: options.owner });
+	await mkdir(dirname(path), { recursive: true });
+	await writeFile(path, bytes);
 	return {
 		name,
 		path,
@@ -1649,4 +1723,4 @@ async function pool(items, limit, work) {
 	};
 	await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
 }
-export { readSidecar as _, selected as a, watchStoryPage as c, screenshot as d, FROZEN_TIME as f, mergeSidecar as g, stabilize as h, listStories as i, serveStatic as l, geometry as m, StoryOptionsSchema as n, storyViewports as o, freeze as p, captureLadle as r, waitForStory as s, DEFAULT_VIEWPORTS as t, captureMeta as u, toIgnoreRects as v };
+export { mergeSidecar as _, selected as a, watchStoryPage as c, screenshot as d, FROZEN_TIME as f, OWNERS_FILE as g, stabilize as h, listStories as i, serveStatic as l, geometry as m, StoryOptionsSchema as n, storyViewports as o, freeze as p, captureLadle as r, waitForStory as s, DEFAULT_VIEWPORTS as t, captureMeta as u, readSidecar as v, toIgnoreRects as y };
