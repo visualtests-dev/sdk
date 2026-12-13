@@ -813,7 +813,14 @@ z.object({
 	stored: z.boolean(),
 	images: z.number().int().positive()
 });
-z.object({ build: BuildSchema });
+z.object({
+	build: BuildSchema,
+	/**
+	* The page the build is reviewed on: its pull request's, or the build's own. Optional because
+	* services from before it was added don't send it.
+	*/
+	review_url: z.string().url().optional()
+});
 z.object({ signed_out: z.literal(true) });
 const RoleSchema = z.enum([
 	"viewer",
