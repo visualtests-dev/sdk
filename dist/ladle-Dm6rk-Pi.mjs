@@ -1,9 +1,9 @@
-import { link, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { chromium } from "@playwright/test";
 import { z } from "zod";
 import { arch, platform, release } from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 // ../shared/src/limits.ts
 /** Hard limits that protect the service regardless of plan. See issue #1, "Limits". */
@@ -987,11 +987,7 @@ Array.from({ length: 256 }, (_, n) => {
 	return c >>> 0;
 });
 // ../shared/src/sidecar.ts
-/**
-* The sidecar a capture run writes next to its PNGs. `visualtests upload` reads every one under
-* the uploaded directory; names in it are relative to the sidecar's own directory.
-*/
-const SIDECAR_FILE = "visualtests.json";
+/** What a capture records about one screenshot besides its pixels. */
 const SidecarEntrySchema = z.object({
 	/** Rectangles the comparison ignores, in image pixels. */
 	ignore: z.array(RectSchema).max(LIMITS.ignoreRectsPerScreenshot).default([]),
@@ -1000,7 +996,36 @@ const SidecarEntrySchema = z.object({
 	/** Two captures of the same page differed. */
 	unstable: z.boolean().optional()
 });
-const SidecarSchema = z.object({
+/**
+* The file beside each screenshot: `<file>.png` is described by `<file>.png.visualtests.json` in
+* the same directory. `visualtests upload` pairs the two and never uploads the JSON; when a
+* directory has any, it uploads only the PNGs that have one, under the name the sidecar gives.
+*/
+const SIDECAR_SUFFIX = ".visualtests.json";
+/** The Playwright test that wrote a screenshot. Kept out of what is uploaded. */
+const SidecarTestSchema = z.object({
+	/** Playwright's `testId`; it differs between `--repeat-each` repeats. */
+	id: z.string(),
+	/**
+	* The project and title path: one test across its retries and repeats, and unique in a run
+	* (Playwright refuses two tests with the same title in one file). Upload compares this.
+	*/
+	title: z.string(),
+	retry: z.number().int().nonnegative(),
+	repeat: z.number().int().nonnegative()
+});
+const ScreenshotSidecarSchema = SidecarEntrySchema.extend({
+	version: z.literal(2),
+	/**
+	* The screenshot's name. The Playwright fixture writes into Playwright's per-test output
+	* folder, whose path isn't the name; without one, the name is the PNG's path.
+	*/
+	name: ScreenshotNameSchema.optional(),
+	/** The PNG this describes; upload refuses a pair that doesn't match (an interrupted capture). */
+	sha256: Sha256Schema.optional(),
+	test: SidecarTestSchema.optional()
+});
+z.object({
 	version: z.literal(1),
 	screenshots: z.record(ScreenshotNameSchema, SidecarEntrySchema)
 });
@@ -1028,136 +1053,91 @@ function toIgnoreRects(boxes, frame) {
 	}
 	return rects;
 }
-// src/lock.ts
+// src/sidecar.ts
+/** The sidecar beside a screenshot: `<outDir>/<name>.png.visualtests.json`. */
+function sidecarPath(outDir, name) {
+	return join(outDir, `${name}.png${SIDECAR_SUFFIX}`);
+}
 /**
-* Run `body` holding the lock at `lock`: a file created exclusively, holding a token for its
-* holder. A lock whose token stays the same for `staleMs` is taken over by renaming it aside
-* (only one waiter's rename can succeed) and checking it was the stale one. A holder removes the
-* lock only while it still holds its own token, so a writer that was taken over never removes
-* the lock of the writer that took over.
+* Write `<outDir>/<name>.png` and its sidecar `<name>.png.visualtests.json`, which names it and,
+* from the Playwright fixture, the test that took it. Nothing is shared between screenshots, so
+* parallel writers need no lock; which test took a name is checked by `visualtests upload`,
+* which sees every test's output (the fixture writes into each test's own output folder).
+*
+* Both files are written in full to temporary files in the same directory, then renamed into
+* place, so neither is ever seen half-written. The sidecar goes first: one whose PNG never arrived
+* describes nothing, and upload ignores it; and because it records the PNG's SHA-256, upload
+* refuses a new sidecar beside an older PNG (a capture stopped between the two renames) rather
+* than apply the wrong ignore regions.
 */
-async function withLock(lock, options, body) {
-	const staleMs = options.staleMs ?? 1e4;
-	const token = `${process.pid}.${randomUUID()}`;
-	let seen;
-	let since = Date.now();
-	for (;;) {
-		try {
-			await writeFile(lock, token, { flag: "wx" });
-			break;
-		} catch (error) {
-			if (error.code !== "EEXIST") throw error;
-		}
-		const holder = await holderOf(lock);
-		if (holder !== seen) {
-			seen = holder;
-			since = Date.now();
-		} else if (Date.now() - since > staleMs) {
-			await takeOver(lock, holder, token);
-			seen = void 0;
-			continue;
-		}
-		await new Promise((resolve) => setTimeout(resolve, 5 + Math.random() * 20));
-	}
+async function writeScreenshot(outDir, name, bytes, entry, test) {
+	const png = join(outDir, `${name}.png`);
+	const sidecar = sidecarPath(outDir, name);
+	await mkdir(dirname(png), { recursive: true });
+	await clearCaseVariants(outDir, name, test);
+	const tag = `${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+	const pngTemp = `${png}.${tag}`;
+	const sidecarTemp = `${sidecar}.${tag}`;
+	const content = {
+		version: 2,
+		name,
+		sha256: createHash("sha256").update(bytes).digest("hex"),
+		...entry,
+		...test ? { test } : {}
+	};
 	try {
-		return await body();
+		await writeFile(sidecarTemp, `${JSON.stringify(content, null, "	")}\n`);
+		await writeFile(pngTemp, bytes);
+		await rename(sidecarTemp, sidecar);
+		await rename(pngTemp, png);
 	} finally {
-		if (await holderOf(lock) === token) await rm(lock, { force: true });
+		await rm(sidecarTemp, { force: true });
+		await rm(pngTemp, { force: true });
 	}
-}
-/** The lock's token; "" when it's gone, being written, or isn't a file (an older version's directory). */
-function holderOf(lock) {
-	return readFile(lock, "utf8").catch(() => "");
+	return png;
 }
 /**
-* Move a stale lock aside and delete it. If what was moved is no longer the stale lock (another
-* waiter took over and locked again in between), it goes back, unless a newer lock is there.
+* A name differing only in case is one file on macOS and Windows, so this screenshot would land on
+* the other one. In a test's own output folder the other is this test's: refused. Elsewhere (Ladle's
+* `--out`, `screenshot()` on its own) it is left from an earlier capture: removed, with its PNG.
 */
-async function takeOver(lock, stale, token) {
-	const aside = `${lock}.${token}.stale`;
+async function clearCaseVariants(outDir, name, test) {
+	for (const other of await namesLike(outDir, name)) {
+		if (other === name) continue;
+		if (test) throw new Error(`screenshot "${name}" differs only in case from "${other}", which this test took: macOS and Windows store them as one file; rename one`);
+		await rm(join(outDir, `${other}.png`), { force: true });
+		await rm(sidecarPath(outDir, other), { force: true });
+	}
+}
+/**
+* The names on disk equal to `name` ignoring case, each path segment matched separately: on a
+* case-sensitive file system `Pages/home` and `pages/home` can both exist.
+*/
+async function namesLike(outDir, name) {
+	const segments = name.split("/");
+	let found = [""];
+	for (const [index, segment] of segments.entries()) {
+		const last = index === segments.length - 1;
+		const next = /* @__PURE__ */ new Set();
+		for (const prefix of found) for (const entry of await readdir(join(outDir, prefix), { withFileTypes: true })) {
+			const stem = last ? screenshotStem(entry.name) : entry.isDirectory() ? entry.name : void 0;
+			if (stem?.toLowerCase() === segment.toLowerCase()) next.add(prefix ? `${prefix}/${stem}` : stem);
+		}
+		found = [...next];
+	}
+	return found;
+}
+/** `home` for `home.png` and `home.png.visualtests.json`; undefined for any other file. */
+function screenshotStem(file) {
+	return /^(.+)\.png(\.visualtests\.json)?$/.exec(file)?.[1];
+}
+/** A sidecar's contents, or undefined when it's missing or isn't one. */
+async function readSidecarFile(path) {
 	try {
-		await rename(lock, aside);
+		return ScreenshotSidecarSchema.parse(JSON.parse(await readFile(path, "utf8")));
 	} catch {
 		return;
 	}
-	if (await holderOf(aside) !== stale) try {
-		await link(aside, lock);
-	} catch {}
-	await rm(aside, {
-		recursive: true,
-		force: true
-	});
-}
-// src/sidecar.ts
-/** Which test of the run wrote each name, kept beside the sidecar; `visualtests upload` ignores it. */
-const OWNERS_FILE = ".visualtests-owners.json";
-/**
-* Merge entries into `<dir>/visualtests.json`, replacing entries of the same name.
-*
-* Playwright runs tests in several worker processes that all write the same sidecar, so the
-* read-modify-write happens under a lock file (created exclusively, so one writer has it), and the
-* file is replaced by a rename, so a reader never sees half of it.
-*/
-async function mergeSidecar(dir, entries, options = {}) {
-	await mkdir(dir, { recursive: true });
-	const path = join(dir, SIDECAR_FILE);
-	return withLock(`${path}.lock`, options, async () => {
-		if (options.owner) await claim(dir, Object.keys(entries), options.owner);
-		const current = await readSidecar(dir);
-		const merged = Object.entries({
-			...current.screenshots,
-			...entries
-		}).sort(([a], [b]) => a < b ? -1 : 1);
-		const next = {
-			version: 1,
-			screenshots: Object.fromEntries(merged)
-		};
-		await replace(path, `${JSON.stringify(next, null, "	")}\n`);
-		return next;
-	});
-}
-/**
-* Record `owner` as the writer of `names`, or throw when another test of the same run wrote one
-* of them, or a name that differs only in case: macOS and Windows file systems store those as one
-* file, so one screenshot would silently replace the other.
-*/
-async function claim(dir, names, owner) {
-	const path = join(dir, OWNERS_FILE);
-	let owners = {};
-	try {
-		owners = JSON.parse(await readFile(path, "utf8"));
-	} catch {}
-	const mine = Object.entries(owners).filter(([, other]) => other.run === owner.run);
-	for (const name of names) for (const [taken, other] of mine) {
-		if (taken.toLowerCase() !== name.toLowerCase()) continue;
-		if (taken !== name) throw new Error(`screenshot "${name}" differs only in case from "${taken}" (written by ${other.title}): macOS and Windows store them as one file; rename one`);
-		if (other.test !== owner.test) throw new Error(`screenshot "${name}" was already written by another test in this run (${other.title}); give each test's screenshots their own names`);
-	}
-	const next = Object.fromEntries([...mine, ...names.map((name) => [name, owner])]);
-	await replace(path, `${JSON.stringify(next)}\n`);
-}
-/** Write a file through a temporary one and a rename, so a reader never sees half of it. */
-async function replace(path, text) {
-	const temporary = `${path}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
-	await writeFile(temporary, text);
-	await rename(temporary, path);
-}
-/** The sidecar in a directory, or an empty one when there is none yet. */
-async function readSidecar(dir) {
-	const path = join(dir, SIDECAR_FILE);
-	let text;
-	try {
-		text = await readFile(path, "utf8");
-	} catch (error) {
-		if (error.code === "ENOENT") return {
-			version: 1,
-			screenshots: {}
-		};
-		throw error;
-	}
-	const parsed = SidecarSchema.safeParse(JSON.parse(text));
-	if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
-	return parsed.data;
 }
 // src/agent.ts
 /** Animations, transitions and the caret off; scrolling instant. */
@@ -1361,7 +1341,7 @@ const NOT_ON_WINDOWS = /[:*?<>|\\"]/;
 /**
 * Take a deterministic screenshot: stabilise the page, turn `mask` and `ignore` elements into
 * ignore rectangles, capture twice to detect instability, and write `<outDir>/<name>.png` plus
-* its entry in `<outDir>/visualtests.json`, which `visualtests upload <outDir>` reads.
+* its sidecar `<outDir>/<name>.png.visualtests.json`, which `visualtests upload <outDir>` reads.
 */
 async function screenshot(page, name, options = {}) {
 	if (!ScreenshotNameSchema.safeParse(name).success || name.split("/").some((part) => part === "." || part === "..")) throw new Error(`invalid screenshot name ${JSON.stringify(name)}: use printable path segments like "pages/home"`);
@@ -1399,19 +1379,13 @@ async function screenshot(page, name, options = {}) {
 		...await captureMeta(page, innerWidth, innerHeight, scale),
 		...options.meta
 	};
-	const path = join(outDir, `${name}.png`);
-	const entry = {
-		ignore,
-		meta,
-		...unstable ? { unstable } : {}
-	};
-	if (options.record) options.record(name, entry);
-	else await mergeSidecar(outDir, { [name]: entry }, { owner: options.owner });
-	await mkdir(dirname(path), { recursive: true });
-	await writeFile(path, bytes);
 	return {
 		name,
-		path,
+		path: await writeScreenshot(outDir, name, bytes, {
+			ignore,
+			meta,
+			...unstable ? { unstable } : {}
+		}, options.test),
 		width,
 		height,
 		ignore,
@@ -1538,7 +1512,7 @@ const StoryOptionsSchema = z.object({
 const MetaJsonSchema = z.object({ stories: z.record(z.string(), z.object({ meta: z.record(z.string(), z.unknown()).optional() })) });
 /**
 * Capture every Ladle story at every viewport into `<outDir>/stories/<story id>/<viewport>.png`,
-* with the same stabilisation as `screenshot`, and write `<outDir>/visualtests.json`.
+* with the same stabilisation as `screenshot`, each with its sidecar `<viewport>.png.visualtests.json`.
 *
 * A story that throws, renders nothing, can't be found or never finishes rendering is reported in
 * `failed` with the reason; the other stories are still captured.
@@ -1592,11 +1566,10 @@ async function captureLadle(options) {
 			recursive: true,
 			force: true
 		});
-		const entries = {};
 		await pool(tasks, options.concurrency ?? 4, async (task) => {
 			const name = `stories/${task.id}/${task.viewport.name}`;
 			try {
-				const shot = await captureStory(browser, base, name, task.id, task.options, task.viewport, options, entries);
+				const shot = await captureStory(browser, base, name, task.id, task.options, task.viewport, options);
 				result.captured.push(shot);
 				log(`${shot.unstable ? "unstable " : ""}${name}`);
 			} catch (error) {
@@ -1607,7 +1580,6 @@ async function captureLadle(options) {
 				log(`failed ${name}: ${error.message}`);
 			}
 		});
-		await mergeSidecar(options.outDir, entries);
 		const byName = (a, b) => a.name < b.name ? -1 : 1;
 		result.captured.sort(byName);
 		result.failed.sort(byName);
@@ -1653,7 +1625,7 @@ function storyViewports(story, viewports) {
 	}
 	return chosen;
 }
-async function captureStory(browser, base, name, id, story, viewport, options, entries) {
+async function captureStory(browser, base, name, id, story, viewport, options) {
 	const context = await browser.newContext({
 		viewport: {
 			width: viewport.width,
@@ -1679,9 +1651,6 @@ async function captureStory(browser, base, name, id, story, viewport, options, e
 			meta: {
 				story: id,
 				viewport_name: viewport.name
-			},
-			record: (entryName, entry) => {
-				entries[entryName] = entry;
 			}
 		});
 	} finally {
@@ -1735,4 +1704,4 @@ async function pool(items, limit, work) {
 	};
 	await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
 }
-export { mergeSidecar as _, selected as a, watchStoryPage as c, screenshot as d, FROZEN_TIME as f, OWNERS_FILE as g, stabilize as h, listStories as i, serveStatic as l, geometry as m, StoryOptionsSchema as n, storyViewports as o, freeze as p, captureLadle as r, waitForStory as s, DEFAULT_VIEWPORTS as t, captureMeta as u, readSidecar as v, toIgnoreRects as y };
+export { sidecarPath as _, selected as a, watchStoryPage as c, screenshot as d, FROZEN_TIME as f, readSidecarFile as g, stabilize as h, listStories as i, serveStatic as l, geometry as m, StoryOptionsSchema as n, storyViewports as o, freeze as p, captureLadle as r, waitForStory as s, DEFAULT_VIEWPORTS as t, captureMeta as u, writeScreenshot as v, toIgnoreRects as y };

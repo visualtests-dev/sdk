@@ -1,10 +1,14 @@
 # @visualtests/playwright
 
 Deterministic screenshots for visualtests, from Playwright tests or from Ladle stories. Capture
-writes PNGs and a `visualtests.json` sidecar to a directory; `visualtests upload <dir>` sends them.
-Capture never touches the network, so Playwright's sharding and retries work as usual. Upload the
-whole suite, though: a build is the suite's complete set, so a run that captured only some tests
-(`--last-failed`, `--grep`) uploads a build in which every screenshot it didn't capture is removed.
+writes each screenshot as a PNG with a small sidecar file beside it (its name, ignore regions and
+browser details); `visualtests upload <dir>` sends them. Capture never touches the network, so
+Playwright's sharding and retries work as usual.
+
+Upload the whole suite, though: a build is the suite's complete set. Playwright empties
+`test-results` at the start of every run, so after a run of only some tests (`--last-failed`,
+`--grep`) it holds only their screenshots, and a build uploaded from it reports every other
+screenshot as removed. Re-run the whole suite before uploading.
 
 Every screenshot is:
 
@@ -49,7 +53,6 @@ import type { VisualtestsOptions } from "@visualtests/playwright";
 
 export default defineConfig<VisualtestsOptions>({
 	use: {
-		visualtestsDir: "visualtests", // default
 		visualtestsFreeze: { time: "2026-01-01T00:00:00Z" }, // or false; { timers: true } stops timers too
 	},
 });
@@ -57,21 +60,25 @@ export default defineConfig<VisualtestsOptions>({
 
 ```bash
 pnpm exec playwright test
-pnpm exec visualtests upload visualtests --suite pages
+pnpm exec visualtests upload test-results --suite pages
 ```
 
+Each screenshot goes into its test's own output folder under `test-results` (Playwright's
+`testInfo.outputDir`), as `<name>.png` with `<name>.png.visualtests.json` beside it, as it's
+taken: workers share no file, there is no `afterAll` to forget, and since Playwright empties
+`test-results` at the start of a run, screenshots of removed tests never linger. Upload reads only
+the PNGs that have a sidecar, so Playwright's own failure screenshots and traces there are left
+alone. Set Playwright's `outputDir` to move the folder.
+
 With several projects (say `desktop` and `mobile`), which run the same tests, each project's
-screenshots go in a folder named after it (`mobile/pages/pricing`), so they don't overwrite each
-other. With one project, names are used as given.
+screenshot names start with its name (`mobile/pages/pricing`). With one project, names are used as
+given.
 
-Each screenshot's sidecar entry is merged into `visualtests.json` under a lock as it's taken, so
-parallel workers and retries are safe and there is no `afterAll` to forget. Start from an empty
-directory (or delete it) so screenshots of removed tests don't linger.
-
-Names are file paths, so a name two different tests use in one run fails the second test (a retry
-of the same test may write it again), and so does a name differing from another only in case,
-which macOS and Windows store as one file. `: * ? < > | \ "` and control characters are refused:
-Windows can't put them in a file name.
+A name belongs to one test. Upload refuses a name two different tests took, and names differing
+only in case, which macOS and Windows store as one file; it names both tests. A retried test leaves
+each attempt's screenshot, and its last attempt counts; with `--repeat-each`, the last repeat.
+Names are file paths: `: * ? < > | \ "` and control characters are refused, since Windows can't put
+them in a file name.
 
 Without the fixture: `screenshot(page, name, options)`, `stabilize(page)` and `freeze(page)` (call
 `freeze` before `page.goto`). Compose the fixture into your own with `test.extend(fixtures())`.
@@ -91,7 +98,7 @@ steps:
       fetch-depth: 201 # the last 200 commits, among which the build finds its reference
   # … install dependencies …
   - run: pnpm exec playwright test --shard=${{ matrix.shardIndex }}/4
-  - run: pnpm exec visualtests upload visualtests --suite pages --shard $(( ${{ matrix.shardIndex }} - 1 )) --shards 4
+  - run: pnpm exec visualtests upload test-results --suite pages --shard $(( ${{ matrix.shardIndex }} - 1 )) --shards 4
 ```
 
 The last shard to upload waits for the result. A re-run starts a new build, so re-run every
@@ -143,27 +150,34 @@ capture tools, don't install them. Capturing and uploading stay separate steps e
 
 ## Sidecar format
 
+Each `<file>.png` has its own `<file>.png.visualtests.json` beside it:
+
 ```json
 {
-	"version": 1,
-	"screenshots": {
-		"stories/button--primary/desktop": {
-			"ignore": [[182, 114, 87, 16]],
-			"meta": {
-				"browser": "chromium",
-				"browser_version": "160.0.8195.19",
-				"viewport": "1280x800",
-				"device_scale_factor": 1,
-				"os": "linux",
-				"os_version": "6.8.0",
-				"arch": "x64"
-			},
-			"unstable": true
-		}
-	}
+	"version": 2,
+	"name": "pages/pricing",
+	"sha256": "9f2c…",
+	"ignore": [[182, 114, 87, 16]],
+	"meta": {
+		"browser": "chromium",
+		"browser_version": "160.0.8195.19",
+		"viewport": "1280x800",
+		"device_scale_factor": 1,
+		"os": "linux",
+		"os_version": "6.8.0",
+		"arch": "x64"
+	},
+	"unstable": true,
+	"test": { "id": "4b1e…", "title": "pricing.spec.ts › pricing", "retry": 0, "repeat": 0 }
 }
 ```
 
-Names are relative to the sidecar's directory. The schema is `SidecarSchema` in
-`@visualtests/shared`. `visualtests upload` applies `ignore` and `meta`, and sends `unstable` as
-`meta.unstable`.
+The schema is `ScreenshotSidecarSchema` in `@visualtests/shared`. `visualtests upload` uploads
+the PNG as `name` (its path under the directory when there is none), applies `ignore` and `meta`,
+and sends `unstable` as `meta.unstable`. `sha256` is the PNG's: upload refuses a sidecar beside
+another image, which a capture stopped between writing the two leaves. `test` (written by the
+fixture) is for the checks on names and isn't uploaded. Each file is written whole to a temporary
+file and renamed into place, the sidecar first, so neither is ever seen half-written.
+
+When a directory has no sidecars, upload sends every PNG under it, named by its path, and still
+reads the single `visualtests.json` (version 1) that earlier versions of this package wrote.
