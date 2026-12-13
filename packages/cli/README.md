@@ -1,11 +1,18 @@
 # @visualtests/cli
 
-The `visualtests` command uploads a directory of screenshots (and the `visualtests.json` sidecar
-`@visualtests/playwright` writes) to visualtests, then waits for the comparison.
+The `visualtests` command uploads a directory of screenshots to visualtests, then waits for the
+comparison.
 
 ```bash
-pnpm exec visualtests upload visualtests --suite pages
+pnpm exec visualtests upload test-results --suite pages
 ```
+
+Where `@visualtests/playwright` captured, each screenshot is a PNG with a
+`<file>.png.visualtests.json` sidecar beside it, giving its name, ignore regions and browser
+details; only those PNGs are uploaded, so Playwright's own failure screenshots in `test-results`
+aren't. A name two different tests took (or names differing only in case) fails the upload, naming
+both tests; of a retried test, the last attempt counts. A directory without sidecars (another
+tool's PNGs) is uploaded whole, each PNG named by its path without `.png`.
 
 It talks to `https://api.visualtests.dev` unless `--api` or `$VISUALTESTS_API` says otherwise.
 
@@ -30,7 +37,7 @@ steps:
     with:
       fetch-depth: 201 # the last 200 commits, among which the build finds its reference
   # … install dependencies and run your Playwright tests …
-  - run: pnpm exec visualtests upload visualtests --suite pages
+  - run: pnpm exec visualtests upload test-results --suite pages
 ```
 
 With less history (`actions/checkout` fetches one commit by default) the CLI warns that the clone is

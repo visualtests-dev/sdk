@@ -1,35 +1,37 @@
 import { expect, test as test$1 } from "@playwright/test";
-import { _ as mergeSidecar, a as selected, c as watchStoryPage, d as screenshot, f as FROZEN_TIME, g as OWNERS_FILE, h as stabilize, i as listStories, l as serveStatic, m as geometry, n as StoryOptionsSchema, o as storyViewports, p as freeze, r as captureLadle, s as waitForStory, t as DEFAULT_VIEWPORTS, u as captureMeta, v as readSidecar, y as toIgnoreRects } from "./ladle-D4IiqwUr.mjs";
+import { _ as sidecarPath, a as selected, c as watchStoryPage, d as screenshot, f as FROZEN_TIME, g as readSidecarFile, h as stabilize, i as listStories, l as serveStatic, m as geometry, n as StoryOptionsSchema, o as storyViewports, p as freeze, r as captureLadle, s as waitForStory, t as DEFAULT_VIEWPORTS, u as captureMeta, v as writeScreenshot, y as toIgnoreRects } from "./ladle-Dm6rk-Pi.mjs";
 // src/fixture.ts
 /**
 * The fixture's setup: freeze the page (unless `visualtestsFreeze` is false; the fixtures freeze it
-* earlier, when the page is made), then hand the test a `screenshot` bound to it. Each
-* screenshot's entry is merged into the sidecar under a lock as it is taken, so parallel workers,
-* retries and crashed runs all leave a consistent `visualtests.json`.
+* earlier, when the page is made), then hand the test a `screenshot` bound to it, writing into
+* `outDir`: the fixture gives the test's own output folder (`testInfo.outputDir`), which
+* Playwright empties at the start of a run, so screenshots of removed tests never linger.
 */
 async function setupVisualtests(page, options) {
 	if (options.visualtestsFreeze !== false) await freeze(page, options.visualtestsFreeze);
 	return { screenshot: (name, screenshotOptions) => screenshot(page, options.project ? `${options.project}/${name}` : name, {
 		...screenshotOptions,
-		outDir: options.visualtestsDir,
-		owner: options.owner
+		outDir: options.outDir,
+		test: options.test
 	}) };
 }
 /**
-* The test taking screenshots, for `screenshot`'s collision check. Playwright's workers are child
-* processes of the run's runner process, so its pid names the run; a retry keeps the `testId`.
+* The test taking screenshots, recorded in each sidecar. Its title (project, file, describes,
+* test) names the test across retries and `--repeat-each` repeats, whose `testId`s differ, and
+* Playwright refuses two tests with the same title, so `visualtests upload` compares titles.
 */
-function ownerOf(testInfo, run = String(process.ppid)) {
+function testOf(testInfo) {
 	return {
-		run,
-		test: testInfo.testId,
-		title: testInfo.titlePath.join(" › ")
+		id: testInfo.testId,
+		title: [testInfo.project.name, ...testInfo.titlePath].filter(Boolean).join(" › "),
+		retry: testInfo.retry,
+		repeat: testInfo.repeatEachIndex
 	};
 }
 /**
-* The folder a test's screenshots go under: its project's name when the config has several
-* projects, which run the same tests (say desktop and mobile) and would otherwise write the same
-* names over each other.
+* The folder in a test's screenshot names: its project's name when the config has several
+* projects, which run the same tests (say desktop and mobile) and would otherwise take the same
+* names.
 */
 function projectFolder(testInfo) {
 	return testInfo.config.projects.length > 1 && testInfo.project.name ? testInfo.project.name : void 0;
@@ -49,20 +51,19 @@ const test = test$1.extend(fixtures());
 /** The fixture definitions `test` is extended with, for composing into another `test.extend`. */
 function fixtures() {
 	return {
-		visualtestsDir: ["visualtests", { option: true }],
 		visualtestsFreeze: [{}, { option: true }],
 		page: async ({ page, visualtestsFreeze }, use) => {
 			if (visualtestsFreeze !== false) await freeze(page, visualtestsFreeze);
 			await use(page);
 		},
-		visualtests: async ({ page, visualtestsDir }, use, testInfo) => {
+		visualtests: async ({ page }, use, testInfo) => {
 			await use(await setupVisualtests(page, {
-				visualtestsDir,
+				outDir: testInfo.outputDir,
 				visualtestsFreeze: false,
 				project: projectFolder(testInfo),
-				owner: ownerOf(testInfo)
+				test: testOf(testInfo)
 			}));
 		}
 	};
 }
-export { DEFAULT_VIEWPORTS, FROZEN_TIME, OWNERS_FILE, StoryOptionsSchema, captureLadle, captureMeta, expect, fixtures, freeze, geometry, listStories, mergeSidecar, ownerOf, projectFolder, readSidecar, screenshot, selected, serveStatic, setupVisualtests, stabilize, storyViewports, test, toIgnoreRects, waitForStory, watchStoryPage };
+export { DEFAULT_VIEWPORTS, FROZEN_TIME, StoryOptionsSchema, captureLadle, captureMeta, expect, fixtures, freeze, geometry, listStories, projectFolder, readSidecarFile, screenshot, selected, serveStatic, setupVisualtests, sidecarPath, stabilize, storyViewports, test, testOf, toIgnoreRects, waitForStory, watchStoryPage, writeScreenshot };

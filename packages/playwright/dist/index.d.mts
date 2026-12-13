@@ -1,55 +1,40 @@
 import { Browser, Fixtures, Locator, Page, PlaywrightTestArgs, PlaywrightTestOptions, PlaywrightWorkerArgs, PlaywrightWorkerOptions, TestInfo, expect } from "@playwright/test";
 import { z } from "zod";
+/** Bytes on an ordinary ArrayBuffer, which is what Web Crypto, Blob and R2 accept. */
+type Bytes = Uint8Array<ArrayBuffer>;
 /** `[x, y, width, height]` in pixels. */
 declare const RectSchema: z.ZodTuple<[z.ZodNumber, z.ZodNumber, z.ZodNumber, z.ZodNumber], null>;
 type Rect = z.infer<typeof RectSchema>;
+/** What a capture records about one screenshot besides its pixels. */
 declare const SidecarEntrySchema: z.ZodObject<{
   ignore: z.ZodDefault<z.ZodArray<z.ZodTuple<[z.ZodNumber, z.ZodNumber, z.ZodNumber, z.ZodNumber], null>>>;
   meta: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodUnion<readonly [z.ZodString, z.ZodNumber, z.ZodBoolean]>>>;
   unstable: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$strip>;
 type SidecarEntry = z.infer<typeof SidecarEntrySchema>;
-declare const SidecarSchema: z.ZodObject<{
-  version: z.ZodLiteral<1>;
-  screenshots: z.ZodRecord<z.ZodString, z.ZodObject<{
-    ignore: z.ZodDefault<z.ZodArray<z.ZodTuple<[z.ZodNumber, z.ZodNumber, z.ZodNumber, z.ZodNumber], null>>>;
-    meta: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodUnion<readonly [z.ZodString, z.ZodNumber, z.ZodBoolean]>>>;
-    unstable: z.ZodOptional<z.ZodBoolean>;
+/** The Playwright test that wrote a screenshot. Kept out of what is uploaded. */
+declare const SidecarTestSchema: z.ZodObject<{
+  id: z.ZodString;
+  title: z.ZodString;
+  retry: z.ZodNumber;
+  repeat: z.ZodNumber;
+}, z.core.$strip>;
+type SidecarTest = z.infer<typeof SidecarTestSchema>;
+declare const ScreenshotSidecarSchema: z.ZodObject<{
+  ignore: z.ZodDefault<z.ZodArray<z.ZodTuple<[z.ZodNumber, z.ZodNumber, z.ZodNumber, z.ZodNumber], null>>>;
+  meta: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodUnion<readonly [z.ZodString, z.ZodNumber, z.ZodBoolean]>>>;
+  unstable: z.ZodOptional<z.ZodBoolean>;
+  version: z.ZodLiteral<2>;
+  name: z.ZodOptional<z.ZodString>;
+  sha256: z.ZodOptional<z.ZodString>;
+  test: z.ZodOptional<z.ZodObject<{
+    id: z.ZodString;
+    title: z.ZodString;
+    retry: z.ZodNumber;
+    repeat: z.ZodNumber;
   }, z.core.$strip>>;
 }, z.core.$strip>;
-type Sidecar = z.infer<typeof SidecarSchema>;
-interface LockOptions {
-  /**
-   * A merge holds the lock for milliseconds, so a lock held by the same owner for this long
-   * (default 10 s) was left by a process that crashed, and is taken over.
-   */
-  staleMs?: number;
-}
-/** Who is writing a screenshot: one test of one test run. */
-export interface Owner {
-  /** The test run; entries a different run left behind don't count. */
-  run: string;
-  /** The test, the same across its retries (Playwright's `testId`). */
-  test: string;
-  /** How to name the test in an error. */
-  title: string;
-}
-export interface MergeOptions extends LockOptions {
-  /** Refuse names another test of the same run already wrote, or that differ from one only in case. */
-  owner?: Owner;
-}
-/** Which test of the run wrote each name, kept beside the sidecar; `visualtests upload` ignores it. */
-export declare const OWNERS_FILE = ".visualtests-owners.json";
-/**
- * Merge entries into `<dir>/visualtests.json`, replacing entries of the same name.
- *
- * Playwright runs tests in several worker processes that all write the same sidecar, so the
- * read-modify-write happens under a lock file (created exclusively, so one writer has it), and the
- * file is replaced by a rename, so a reader never sees half of it.
- */
-export declare function mergeSidecar(dir: string, entries: Readonly<Record<string, SidecarEntry>>, options?: MergeOptions): Promise<Sidecar>;
-/** The sidecar in a directory, or an empty one when there is none yet. */
-export declare function readSidecar(dir: string): Promise<Sidecar>;
+type ScreenshotSidecar = z.infer<typeof ScreenshotSidecarSchema>;
 export interface StabilizeOptions {
   /** How long to wait for the network to go idle before capturing anyway (default 5 s). */
   networkIdleTimeout?: number;
@@ -96,7 +81,7 @@ export type Meta = NonNullable<SidecarEntry["meta"]>;
 /** A CSS selector (or any Playwright selector), or a locator. */
 export type Target = string | Locator;
 export interface ScreenshotOptions extends StabilizeOptions {
-  /** Where PNGs and the `visualtests.json` sidecar go (default `visualtests`). */
+  /** Where PNGs and their `.png.visualtests.json` sidecars go (default `visualtests`). */
   outDir?: string;
   /** Capture the whole scrollable page rather than the viewport (default false). */
   fullPage?: boolean;
@@ -109,15 +94,10 @@ export interface ScreenshotOptions extends StabilizeOptions {
   /** Extra metadata recorded with the screenshot. */
   meta?: Meta;
   /**
-   * Record the entry here instead of merging it into the sidecar on disk at once. Used by
-   * `captureLadle`, which writes one sidecar at the end.
+   * The Playwright test taking it, recorded in the sidecar so `visualtests upload` can refuse a
+   * name two tests took. The fixture sets it.
    */
-  record?: (name: string, entry: SidecarEntry) => void;
-  /**
-   * The test taking it, so a name another test of the same run took (or one differing only in
-   * case) fails instead of overwriting it. The Playwright fixture sets it.
-   */
-  owner?: Owner;
+  test?: SidecarTest;
 }
 export interface CaptureResult {
   name: string;
@@ -133,7 +113,7 @@ export interface CaptureResult {
 /**
  * Take a deterministic screenshot: stabilise the page, turn `mask` and `ignore` elements into
  * ignore rectangles, capture twice to detect instability, and write `<outDir>/<name>.png` plus
- * its entry in `<outDir>/visualtests.json`, which `visualtests upload <outDir>` reads.
+ * its sidecar `<outDir>/<name>.png.visualtests.json`, which `visualtests upload <outDir>` reads.
  */
 export declare function screenshot(page: Page, name: string, options?: ScreenshotOptions): Promise<CaptureResult>;
 /**
@@ -142,12 +122,10 @@ export declare function screenshot(page: Page, name: string, options?: Screensho
  */
 export declare function captureMeta(page: Page, width: number, height: number, scale: number): Promise<Meta>;
 export interface Visualtests {
-  /** `screenshot(page, name, options)` for this test's page, into `visualtestsDir`. */
-  screenshot(name: string, options?: Omit<ScreenshotOptions, "outDir" | "record" | "owner">): Promise<CaptureResult>;
+  /** `screenshot(page, name, options)` for this test's page, into the test's output folder. */
+  screenshot(name: string, options?: Omit<ScreenshotOptions, "outDir" | "test">): Promise<CaptureResult>;
 }
 export interface VisualtestsOptions {
-  /** Where screenshots and the sidecar go (default `visualtests`); upload it with `visualtests upload`. */
-  visualtestsDir: string;
   /**
    * Freeze `Date` and `Math.random` (and timers, if asked) on every test's page as it's made, so
    * before any hook or test navigates it; `false` to not.
@@ -159,23 +137,29 @@ export interface VisualtestsFixtures extends VisualtestsOptions {
 }
 /**
  * The fixture's setup: freeze the page (unless `visualtestsFreeze` is false; the fixtures freeze it
- * earlier, when the page is made), then hand the test a `screenshot` bound to it. Each
- * screenshot's entry is merged into the sidecar under a lock as it is taken, so parallel workers,
- * retries and crashed runs all leave a consistent `visualtests.json`.
+ * earlier, when the page is made), then hand the test a `screenshot` bound to it, writing into
+ * `outDir`: the fixture gives the test's own output folder (`testInfo.outputDir`), which
+ * Playwright empties at the start of a run, so screenshots of removed tests never linger.
  */
 export declare function setupVisualtests(page: Page, options: VisualtestsOptions & {
+  outDir: string;
   project?: string;
-  owner?: Owner;
+  test?: SidecarTest;
 }): Promise<Visualtests>;
 /**
- * The test taking screenshots, for `screenshot`'s collision check. Playwright's workers are child
- * processes of the run's runner process, so its pid names the run; a retry keeps the `testId`.
+ * The test taking screenshots, recorded in each sidecar. Its title (project, file, describes,
+ * test) names the test across retries and `--repeat-each` repeats, whose `testId`s differ, and
+ * Playwright refuses two tests with the same title, so `visualtests upload` compares titles.
  */
-export declare function ownerOf(testInfo: Pick<TestInfo, "testId" | "titlePath">, run?: string): Owner;
+export declare function testOf(testInfo: Pick<TestInfo, "testId" | "titlePath" | "retry" | "repeatEachIndex"> & {
+  project: {
+    name: string;
+  };
+}): SidecarTest;
 /**
- * The folder a test's screenshots go under: its project's name when the config has several
- * projects, which run the same tests (say desktop and mobile) and would otherwise write the same
- * names over each other.
+ * The folder in a test's screenshot names: its project's name when the config has several
+ * projects, which run the same tests (say desktop and mobile) and would otherwise take the same
+ * names.
  */
 export declare function projectFolder(testInfo: Pick<TestInfo, "config" | "project">): string | undefined;
 /**
@@ -234,7 +218,7 @@ export interface CaptureLadleOptions {
   url?: string;
   /** The output of `ladle build`, served on a free local port for the capture. */
   buildDir?: string;
-  /** Where PNGs and the sidecar go. `<outDir>/stories` is replaced. */
+  /** Where PNGs and their sidecars go. `<outDir>/stories` is replaced. */
   outDir: string;
   /** Every story is captured at each, unless it names its own (default desktop and mobile). */
   viewports?: readonly Viewport[];
@@ -267,7 +251,7 @@ export interface CaptureLadleResult {
 }
 /**
  * Capture every Ladle story at every viewport into `<outDir>/stories/<story id>/<viewport>.png`,
- * with the same stabilisation as `screenshot`, and write `<outDir>/visualtests.json`.
+ * with the same stabilisation as `screenshot`, each with its sidecar `<viewport>.png.visualtests.json`.
  *
  * A story that throws, renders nothing, can't be found or never finishes rendering is reported in
  * `failed` with the reason; the other stories are still captured.
@@ -328,4 +312,21 @@ export interface StaticServer {
  * `index.html`; anything outside the directory or missing is a 404.
  */
 export declare function serveStatic(dir: string): Promise<StaticServer>;
-export { type LockOptions, expect };
+/** The sidecar beside a screenshot: `<outDir>/<name>.png.visualtests.json`. */
+export declare function sidecarPath(outDir: string, name: string): string;
+/**
+ * Write `<outDir>/<name>.png` and its sidecar `<name>.png.visualtests.json`, which names it and,
+ * from the Playwright fixture, the test that took it. Nothing is shared between screenshots, so
+ * parallel writers need no lock; which test took a name is checked by `visualtests upload`,
+ * which sees every test's output (the fixture writes into each test's own output folder).
+ *
+ * Both files are written in full to temporary files in the same directory, then renamed into
+ * place, so neither is ever seen half-written. The sidecar goes first: one whose PNG never arrived
+ * describes nothing, and upload ignores it; and because it records the PNG's SHA-256, upload
+ * refuses a new sidecar beside an older PNG (a capture stopped between the two renames) rather
+ * than apply the wrong ignore regions.
+ */
+export declare function writeScreenshot(outDir: string, name: string, bytes: Bytes, entry: SidecarEntry, test?: SidecarTest): Promise<string>;
+/** A sidecar's contents, or undefined when it's missing or isn't one. */
+export declare function readSidecarFile(path: string): Promise<ScreenshotSidecar | undefined>;
+export { expect };

@@ -10,8 +10,9 @@ the differences on the pull request.
 | [`@visualtests/cli`](packages/cli)               | The `visualtests` command: uploads screenshots from CI |
 
 Capturing never touches the network, so Playwright's sharding and retries work as usual; uploading
-is a separate step. Upload the whole suite: a run that captured only some tests (`--last-failed`,
-say) uploads a build in which the screenshots it didn't capture are removed. In GitHub Actions, give the job `id-token: write` and
+`test-results` is a separate step. Upload the whole suite: after a run of only some tests
+(`--last-failed`, say) `test-results` holds only their screenshots, and the build reports the rest as
+removed. In GitHub Actions, give the job `id-token: write` and
 `visualtests upload` authenticates with the job's OIDC token on its own; it uploads to
 `https://api.visualtests.dev` by default.
 

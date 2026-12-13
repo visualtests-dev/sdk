@@ -1,11 +1,12 @@
 import { parseArgs } from "node:util";
-import { r as captureLadle } from "./ladle-D4IiqwUr.mjs";
+import { r as captureLadle } from "./ladle-Dm6rk-Pi.mjs";
 // src/cli.ts
 const CAPTURE_USAGE = `Usage:
   visualtests-capture ladle <url|build dir> --out <dir> [options]
 
-Captures every Ladle story at every viewport into <dir>/stories/<story id>/<viewport>.png, with
-a visualtests.json sidecar. Upload the directory with \`visualtests upload <dir> --suite <name>\`.
+Captures every Ladle story at every viewport into <dir>/stories/<story id>/<viewport>.png, each
+with a <viewport>.png.visualtests.json sidecar. Upload the directory with
+\`visualtests upload <dir> --suite <name>\`.
 
   <url>                  a running Ladle (ladle serve / ladle preview)
   <build dir>            the output of \`ladle build\`, served locally for the capture
