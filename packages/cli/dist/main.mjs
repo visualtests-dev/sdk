@@ -1033,6 +1033,18 @@ const suitesSettingsGet = {
 	status: [200],
 	errors: []
 };
+const suitesSettingsPut = {
+	id: "suites.settings.put",
+	method: "PUT",
+	path: "/v1/suites/{suite}/settings",
+	summary: "Change some of a suite's comparison settings. New builds use them; builds already created keep theirs. A person must own or administer the organization; only a person changes agent_reviews, never a token or an agent.",
+	access: "review",
+	params: { suite },
+	body: SuiteSettingsPatchSchema,
+	response: SuiteSettingsSchema,
+	status: [200],
+	errors: []
+};
 /** `/v1/orgs/{org}`: an organization the signed-in person isn't a member of is answered as if it didn't exist. */
 const organizationParams = { org: {
 	schema: SlugSchema,
@@ -1308,18 +1320,8 @@ const endpoints = {
 	"orgs.pulls": orgsPulls,
 	"suites.settings.get": suitesSettingsGet,
 	"repos.suites.settings.get": inRepository(suitesSettingsGet, "repos.suites.settings.get"),
-	"suites.settings.put": {
-		id: "suites.settings.put",
-		method: "PUT",
-		path: "/v1/suites/{suite}/settings",
-		summary: "Change some of a suite's comparison settings. New builds use them; builds already created keep theirs.",
-		access: "review",
-		params: { suite },
-		body: SuiteSettingsPatchSchema,
-		response: SuiteSettingsSchema,
-		status: [200],
-		errors: []
-	},
+	"suites.settings.put": suitesSettingsPut,
+	"repos.suites.settings.put": inRepository(suitesSettingsPut, "repos.suites.settings.put"),
 	"dev.repositories.create": {
 		id: "dev.repositories.create",
 		method: "POST",
@@ -1329,6 +1331,19 @@ const endpoints = {
 		body: DevRepositorySchema,
 		response: DevRepositoryCreatedSchema,
 		status: [201],
+		errors: [],
+		dev: true
+	},
+	"dev.suites.settings.put": {
+		id: "dev.suites.settings.put",
+		method: "PUT",
+		path: "/v1/dev/suites/{suite}/settings",
+		summary: "Change a suite's settings, agent_reviews included, as the organization's owner would: for local demos with an API token.",
+		access: "review",
+		params: { suite },
+		body: SuiteSettingsPatchSchema,
+		response: SuiteSettingsSchema,
+		status: [200],
 		errors: [],
 		dev: true
 	},

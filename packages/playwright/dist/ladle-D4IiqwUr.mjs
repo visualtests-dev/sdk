@@ -425,7 +425,7 @@ const SuiteSettingsSchema = DiffSettingsSchema.extend({
 	*/
 	agent_reviews: z.boolean()
 });
-SuiteSettingsSchema.partial().strict();
+const SuiteSettingsPatchSchema = SuiteSettingsSchema.partial().strict();
 /**
 * One unit of diff work. With a base, the pair is compared; without one (an added screenshot),
 * the head is only thumbnailed. `thumb` asks for the head's thumbnail, unless one is stored.
@@ -955,6 +955,18 @@ const suitesSettingsGet = {
 	status: [200],
 	errors: []
 };
+const suitesSettingsPut = {
+	id: "suites.settings.put",
+	method: "PUT",
+	path: "/v1/suites/{suite}/settings",
+	summary: "Change some of a suite's comparison settings. New builds use them; builds already created keep theirs. A person must own or administer the organization; only a person changes agent_reviews, never a token or an agent.",
+	access: "review",
+	params: { suite },
+	body: SuiteSettingsPatchSchema,
+	response: SuiteSettingsSchema,
+	status: [200],
+	errors: []
+};
 z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.string().regex(/^(\d{1,15}):([\w-]{1,64}):([1-9]\d{0,9})$/).optional(), lenientInteger("Pull requests per page, 1 to 50 (default 20).", (n) => n >= 1 && n <= 50);
 /** The same endpoint under `/v1/repos/{org}/{repo}`, which a person's session can call. */
 function inRepository(endpoint, id) {
@@ -968,7 +980,7 @@ function inRepository(endpoint, id) {
 		}
 	};
 }
-inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get");
+inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put");
 Array.from({ length: 256 }, (_, n) => {
 	let c = n;
 	for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ c >>> 1 : c >>> 1;
