@@ -3016,6 +3016,11 @@ async function mapLimit(items, limit, fn) {
 	return out;
 }
 // ../fixtures/src/dataset.ts
+/** Each organization's starting credits: acme pays past its free allowance; globex stays within it. */
+const STARTING_CREDITS = {
+	acme: 25e3,
+	globex: 0
+};
 /** One installation per GitHub account in the dataset; ids are made up but well formed. */
 const INSTALLATIONS = {
 	acme: {
@@ -3092,7 +3097,7 @@ var History = class {
 		this.main.push(commit);
 	}
 	/** A pull request build against the main tip. `push` counts the PR's builds from 1. */
-	pullBuild(pr, branch, title, shards, outcome, expect, push = 1) {
+	pullBuild(pr, branch, title, shards, outcome, expect, push = 1, review) {
 		const earlier = push > 1 ? [`${this.suite}:pr${pr}-${push - 1}`] : [];
 		this.builds.push({
 			key: `${this.suite}:pr${pr}-${push}`,
@@ -3107,7 +3112,8 @@ var History = class {
 			shards,
 			outcome,
 			after: [...this.tip ? [this.tip] : [], ...earlier],
-			expect
+			expect,
+			...review ? { review } : {}
 		});
 	}
 };
@@ -3155,7 +3161,11 @@ function acmeWeb() {
 		login: null,
 		signup: null,
 		home: ["header", "footer"]
-	}), "complete", "changes_requested");
+	}), "complete", "changes_requested", 1, {
+		approve: 6,
+		reject: 0,
+		expect: "accepted"
+	});
 	pages.pullBuild(103, "docs-typo", "copy fix with no visual change", shots({}), "complete", "passed");
 	pages.pullBuild(104, "dark-dashboard", "dashboard redesign, first push", shots({ dashboard: ["header", "section:0"] }), "complete", "changes_requested");
 	pages.pullBuild(104, "dark-dashboard", "dashboard redesign, second push adds settings", shots({
@@ -3165,7 +3175,11 @@ function acmeWeb() {
 			"section:1"
 		],
 		settings: ["header"]
-	}), "complete", "changes_requested", 2);
+	}), "complete", "changes_requested", 2, {
+		approve: 2,
+		reject: 0,
+		expect: "changes_requested"
+	});
 	pages.pullBuild(106, "new-nav", "new navigation header on every page", [webShots(everyPage(site, "header@2"))], "complete", "changes_requested");
 	const components = new History(repo, "components");
 	const library = (edited) => [
@@ -3198,7 +3212,11 @@ function acmeWeb() {
 		"button/hover": ["component"],
 		"button/loading": ["component"],
 		"card/default": ["component"]
-	})], "complete", "changes_requested");
+	})], "complete", "changes_requested", 1, {
+		approve: 2,
+		reject: 1,
+		expect: "rejected"
+	});
 	const emails = new History(repo, "emails");
 	emails.pullBuild(105, "welcome-emails", "first email templates: no reference yet", [pageShots(repo, {
 		welcome: [],
@@ -3208,6 +3226,7 @@ function acmeWeb() {
 		org: "acme",
 		repo,
 		installation: INSTALLATIONS.acme,
+		credits: STARTING_CREDITS.acme,
 		builds: [
 			...pages.builds,
 			...components.builds,
@@ -3287,6 +3306,7 @@ function acmeDesignSystem(large) {
 		org: "acme",
 		repo: "acme/design-system",
 		installation: INSTALLATIONS.acme,
+		credits: STARTING_CREDITS.acme,
 		builds: history.builds
 	};
 }
@@ -3327,6 +3347,7 @@ function globexStorefront(tallHeight) {
 		org: "globex",
 		repo,
 		installation: INSTALLATIONS.globex,
+		credits: STARTING_CREDITS.globex,
 		builds: history.builds
 	};
 }
@@ -4479,7 +4500,8 @@ async function seedRepository(fixture, options) {
 	}).call("dev.repositories.create", { body: {
 		org: fixture.org,
 		repo: fixture.repo,
-		installation: fixture.installation
+		installation: fixture.installation,
+		credits: fixture.credits
 	} });
 	const client = new ApiClient({
 		baseUrl: options.api,
@@ -4526,7 +4548,7 @@ async function seedBuild(client, fixture, build, options) {
 		title: build.title,
 		build: view,
 		created,
-		expected: build.expect
+		expected: build.review?.expect ?? build.expect
 	});
 	if (existing.status !== "pending") return result(existing, false);
 	if (build.outcome === "expired") return result(await client.call("dev.builds.expire", { params: { id: existing.id } }), true);
@@ -4546,7 +4568,24 @@ async function seedBuild(client, fixture, build, options) {
 		});
 	}
 	if (uploaded) options.log?.(`${fixture.repo} ${build.key}: #${view.number} ${view.status}`);
+	if (uploaded && build.review) {
+		view = await review(client, view, build.review);
+		options.log?.(`${fixture.repo} ${build.key}: reviewed, now ${view.status}`);
+	}
 	return result(view, uploaded);
+}
+/** A reviewer's first decisions on a build's changes, in name order: approvals, then rejections. */
+async function review(client, view, plan) {
+	const { entries } = await client.results(view.id);
+	const changes = entries.filter((entry) => entry.status !== "unchanged");
+	const decide = (decision) => (entry) => ({
+		name: entry.name,
+		head_sha256: entry.head?.sha256 ?? null,
+		decision,
+		...decision === "rejected" ? { reason: "The spacing is off" } : {}
+	});
+	const decisions = [...changes.slice(0, plan.approve).map(decide("approved")), ...changes.slice(plan.approve, plan.approve + plan.reject).map(decide("rejected"))];
+	return (await client.review(view.id, decisions)).build;
 }
 /** The seed's tokens and builds, for a person at a terminal. */
 function formatSeedReport(report, elapsedMs) {
