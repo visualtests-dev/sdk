@@ -859,6 +859,16 @@ z.object({
 	billing: BillingKindSchema,
 	workos_org_id: z.string().nullable()
 });
+z.object({ 
+/** True approves the organization for early access; false withdraws it. */
+approved: z.boolean() });
+z.object({
+	id: z.string(),
+	slug: z.string(),
+	approved: z.boolean(),
+	/** When it was first approved (ISO 8601); null when it isn't. */
+	approved_at: z.string().nullable()
+});
 /** `/v1/repos/{org}/{repo}`: a repository a credential can't use is answered as if it didn't exist. */
 const SlugSchema = z.string().regex(/^[\w.-]{1,100}$/);
 const repositoryParams = {
