@@ -888,7 +888,14 @@ const UploadPackResultSchema = z.object({
 	stored: z.boolean(),
 	images: z.number().int().positive()
 });
-const FinalizeResultSchema = z.object({ build: BuildSchema });
+const FinalizeResultSchema = z.object({
+	build: BuildSchema,
+	/**
+	* The page the build is reviewed on: its pull request's, or the build's own. Optional because
+	* services from before it was added don't send it.
+	*/
+	review_url: z.string().url().optional()
+});
 const LogoutResultSchema = z.object({ signed_out: z.literal(true) });
 const RoleSchema = z.enum([
 	"viewer",
@@ -4090,152 +4097,6 @@ function backoff(attempt, retryAfter) {
 	if (retryAfter !== null && Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1e3, 6e4);
 	return Math.min(250 * 2 ** (attempt - 1), 8e3);
 }
-// src/files.ts
-/**
-* The screenshots in a directory.
-*
-* Where `@visualtests/playwright` captured (any `<file>.png.visualtests.json` sidecar beside its
-* PNG under the directory): exactly the PNGs that have a sidecar, named by it. The fixture writes
-* into Playwright's `test-results`, whose other PNGs (failure screenshots, say) aren't screenshots
-* to compare. The sidecar adds ignore rectangles and capture metadata, and an `unstable` capture
-* is sent as `meta.unstable`. Sidecars are never uploaded, and one without its PNG is ignored.
-* When a name was taken more than once, see `pickScreenshots`.
-*
-* Otherwise (another tool's PNGs): every `.png`, named by its path without the extension, so
-* `screens/pages/home/desktop.png` becomes `pages/home/desktop`. A `visualtests.json` there
-* (the shared sidecar earlier versions of the capture SDK wrote) adds ignore rectangles and
-* metadata to the screenshots next to and below it.
-*/
-async function readScreenshots(dir) {
-	const all = await readdir(dir, {
-		recursive: true,
-		withFileTypes: true
-	});
-	const paths = new Set(all.filter((file) => file.isFile()).map((file) => join(file.parentPath, file.name)));
-	const pngs = [...paths].filter((path) => path.toLowerCase().endsWith(".png")).sort();
-	const captured = pngs.filter((path) => paths.has(`${path}${SIDECAR_SUFFIX}`));
-	let found;
-	if (captured.length) {
-		const candidates = [];
-		for (const path of captured) {
-			const sidecar = await readSidecar(`${path}${SIDECAR_SUFFIX}`);
-			candidates.push({
-				path,
-				name: sidecar.name ?? pathName(dir, path),
-				test: sidecar.test,
-				extra: sidecar
-			});
-		}
-		found = pickScreenshots(candidates);
-	} else {
-		const legacy = await readLegacySidecars(dir, all.filter((file) => file.isFile() && file.name === "visualtests.json").map((file) => file.parentPath));
-		found = pngs.map((path) => {
-			const name = pathName(dir, path);
-			return {
-				path,
-				name,
-				extra: legacy.get(name)
-			};
-		});
-	}
-	const screenshots = [];
-	for (const { path, name, extra } of found) {
-		const bytes = new Uint8Array(await readFile(path));
-		const header = readPngHeader(bytes);
-		if (!header.ok) throw new Error(`${path}: ${header.error}`);
-		const sha256 = await sha256Hex(bytes);
-		if (extra?.sha256 !== void 0 && extra.sha256 !== sha256) throw new Error(`${path}${SIDECAR_SUFFIX} describes another image than ${path} (an interrupted capture?); capture again`);
-		const { width, height } = header.header;
-		const entry = {
-			name,
-			sha256,
-			width,
-			height,
-			ignore: []
-		};
-		if (extra) {
-			entry.ignore = extra.ignore;
-			const meta = extra.unstable ? {
-				...extra.meta,
-				unstable: true
-			} : extra.meta;
-			if (meta) entry.meta = meta;
-		}
-		screenshots.push({
-			entry,
-			size: bytes.length,
-			read: () => readAgain(path, sha256)
-		});
-	}
-	return screenshots;
-}
-/**
-* One PNG per screenshot name, sorted by name. Playwright keeps every attempt's output, so a test
-* can leave a name more than once: its last retry wins, and of `--repeat-each` repeats, the last
-* repeat. Refused: one name taken by two different tests (compared by title, which a test keeps
-* across retries and repeats), and names differing only in case, which macOS and Windows store as
-* one file. The capture SDK can't see these: each test writes into its own output folder, and
-* shards run on other machines.
-*/
-function pickScreenshots(candidates) {
-	const byName = /* @__PURE__ */ new Map();
-	for (const one of candidates) {
-		const key = one.name.toLowerCase();
-		const other = byName.get(key);
-		if (!other) {
-			byName.set(key, one);
-			continue;
-		}
-		const mine = one.test?.title ?? one.path;
-		const theirs = other.test?.title ?? other.path;
-		if (one.name !== other.name) throw new Error(`screenshots "${other.name}" (${theirs}) and "${one.name}" (${mine}) differ only in case: macOS and Windows store them as one file; give each its own name`);
-		if (mine !== theirs) throw new Error(`screenshot "${one.name}" was taken by two tests, ${theirs} and ${mine}; give each test's screenshots their own names`);
-		if (attempt(one) > attempt(other)) byName.set(key, one);
-	}
-	return [...byName.values()].sort((a, b) => a.name < b.name ? -1 : 1);
-}
-/** Later repeats win, then later retries. Only one test's candidates are compared. */
-function attempt(candidate) {
-	const test = candidate.test;
-	return test.repeat * 1e6 + test.retry;
-}
-/** A screenshot's own sidecar. */
-async function readSidecar(path) {
-	const parsed = ScreenshotSidecarSchema.safeParse(await readJson(path));
-	if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
-	return parsed.data;
-}
-async function readJson(path) {
-	try {
-		return JSON.parse(await readFile(path, "utf8"));
-	} catch (error) {
-		throw new Error(`${path}: ${error.message}`);
-	}
-}
-function pathName(dir, path) {
-	return slashed(relative(dir, path)).replace(/\.png$/i, "");
-}
-/** A file's bytes once more, refused if they aren't the ones that were hashed. */
-async function readAgain(path, sha256) {
-	const bytes = new Uint8Array(await readFile(path));
-	if (await sha256Hex(bytes) !== sha256) throw new Error(`${path} changed after it was read; capture again`);
-	return bytes;
-}
-/** Legacy `visualtests.json` entries by full screenshot name. */
-async function readLegacySidecars(dir, sidecarDirs) {
-	const entries = /* @__PURE__ */ new Map();
-	for (const sidecarDir of sidecarDirs.toSorted()) {
-		const path = join(sidecarDir, LEGACY_SIDECAR_FILE);
-		const parsed = LegacySidecarSchema.safeParse(await readJson(path));
-		if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
-		const prefix = slashed(relative(dir, sidecarDir));
-		for (const [name, entry] of Object.entries(parsed.data.screenshots)) entries.set(prefix ? `${prefix}/${name}` : name, entry);
-	}
-	return entries;
-}
-function slashed(path) {
-	return path.split(sep).join("/");
-}
 // src/git.ts
 /** How many ancestors are sent: the service's limit. */
 const ANCESTORS = LIMITS.maxAncestors;
@@ -4412,45 +4273,6 @@ function formatGitHubLog(log, api, color) {
 	lines.push(`Rendered the way GitHub shows it: ${api.replace(/\/+$/, "")}/v1/dev/github/preview`);
 	return lines.join("\n");
 }
-// src/oidc.ts
-/** The audience the service accepts (`OIDC_AUDIENCE` in the service's wrangler.jsonc). */
-const OIDC_AUDIENCE = "visualtests";
-/** A token is renewed this long before its `exp`, so none lapses while a request is in flight. */
-const RENEW_BEFORE_MS = 6e4;
-/**
-* A token source for the job's OIDC token, or undefined outside a job that may request one.
-* GitHub's tokens last minutes and an upload that waits for its result can outlast one, so the
-* token is fetched on the first request and again once it's near its expiry, not once up front.
-*/
-function githubOidcToken(env, fetch, now = Date.now) {
-	const url = env.ACTIONS_ID_TOKEN_REQUEST_URL;
-	const bearer = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
-	if (!url || !bearer) return void 0;
-	let cached;
-	return async () => {
-		if (cached && now() < cached.expires - RENEW_BEFORE_MS) return cached.token;
-		const request = new URL(url);
-		request.searchParams.set("audience", OIDC_AUDIENCE);
-		const response = await fetch(request, { headers: { authorization: `bearer ${bearer}` } });
-		if (!response.ok) throw new Error(`GitHub refused an OIDC token (${response.status}); the job needs \`permissions: id-token: write\``);
-		const { value } = await response.json();
-		if (typeof value !== "string" || !value) throw new Error("GitHub's OIDC token response has no token");
-		cached = {
-			token: value,
-			expires: expiresAt(value)
-		};
-		return value;
-	};
-}
-/** A JWT's `exp` in milliseconds, or 0 when it can't be read: such a token is fetched afresh each time. */
-function expiresAt(jwt) {
-	try {
-		const payload = JSON.parse(atob((jwt.split(".")[1] ?? "").replace(/-/g, "+").replace(/_/g, "/")));
-		return typeof payload.exp === "number" ? payload.exp * 1e3 : 0;
-	} catch {
-		return 0;
-	}
-}
 // src/upload.ts
 /** Statuses after which a build no longer changes on its own. */
 const SETTLED = /* @__PURE__ */ new Set([
@@ -4504,18 +4326,21 @@ async function uploadShard(options) {
 		...options.build,
 		screenshots: entries.length
 	});
+	options.onBuild?.(created);
 	log(`Build #${created.number} (${created.id}), reference ${created.reference_build_id ?? "none"}`);
 	const { missing } = await client.register(created.id, shard, entries);
 	await uploadMissing(client, created.id, screenshots, missing, log);
-	let finalized;
+	let finalizedResult;
 	try {
-		finalized = (await client.finalize(created.id, shard)).build;
+		finalizedResult = await client.finalize(created.id, shard);
 	} catch (error) {
 		if (!(error instanceof ApiError) || error.code !== "images_missing") throw error;
 		const again = error.details.missing;
 		await uploadMissing(client, created.id, screenshots, again, log);
-		finalized = (await client.finalize(created.id, shard)).build;
+		finalizedResult = await client.finalize(created.id, shard);
 	}
+	const finalized = finalizedResult.build;
+	options.onFinalized?.(finalizedResult);
 	if (options.wait === false) return finalized;
 	const timeout = options.timeoutMs ?? 6e5;
 	let deadline = now() + timeout;
@@ -4531,6 +4356,7 @@ async function uploadShard(options) {
 		if (now() >= deadline) throw new StillRunning(build);
 		await sleep(options.pollMs ?? 1e3);
 		build = await client.getBuild(created.id);
+		options.onBuild?.(build);
 	}
 	return build;
 }
@@ -4666,6 +4492,426 @@ function formatSeedReport(report, elapsedMs) {
 	}
 	return lines.join("\n");
 }
+// src/files.ts
+/**
+* The screenshots in a directory.
+*
+* Where `@visualtests/playwright` captured (any `<file>.png.visualtests.json` sidecar beside its
+* PNG under the directory): exactly the PNGs that have a sidecar, named by it. The fixture writes
+* into Playwright's `test-results`, whose other PNGs (failure screenshots, say) aren't screenshots
+* to compare. The sidecar adds ignore rectangles and capture metadata, and an `unstable` capture
+* is sent as `meta.unstable`. Sidecars are never uploaded, and one without its PNG is ignored.
+* When a name was taken more than once, see `pickScreenshots`.
+*
+* Otherwise (another tool's PNGs): every `.png`, named by its path without the extension, so
+* `screens/pages/home/desktop.png` becomes `pages/home/desktop`. A `visualtests.json` there
+* (the shared sidecar earlier versions of the capture SDK wrote) adds ignore rectangles and
+* metadata to the screenshots next to and below it.
+*/
+async function readScreenshots(dir) {
+	const all = await readdir(dir, {
+		recursive: true,
+		withFileTypes: true
+	});
+	const paths = new Set(all.filter((file) => file.isFile()).map((file) => join(file.parentPath, file.name)));
+	const pngs = [...paths].filter((path) => path.toLowerCase().endsWith(".png")).sort();
+	const captured = pngs.filter((path) => paths.has(`${path}${SIDECAR_SUFFIX}`));
+	let found;
+	if (captured.length) {
+		const candidates = [];
+		for (const path of captured) {
+			const sidecar = await readSidecar(`${path}${SIDECAR_SUFFIX}`);
+			candidates.push({
+				path,
+				name: sidecar.name ?? pathName(dir, path),
+				test: sidecar.test,
+				extra: sidecar
+			});
+		}
+		found = pickScreenshots(candidates);
+	} else {
+		const legacy = await readLegacySidecars(dir, all.filter((file) => file.isFile() && file.name === "visualtests.json").map((file) => file.parentPath));
+		found = pngs.map((path) => {
+			const name = pathName(dir, path);
+			return {
+				path,
+				name,
+				extra: legacy.get(name)
+			};
+		});
+	}
+	const screenshots = [];
+	for (const { path, name, extra } of found) {
+		const bytes = new Uint8Array(await readFile(path));
+		const header = readPngHeader(bytes);
+		if (!header.ok) throw new Error(`${path}: ${header.error}`);
+		const sha256 = await sha256Hex(bytes);
+		if (extra?.sha256 !== void 0 && extra.sha256 !== sha256) throw new Error(`${path}${SIDECAR_SUFFIX} describes another image than ${path} (an interrupted capture?); capture again`);
+		const { width, height } = header.header;
+		const entry = {
+			name,
+			sha256,
+			width,
+			height,
+			ignore: []
+		};
+		if (extra) {
+			entry.ignore = extra.ignore;
+			const meta = extra.unstable ? {
+				...extra.meta,
+				unstable: true
+			} : extra.meta;
+			if (meta) entry.meta = meta;
+		}
+		screenshots.push({
+			entry,
+			size: bytes.length,
+			read: () => readAgain(path, sha256)
+		});
+	}
+	return screenshots;
+}
+/**
+* One PNG per screenshot name, sorted by name. Playwright keeps every attempt's output, so a test
+* can leave a name more than once: its last retry wins, and of `--repeat-each` repeats, the last
+* repeat. Refused: one name taken by two different tests (compared by title, which a test keeps
+* across retries and repeats), and names differing only in case, which macOS and Windows store as
+* one file. The capture SDK can't see these: each test writes into its own output folder, and
+* shards run on other machines.
+*/
+function pickScreenshots(candidates) {
+	const byName = /* @__PURE__ */ new Map();
+	for (const one of candidates) {
+		const key = one.name.toLowerCase();
+		const other = byName.get(key);
+		if (!other) {
+			byName.set(key, one);
+			continue;
+		}
+		const mine = one.test?.title ?? one.path;
+		const theirs = other.test?.title ?? other.path;
+		if (one.name !== other.name) throw new Error(`screenshots "${other.name}" (${theirs}) and "${one.name}" (${mine}) differ only in case: macOS and Windows store them as one file; give each its own name`);
+		if (mine !== theirs) throw new Error(`screenshot "${one.name}" was taken by two tests, ${theirs} and ${mine}; give each test's screenshots their own names`);
+		if (attempt(one) > attempt(other)) byName.set(key, one);
+	}
+	return [...byName.values()].sort((a, b) => a.name < b.name ? -1 : 1);
+}
+/** Later repeats win, then later retries. Only one test's candidates are compared. */
+function attempt(candidate) {
+	const test = candidate.test;
+	return test.repeat * 1e6 + test.retry;
+}
+/** A screenshot's own sidecar. */
+async function readSidecar(path) {
+	const parsed = ScreenshotSidecarSchema.safeParse(await readJson(path));
+	if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
+	return parsed.data;
+}
+async function readJson(path) {
+	try {
+		return JSON.parse(await readFile(path, "utf8"));
+	} catch (error) {
+		throw new Error(`${path}: ${error.message}`);
+	}
+}
+function pathName(dir, path) {
+	return slashed(relative(dir, path)).replace(/\.png$/i, "");
+}
+/** A file's bytes once more, refused if they aren't the ones that were hashed. */
+async function readAgain(path, sha256) {
+	const bytes = new Uint8Array(await readFile(path));
+	if (await sha256Hex(bytes) !== sha256) throw new Error(`${path} changed after it was read; capture again`);
+	return bytes;
+}
+/** Legacy `visualtests.json` entries by full screenshot name. */
+async function readLegacySidecars(dir, sidecarDirs) {
+	const entries = /* @__PURE__ */ new Map();
+	for (const sidecarDir of sidecarDirs.toSorted()) {
+		const path = join(sidecarDir, LEGACY_SIDECAR_FILE);
+		const parsed = LegacySidecarSchema.safeParse(await readJson(path));
+		if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
+		const prefix = slashed(relative(dir, sidecarDir));
+		for (const [name, entry] of Object.entries(parsed.data.screenshots)) entries.set(prefix ? `${prefix}/${name}` : name, entry);
+	}
+	return entries;
+}
+function slashed(path) {
+	return path.split(sep).join("/");
+}
+// src/oidc.ts
+/** The audience the service accepts (`OIDC_AUDIENCE` in the service's wrangler.jsonc). */
+const OIDC_AUDIENCE = "visualtests";
+/** A token is renewed this long before its `exp`, so none lapses while a request is in flight. */
+const RENEW_BEFORE_MS = 6e4;
+/**
+* A token source for the job's OIDC token, or undefined outside a job that may request one.
+* GitHub's tokens last minutes and an upload that waits for its result can outlast one, so the
+* token is fetched on the first request and again once it's near its expiry, not once up front.
+*/
+function githubOidcToken(env, fetch, now = Date.now) {
+	const url = env.ACTIONS_ID_TOKEN_REQUEST_URL;
+	const bearer = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+	if (!url || !bearer) return void 0;
+	let cached;
+	return async () => {
+		if (cached && now() < cached.expires - RENEW_BEFORE_MS) return cached.token;
+		const request = new URL(url);
+		request.searchParams.set("audience", OIDC_AUDIENCE);
+		const response = await fetch(request, { headers: { authorization: `bearer ${bearer}` } });
+		if (!response.ok) throw new Error(`GitHub refused an OIDC token (${response.status}); the job needs \`permissions: id-token: write\``);
+		const { value } = await response.json();
+		if (typeof value !== "string" || !value) throw new Error("GitHub's OIDC token response has no token");
+		cached = {
+			token: value,
+			expires: expiresAt(value)
+		};
+		return value;
+	};
+}
+/** A JWT's `exp` in milliseconds, or 0 when it can't be read: such a token is fetched afresh each time. */
+function expiresAt(jwt) {
+	try {
+		const payload = JSON.parse(atob((jwt.split(".")[1] ?? "").replace(/-/g, "+").replace(/_/g, "/")));
+		return typeof payload.exp === "number" ? payload.exp * 1e3 : 0;
+	} catch {
+		return 0;
+	}
+}
+// src/upload-command.ts
+/** The service `upload` and `mcp` talk to unless told otherwise. */
+const DEFAULT_API = "https://api.visualtests.dev";
+/** `visualtests upload <dir> --suite <name> …`: upload one shard and report the build. */
+async function uploadCommand(dir, values, deps) {
+	const failed = (error) => {
+		deps.err(error);
+		return {
+			code: 2,
+			error
+		};
+	};
+	const api = values.api ?? deps.env.VISUALTESTS_API ?? "https://api.visualtests.dev";
+	const token = values.token || deps.env.VISUALTESTS_TOKEN || githubOidcToken(deps.env, deps.fetch);
+	if (!token) return failed(await noTokenAdvice(deps));
+	let access;
+	try {
+		access = accessFromEnv(deps.env);
+	} catch (error) {
+		return failed(`error: ${error.message}`);
+	}
+	const client = new ApiClient({
+		baseUrl: api,
+		token,
+		fetch: deps.fetch,
+		sleep: deps.sleep,
+		access
+	});
+	const seen = {};
+	try {
+		const flags = uploadFlags(values, deps.env);
+		if (typeof flags === "string") return failed(flags);
+		const git = values.commit && values.branch ? null : await gitContext(deps.run, deps.env, deps.readText);
+		if (git?.warning) deps.err(git.warning);
+		const branch = values.branch ?? git.branch;
+		if (branch === "HEAD") return failed("git is on a detached HEAD, so the branch isn't known: give --branch <name>");
+		const pr = values.pr ? Number(values.pr) : git?.pr;
+		const event = git ?? await pullRequestHead(deps.env, deps.readText);
+		const headSha = values["head-sha"] ?? (event?.pr === pr ? event?.head_sha : void 0);
+		if (values["head-sha"] && pr === void 0) return failed("--head-sha is a pull request's head commit: give --pr too");
+		const screenshots = await (deps.readScreenshots ?? readScreenshots)(dir);
+		if (!screenshots.length) return failed(`no .png files under ${dir}`);
+		const failOnChanges = values["fail-on-changes"] === true;
+		let build;
+		try {
+			build = await uploadShard({
+				client,
+				screenshots,
+				shard: flags.shard,
+				wait: !values["no-wait"],
+				waitForRerun: failOnChanges,
+				timeoutMs: flags.timeoutMinutes * 6e4,
+				sleep: deps.sleep,
+				log: deps.out,
+				onBuild: (latest) => {
+					seen.build = latest;
+				},
+				onFinalized: (finalized) => {
+					seen.build = finalized.build;
+					seen.reviewUrl = finalized.review_url;
+				},
+				build: {
+					suite: values.suite,
+					commit: values.commit ?? git.commit,
+					branch,
+					base_branch: values["base-branch"] ?? git?.base_branch,
+					pr,
+					...pr !== void 0 && headSha ? { github: {
+						head_sha: headSha,
+						pr
+					} } : {},
+					ancestors: values.ancestor ?? git?.ancestors ?? [],
+					shards: flags.shards,
+					nonce: flags.nonce,
+					...flags.rerunOf === void 0 ? {} : { rerun_of: flags.rerunOf }
+				}
+			});
+		} catch (error) {
+			if (!(error instanceof StillRunning)) throw error;
+			const link = await stillRunning(client, api, error.build, seen.reviewUrl, flags.timeoutMinutes, failOnChanges, deps);
+			return {
+				code: failOnChanges ? 2 : 0,
+				build: error.build,
+				...link && { reviewUrl: link },
+				timedOut: true
+			};
+		}
+		const changes = await report(client, build, seen.reviewUrl, deps);
+		return {
+			code: exitCode(build, failOnChanges),
+			build,
+			...seen.reviewUrl && { reviewUrl: seen.reviewUrl },
+			...changes && { changes }
+		};
+	} catch (error) {
+		const code = error instanceof ApiError ? error.code : null;
+		const hint = code === "shard_finalized" ? "; if several jobs upload the same suite (a matrix, say), use a distinct --suite per matrix job, or make them shards of one build with --shard and --shards" : "";
+		return {
+			...failed(`error: ${code === "credits_exhausted" ? "out of screenshots, so no build was started. " : ""}${error.message}${hint}`),
+			...seen
+		};
+	}
+}
+/**
+* Why there's no token for an upload, and what to do. A pull request from a fork gets no OIDC
+* token (or secrets) from GitHub, so `id-token: write` would not help there.
+*/
+async function noTokenAdvice(deps) {
+	if (await fromFork(deps.env, deps.readText)) return "no token: this pull request comes from a fork, and GitHub gives a fork's pull request runs no OIDC token or secrets, so they can't upload to visualtests; it's built once the change is on a branch of this repository";
+	return "no token: in GitHub Actions, give the job `permissions: id-token: write`; elsewhere, set --token or VISUALTESTS_TOKEN";
+}
+/** `upload`'s numbers and nonce, checked before anything is sent; a string says what's wrong. */
+function uploadFlags(values, env) {
+	const count = (raw) => /^\d+$/.test(raw) ? Number(raw) : NaN;
+	const shards = count(values.shards ?? "1");
+	if (!(shards >= 1 && shards <= LIMITS.maxShards)) return `--shards is how many shards the build has, 1 to ${LIMITS.maxShards}, not ${values.shards}`;
+	const shard = count(values.shard ?? "0");
+	if (!(shard < shards)) return `--shard is this job's shard counted from 0, so 0 to ${shards - 1} for --shards ${shards}, not ${values.shard} (Playwright's --shard=i/n is --shard $((i - 1)) --shards n)`;
+	const timeoutMinutes = Number(values.timeout ?? "10");
+	if (!(timeoutMinutes > 0 && Number.isFinite(timeoutMinutes))) return `--timeout is how many minutes to wait for the result, more than 0, not ${values.timeout}`;
+	const runId = env.GITHUB_RUN_ID;
+	if (values.nonce === void 0 && !runId && shards > 1) return "--shards needs --nonce outside GitHub Actions: give every shard of the build the same one (your CI's run id and the suite, say)";
+	if (values.nonce !== void 0 || !runId) return {
+		shard,
+		shards,
+		nonce: values.nonce ?? crypto.randomUUID(),
+		timeoutMinutes
+	};
+	const attempt = Number(env.GITHUB_RUN_ATTEMPT ?? "1");
+	const nonce = actionsNonce(env, runId, attempt, values.suite);
+	return attempt > 1 ? {
+		shard,
+		shards,
+		nonce,
+		rerunOf: actionsNonce(env, runId, attempt - 1, values.suite),
+		timeoutMinutes
+	} : {
+		shard,
+		shards,
+		nonce,
+		timeoutMinutes
+	};
+}
+/**
+* The nonce that joins a GitHub Actions job's shards into one build: the run, the job and the
+* suite. A job's matrix legs share `GITHUB_JOB` (Actions puts no matrix values in the
+* environment), which is what shards need; two legs uploading the same suite as the same shard
+* collide, and `shard_finalized` says to give each its own suite.
+*
+* A re-run keeps the run id, so from the second attempt on every shard uses a nonce with the
+* attempt in it, all together: some shards joining the first attempt's build and the others a
+* new one would leave the new build waiting for shards that went to the old one. The re-run
+* names the previous attempt's nonce too (`rerun_of`), so shards whose jobs "Re-run failed jobs"
+* didn't run are taken from that attempt's build.
+*/
+function actionsNonce(env, runId, attempt, suite) {
+	return [
+		runId,
+		attempt > 1 ? String(attempt) : void 0,
+		env.GITHUB_JOB || void 0,
+		suite
+	].filter((part) => part !== void 0).join(":");
+}
+/**
+* Stopped waiting: say where the build is, which carries on without this job. The review page
+* the service named, else one made from the session (services from before it named one), else
+* the build's id. Returns that link, when there is one.
+*/
+async function stillRunning(client, api, build, reviewUrl, minutes, failOnChanges, deps) {
+	let link = reviewUrl;
+	if (!link) try {
+		const { org, repo } = await client.call("session.get");
+		link = `${api.replace(/\/+$/, "")}/${org.slug}/${repo.slug}/builds/${build.id}`;
+	} catch {}
+	const line = `Build #${build.number} is still ${build.status} after ${minutes} minute(s), and carries on without this job: ${link ?? `build ${build.id}`}`;
+	if (failOnChanges) deps.err(`${line}\nerror: its result isn't known yet, so --fail-on-changes can't pass it`);
+	else deps.out(line);
+	return link;
+}
+function summary(build) {
+	const { unchanged, changed, added, removed } = build.counts;
+	const detail = build.error ? `: ${build.error}` : "";
+	return `Build #${build.number} ${build.status}${detail} (${changed} changed, ${added} added, ${removed} removed, ${unchanged} unchanged)`;
+}
+/** One line per changed screenshot: how many pixels changed, where, or why it wasn't compared. */
+function changeLines(results) {
+	return changedEntries(results).map((entry) => {
+		if (entry.error) return `  ! ${entry.name}: not compared (${entry.error})`;
+		const pixels = (entry.changed_pixels ?? 0).toLocaleString("en-US");
+		const percent = ((entry.changed_ratio ?? 0) * 100).toFixed(2);
+		const regions = entry.regions?.length ?? 0;
+		const size = entry.size_changed ? ", size changed" : "";
+		return `  ~ ${entry.name}: ${pixels} px changed (${percent}%) in ${regions} region${regions === 1 ? "" : "s"}${size}`;
+	});
+}
+function changedEntries(results) {
+	return results.entries.filter((entry) => entry.status === "changed");
+}
+/**
+* Where to review the build, then its summary and what changed in each changed screenshot. A
+* build still waiting for shards is said out loud: if one never uploads, the build never
+* completes, and nothing else says. Returns the changed screenshots, when there were any.
+*/
+async function report(client, build, reviewUrl, deps) {
+	if (reviewUrl) deps.out(`Review: ${reviewUrl}`);
+	deps.out(summary(build));
+	const inherited = build.rerun?.inherited_shards ?? [];
+	if (inherited.length) deps.out(`Reused ${shardList(inherited)} from build #${build.rerun?.build_number}, the previous attempt`);
+	if (build.status === "pending") deps.err(waitingFor(build, deps.env.GITHUB_RUN_ATTEMPT));
+	if (build.counts.changed === 0) return void 0;
+	const results = await client.results(build.id);
+	for (const line of changeLines(results)) deps.out(line);
+	return changedEntries(results);
+}
+/** Which shards a pending build still waits for, and what completes it. */
+function waitingFor(build, attempt) {
+	const missing = Array.from({ length: build.shards }, (_, i) => i).filter((i) => !build.shards_finalized.includes(i));
+	return `warning: build #${build.number} is waiting for shard ${missing.join(", ")} (of 0 to ${build.shards - 1}); it completes when they upload, and the last shard to upload reports the result.${rerunAdvice(build, attempt)}`;
+}
+/** What a pending re-run does about its missing shards. */
+function rerunAdvice(build, attempt) {
+	const rerun = build.rerun;
+	if (rerun?.settles_at) return ` This is a re-run: shards whose jobs haven't uploaded by ${new Date(rerun.settles_at).toISOString().slice(11, 19)} UTC are reused from build #${rerun.build_number} of the previous attempt.`;
+	if (rerun?.refused) return ` This re-run can't reuse the previous attempt's shards (${rerun.refused}): re-run all jobs.`;
+	return attempt && attempt !== "1" ? " A re-run starts a new build: re-run every shard's job." : "";
+}
+function exitCode(build, failOnChanges) {
+	if ([
+		"failed",
+		"expired",
+		"rejected"
+	].includes(build.status)) return 1;
+	if (failOnChanges && build.status === "changes_requested") return 1;
+	return 0;
+}
 const USAGE = `Usage:
   visualtests upload <dir> --suite <name> [options]
   visualtests demo [--api <url>] [--token <token>]
@@ -4676,7 +4922,7 @@ const USAGE = `Usage:
 
 Upload options:
   --suite <name>         the suite these screenshots belong to (required)
-  --api <url>            service URL (default $VISUALTESTS_API, else https://api.visualtests.dev)
+  --api <url>            service URL (default $VISUALTESTS_API, else ${DEFAULT_API})
   --token <token>        API token or OIDC token (default $VISUALTESTS_TOKEN, else, in GitHub
                          Actions with \`permissions: id-token: write\`, the job's OIDC token)
                          Behind Cloudflare Access (staging), also set VISUALTESTS_ACCESS_CLIENT_ID
@@ -4744,11 +4990,21 @@ async function runCli(argv, deps) {
 		return values.help ? 0 : 2;
 	}
 	const local = command === "dev" || command === "demo";
+	if (command === "upload") {
+		if (!dir || !values.suite) {
+			deps.err(USAGE);
+			return 2;
+		}
+		return (await uploadCommand(dir, {
+			...values,
+			suite: values.suite
+		}, deps)).code;
+	}
 	const api = values.api ?? deps.env.VISUALTESTS_API ?? (local ? "http://localhost:8787" : "https://api.visualtests.dev");
 	if (command === "dev") return devCommand(dir, target, api, values, deps);
-	const token = (values.token || deps.env.VISUALTESTS_TOKEN || void 0) ?? (command === "upload" ? githubOidcToken(deps.env, deps.fetch) : void 0);
+	const token = values.token || deps.env.VISUALTESTS_TOKEN || void 0;
 	if (!token) {
-		deps.err(command === "upload" ? await noTokenAdvice(deps) : "set --token or VISUALTESTS_TOKEN");
+		deps.err("set --token or VISUALTESTS_TOKEN");
 		return 2;
 	}
 	let access;
@@ -4759,6 +5015,10 @@ async function runCli(argv, deps) {
 		return 2;
 	}
 	if (command === "mcp") return mcpCommand(api, token, access, deps);
+	if (command !== "demo") {
+		deps.err(USAGE);
+		return 2;
+	}
 	const client = new ApiClient({
 		baseUrl: api,
 		token,
@@ -4767,148 +5027,11 @@ async function runCli(argv, deps) {
 		access
 	});
 	try {
-		if (command === "demo") return await demo(client, deps);
-		if (command !== "upload" || !dir || !values.suite) {
-			deps.err(USAGE);
-			return 2;
-		}
-		const flags = uploadFlags(values, deps.env);
-		if (typeof flags === "string") {
-			deps.err(flags);
-			return 2;
-		}
-		const git = values.commit && values.branch ? null : await gitContext(deps.run, deps.env, deps.readText);
-		if (git?.warning) deps.err(git.warning);
-		const branch = values.branch ?? git.branch;
-		if (branch === "HEAD") {
-			deps.err("git is on a detached HEAD, so the branch isn't known: give --branch <name>");
-			return 2;
-		}
-		const pr = values.pr ? Number(values.pr) : git?.pr;
-		const event = git ?? await pullRequestHead(deps.env, deps.readText);
-		const headSha = values["head-sha"] ?? (event?.pr === pr ? event?.head_sha : void 0);
-		if (values["head-sha"] && pr === void 0) {
-			deps.err("--head-sha is a pull request's head commit: give --pr too");
-			return 2;
-		}
-		const screenshots = await (deps.readScreenshots ?? readScreenshots)(dir);
-		if (!screenshots.length) {
-			deps.err(`no .png files under ${dir}`);
-			return 2;
-		}
-		const failOnChanges = values["fail-on-changes"] === true;
-		let build;
-		try {
-			build = await uploadShard({
-				client,
-				screenshots,
-				shard: flags.shard,
-				wait: !values["no-wait"],
-				waitForRerun: failOnChanges,
-				timeoutMs: flags.timeoutMinutes * 6e4,
-				sleep: deps.sleep,
-				log: deps.out,
-				build: {
-					suite: values.suite,
-					commit: values.commit ?? git.commit,
-					branch,
-					base_branch: values["base-branch"] ?? git?.base_branch,
-					pr,
-					...pr !== void 0 && headSha ? { github: {
-						head_sha: headSha,
-						pr
-					} } : {},
-					ancestors: values.ancestor ?? git?.ancestors ?? [],
-					shards: flags.shards,
-					nonce: flags.nonce,
-					...flags.rerunOf === void 0 ? {} : { rerun_of: flags.rerunOf }
-				}
-			});
-		} catch (error) {
-			if (!(error instanceof StillRunning)) throw error;
-			await stillRunning(client, api, error.build, flags.timeoutMinutes, failOnChanges, deps);
-			return failOnChanges ? 2 : 0;
-		}
-		await report(client, build, deps);
-		return exitCode(build, failOnChanges);
+		return await demo(client, deps);
 	} catch (error) {
-		const code = error instanceof ApiError ? error.code : null;
-		const hint = code === "shard_finalized" ? "; if several jobs upload the same suite (a matrix, say), use a distinct --suite per matrix job, or make them shards of one build with --shard and --shards" : "";
-		const lead = code === "credits_exhausted" ? "out of screenshots, so no build was started. " : "";
-		deps.err(`error: ${lead}${error.message}${hint}`);
+		deps.err(`error: ${error.message}`);
 		return 2;
 	}
-}
-/**
-* Why there's no token for an upload, and what to do. A pull request from a fork gets no OIDC
-* token (or secrets) from GitHub, so `id-token: write` would not help there.
-*/
-async function noTokenAdvice(deps) {
-	if (await fromFork(deps.env, deps.readText)) return "no token: this pull request comes from a fork, and GitHub gives a fork's pull request runs no OIDC token or secrets, so they can't upload to visualtests; it's built once the change is on a branch of this repository";
-	return "no token: in GitHub Actions, give the job `permissions: id-token: write`; elsewhere, set --token or VISUALTESTS_TOKEN";
-}
-/** `upload`'s numbers and nonce, checked before anything is sent; a string says what's wrong. */
-function uploadFlags(values, env) {
-	const count = (raw) => /^\d+$/.test(raw) ? Number(raw) : NaN;
-	const shards = count(values.shards ?? "1");
-	if (!(shards >= 1 && shards <= LIMITS.maxShards)) return `--shards is how many shards the build has, 1 to ${LIMITS.maxShards}, not ${values.shards}`;
-	const shard = count(values.shard ?? "0");
-	if (!(shard < shards)) return `--shard is this job's shard counted from 0, so 0 to ${shards - 1} for --shards ${shards}, not ${values.shard} (Playwright's --shard=i/n is --shard $((i - 1)) --shards n)`;
-	const timeoutMinutes = Number(values.timeout ?? "10");
-	if (!(timeoutMinutes > 0 && Number.isFinite(timeoutMinutes))) return `--timeout is how many minutes to wait for the result, more than 0, not ${values.timeout}`;
-	const runId = env.GITHUB_RUN_ID;
-	if (values.nonce === void 0 && !runId && shards > 1) return "--shards needs --nonce outside GitHub Actions: give every shard of the build the same one (your CI's run id and the suite, say)";
-	if (values.nonce !== void 0 || !runId) return {
-		shard,
-		shards,
-		nonce: values.nonce ?? crypto.randomUUID(),
-		timeoutMinutes
-	};
-	const attempt = Number(env.GITHUB_RUN_ATTEMPT ?? "1");
-	const nonce = actionsNonce(env, runId, attempt, values.suite);
-	return attempt > 1 ? {
-		shard,
-		shards,
-		nonce,
-		rerunOf: actionsNonce(env, runId, attempt - 1, values.suite),
-		timeoutMinutes
-	} : {
-		shard,
-		shards,
-		nonce,
-		timeoutMinutes
-	};
-}
-/**
-* The nonce that joins a GitHub Actions job's shards into one build: the run, the job and the
-* suite. A job's matrix legs share `GITHUB_JOB` (Actions puts no matrix values in the
-* environment), which is what shards need; two legs uploading the same suite as the same shard
-* collide, and `shard_finalized` says to give each its own suite.
-*
-* A re-run keeps the run id, so from the second attempt on every shard uses a nonce with the
-* attempt in it, all together: some shards joining the first attempt's build and the others a
-* new one would leave the new build waiting for shards that went to the old one. The re-run
-* names the previous attempt's nonce too (`rerun_of`), so shards whose jobs "Re-run failed jobs"
-* didn't run are taken from that attempt's build.
-*/
-function actionsNonce(env, runId, attempt, suite) {
-	return [
-		runId,
-		attempt > 1 ? String(attempt) : void 0,
-		env.GITHUB_JOB || void 0,
-		suite
-	].filter((part) => part !== void 0).join(":");
-}
-/** Stopped waiting: say where the build is, which carries on without this job. */
-async function stillRunning(client, api, build, minutes, failOnChanges, deps) {
-	let where = `build ${build.id}`;
-	try {
-		const { org, repo } = await client.call("session.get");
-		where = `${api.replace(/\/+$/, "")}/${org.slug}/${repo.slug}/builds/${build.id}`;
-	} catch {}
-	const line = `Build #${build.number} is still ${build.status} after ${minutes} minute(s), and carries on without this job: ${where}`;
-	if (failOnChanges) deps.err(`${line}\nerror: its result isn't known yet, so --fail-on-changes can't pass it`);
-	else deps.out(line);
 }
 function parse(argv) {
 	return parseArgs({
@@ -4944,55 +5067,6 @@ function parse(argv) {
 			}
 		}
 	});
-}
-function summary(build) {
-	const { unchanged, changed, added, removed } = build.counts;
-	const detail = build.error ? `: ${build.error}` : "";
-	return `Build #${build.number} ${build.status}${detail} (${changed} changed, ${added} added, ${removed} removed, ${unchanged} unchanged)`;
-}
-/** One line per changed screenshot: how many pixels changed, where, or why it wasn't compared. */
-function changeLines(results) {
-	return results.entries.filter((entry) => entry.status === "changed").map((entry) => {
-		if (entry.error) return `  ! ${entry.name}: not compared (${entry.error})`;
-		const pixels = (entry.changed_pixels ?? 0).toLocaleString("en-US");
-		const percent = ((entry.changed_ratio ?? 0) * 100).toFixed(2);
-		const regions = entry.regions?.length ?? 0;
-		const size = entry.size_changed ? ", size changed" : "";
-		return `  ~ ${entry.name}: ${pixels} px changed (${percent}%) in ${regions} region${regions === 1 ? "" : "s"}${size}`;
-	});
-}
-/**
-* The build's summary, then what changed in each changed screenshot. A build still waiting for
-* shards is said out loud: if one never uploads, the build never completes, and nothing else says.
-*/
-async function report(client, build, deps) {
-	deps.out(summary(build));
-	const inherited = build.rerun?.inherited_shards ?? [];
-	if (inherited.length) deps.out(`Reused ${shardList(inherited)} from build #${build.rerun?.build_number}, the previous attempt`);
-	if (build.status === "pending") deps.err(waitingFor(build, deps.env.GITHUB_RUN_ATTEMPT));
-	if (build.counts.changed === 0) return;
-	for (const line of changeLines(await client.results(build.id))) deps.out(line);
-}
-/** Which shards a pending build still waits for, and what completes it. */
-function waitingFor(build, attempt) {
-	const missing = Array.from({ length: build.shards }, (_, i) => i).filter((i) => !build.shards_finalized.includes(i));
-	return `warning: build #${build.number} is waiting for shard ${missing.join(", ")} (of 0 to ${build.shards - 1}); it completes when they upload, and the last shard to upload reports the result.${rerunAdvice(build, attempt)}`;
-}
-/** What a pending re-run does about its missing shards. */
-function rerunAdvice(build, attempt) {
-	const rerun = build.rerun;
-	if (rerun?.settles_at) return ` This is a re-run: shards whose jobs haven't uploaded by ${new Date(rerun.settles_at).toISOString().slice(11, 19)} UTC are reused from build #${rerun.build_number} of the previous attempt.`;
-	if (rerun?.refused) return ` This re-run can't reuse the previous attempt's shards (${rerun.refused}): re-run all jobs.`;
-	return attempt && attempt !== "1" ? " A re-run starts a new build: re-run every shard's job." : "";
-}
-function exitCode(build, failOnChanges) {
-	if ([
-		"failed",
-		"expired",
-		"rejected"
-	].includes(build.status)) return 1;
-	if (failOnChanges && build.status === "changes_requested") return 1;
-	return 0;
 }
 /**
 * A synthetic suite: three "pages" built from coloured blocks. The pull request version moves
@@ -5090,7 +5164,7 @@ async function demo(client, deps) {
 			branch: "main",
 			nonce: crypto.randomUUID()
 		}
-	}), deps);
+	}), void 0, deps);
 	deps.out("Pull request that moves a block on the pricing page:");
 	const pr = await uploadShard({
 		client,
@@ -5107,7 +5181,7 @@ async function demo(client, deps) {
 			nonce: crypto.randomUUID()
 		}
 	});
-	await report(client, pr, deps);
+	await report(client, pr, void 0, deps);
 	return exitCode(pr, false);
 }
 /**
