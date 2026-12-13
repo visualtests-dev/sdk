@@ -5,6 +5,103 @@ import { z } from "zod";
 import { arch, platform, release } from "node:os";
 import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
+// ../shared/src/billing.ts
+/**
+* Billing's API shapes (docs/billing.md): an organization's month against its free allowance, its
+* paid credits, the packs for sale, and the staff grant. Credits are screenshots: one pays for one
+* screenshot registered in a build.
+*/
+/** `YYYY-MM-DD`, a UTC day. */
+const Day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const Count = z.number().int().nonnegative();
+/** A credit pack for sale: one Stripe price, by its lookup key (`infra/stripe/catalog.json`). */
+const CreditPackSchema = z.object({
+	/** The price's lookup key, e.g. `credits_small_v3`: what a checkout names. */
+	id: z.string(),
+	credits: z.number().int().positive(),
+	/** In the currency's smallest unit (cents). */
+	amount: z.number().int().positive(),
+	currency: z.string()
+});
+const CreditEntrySchema = z.object({
+	kind: z.enum([
+		"purchase",
+		"grant",
+		"refund",
+		"dispute"
+	]),
+	/** The change to the paid balance: positive for purchases and grants, negative for reversals. */
+	credits: z.number().int(),
+	created_at: z.number().int(),
+	/** A grant's reason, or what a reversal was for. */
+	reason: z.string().nullable()
+});
+z.object({
+	org: z.object({
+		id: z.string(),
+		slug: z.string(),
+		name: z.string()
+	}),
+	/** This UTC calendar month: screenshots charged so far, split into free and paid. */
+	month: z.object({
+		start: Day,
+		/** The first day of next month, when the free allowance starts again. */
+		resets: Day,
+		screenshots: Count,
+		free: Count,
+		paid: Count
+	}),
+	/**
+	* The monthly free allowance: 10,000 screenshots while the organization keeps the GitHub App
+	* installation it claimed the allowance with active, otherwise none.
+	*/
+	free: z.object({
+		eligible: z.boolean(),
+		allowance: Count,
+		remaining: Count
+	}),
+	/** Paid credits left. Negative when builds already under way used more than there was: the next pack pays that first. */
+	balance: z.number().int(),
+	/** Free and paid screenshots left this month; a build is refused when this can't cover it. */
+	available: z.number().int(),
+	/** The person may buy packs and open the payment portal: an owner or admin. */
+	can_manage: z.boolean(),
+	/** Whether packs can be bought here, and if not, why. */
+	checkout: z.object({
+		available: z.boolean(),
+		message: z.string().nullable()
+	}),
+	/** Whether the Stripe customer portal (receipts, saved cards) can be opened: after the first purchase. */
+	portal: z.boolean(),
+	packs: z.array(CreditPackSchema),
+	/** The latest purchases, grants and reversals, newest first. */
+	entries: z.array(CreditEntrySchema)
+});
+z.object({ pack: z.string().min(1).max(100) });
+z.object({ url: z.string().url() });
+z.object({
+	credits: z.number().int().positive().max(1e8),
+	/** Why, for the ledger: a partner, a pilot, a goodwill credit. */
+	reason: z.string().trim().min(3).max(500)
+});
+z.object({
+	org: z.object({
+		id: z.string(),
+		slug: z.string()
+	}),
+	entry: CreditEntrySchema,
+	balance: z.number().int()
+});
+z.object({
+	id: z.string().min(1),
+	type: z.string().min(1),
+	data: z.object({ object: z.record(z.string(), z.unknown()) })
+});
+z.object({
+	/** False for a redelivery of an event already applied. */
+	applied: z.boolean(),
+	event: z.string()
+});
 // ../shared/src/limits.ts
 /** Hard limits that protect the service regardless of plan. See issue #1, "Limits". */
 const LIMITS = {
@@ -96,7 +193,13 @@ z.object({
 	*/
 	rerun_of: z.string().min(1).max(200).optional(),
 	/** For a pull request build: the head commit its check run goes on. */
-	github: GitHubContextSchema.optional()
+	github: GitHubContextSchema.optional(),
+	/**
+	* How many screenshots this upload will register (this shard's, when sharded). A new build
+	* is refused up front when this month's free allowance and the paid credits can't cover
+	* them (`402 credits_exhausted`); without it, when nothing is left (docs/billing.md).
+	*/
+	screenshots: z.number().int().min(1).max(LIMITS.screenshotsPerBuild).optional()
 }).refine((build) => build.github === void 0 || build.pr === void 0 || build.pr === build.github.pr, {
 	message: "pr and github.pr name different pull requests",
 	path: ["github", "pr"]
@@ -792,7 +895,12 @@ z.object({
 		id: GitHubIdSchema,
 		account_id: GitHubIdSchema,
 		account_login: z.string()
-	}).optional()
+	}).optional(),
+	/**
+	* Credits granted to a new organization, so local builds aren't refused for want of them
+	* (docs/billing.md). An organization that already exists keeps what it has. 0 grants none.
+	*/
+	credits: z.number().int().nonnegative().max(1e9).default(1e8)
 });
 z.object({
 	org_id: z.string(),
