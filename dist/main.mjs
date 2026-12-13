@@ -13,6 +13,104 @@ function endpointPath(endpoint, params = {}) {
 		return encodeURIComponent(String(params[name]));
 	});
 }
+// ../shared/src/billing.ts
+/**
+* Billing's API shapes (docs/billing.md): an organization's month against its free allowance, its
+* paid credits, the packs for sale, and the staff grant. Credits are screenshots: one pays for one
+* screenshot registered in a build.
+*/
+/** `YYYY-MM-DD`, a UTC day. */
+const Day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const Count = z.number().int().nonnegative();
+/** A credit pack for sale: one Stripe price, by its lookup key (`infra/stripe/catalog.json`). */
+const CreditPackSchema = z.object({
+	/** The price's lookup key, e.g. `credits_small_v3`: what a checkout names. */
+	id: z.string(),
+	credits: z.number().int().positive(),
+	/** In the currency's smallest unit (cents). */
+	amount: z.number().int().positive(),
+	currency: z.string()
+});
+const CreditEntrySchema = z.object({
+	kind: z.enum([
+		"purchase",
+		"grant",
+		"refund",
+		"dispute"
+	]),
+	/** The change to the paid balance: positive for purchases and grants, negative for reversals. */
+	credits: z.number().int(),
+	created_at: z.number().int(),
+	/** A grant's reason, or what a reversal was for. */
+	reason: z.string().nullable()
+});
+const BillingSummarySchema = z.object({
+	org: z.object({
+		id: z.string(),
+		slug: z.string(),
+		name: z.string()
+	}),
+	/** This UTC calendar month: screenshots charged so far, split into free and paid. */
+	month: z.object({
+		start: Day,
+		/** The first day of next month, when the free allowance starts again. */
+		resets: Day,
+		screenshots: Count,
+		free: Count,
+		paid: Count
+	}),
+	/**
+	* The monthly free allowance: 10,000 screenshots while the organization keeps the GitHub App
+	* installation it claimed the allowance with active, otherwise none.
+	*/
+	free: z.object({
+		eligible: z.boolean(),
+		allowance: Count,
+		remaining: Count
+	}),
+	/** Paid credits left. Negative when builds already under way used more than there was: the next pack pays that first. */
+	balance: z.number().int(),
+	/** Free and paid screenshots left this month; a build is refused when this can't cover it. */
+	available: z.number().int(),
+	/** The person may buy packs and open the payment portal: an owner or admin. */
+	can_manage: z.boolean(),
+	/** Whether packs can be bought here, and if not, why. */
+	checkout: z.object({
+		available: z.boolean(),
+		message: z.string().nullable()
+	}),
+	/** Whether the Stripe customer portal (receipts, saved cards) can be opened: after the first purchase. */
+	portal: z.boolean(),
+	packs: z.array(CreditPackSchema),
+	/** The latest purchases, grants and reversals, newest first. */
+	entries: z.array(CreditEntrySchema)
+});
+const CheckoutRequestSchema = z.object({ pack: z.string().min(1).max(100) });
+/** A Stripe-hosted page to send the browser to: Checkout, or the customer portal. */
+const RedirectSchema = z.object({ url: z.string().url() });
+const GrantCreditsSchema = z.object({
+	credits: z.number().int().positive().max(1e8),
+	/** Why, for the ledger: a partner, a pilot, a goodwill credit. */
+	reason: z.string().trim().min(3).max(500)
+});
+const GrantResultSchema = z.object({
+	org: z.object({
+		id: z.string(),
+		slug: z.string()
+	}),
+	entry: CreditEntrySchema,
+	balance: z.number().int()
+});
+const StripeEventSchema = z.object({
+	id: z.string().min(1),
+	type: z.string().min(1),
+	data: z.object({ object: z.record(z.string(), z.unknown()) })
+});
+const StripeReceiptSchema = z.object({
+	/** False for a redelivery of an event already applied. */
+	applied: z.boolean(),
+	event: z.string()
+});
 // ../shared/src/limits.ts
 /** Hard limits that protect the service regardless of plan. See issue #1, "Limits". */
 const LIMITS = {
@@ -104,7 +202,13 @@ const CreateBuildSchema = z.object({
 	*/
 	rerun_of: z.string().min(1).max(200).optional(),
 	/** For a pull request build: the head commit its check run goes on. */
-	github: GitHubContextSchema.optional()
+	github: GitHubContextSchema.optional(),
+	/**
+	* How many screenshots this upload will register (this shard's, when sharded). A new build
+	* is refused up front when this month's free allowance and the paid credits can't cover
+	* them (`402 credits_exhausted`); without it, when nothing is left (docs/billing.md).
+	*/
+	screenshots: z.number().int().min(1).max(LIMITS.screenshotsPerBuild).optional()
 }).refine((build) => build.github === void 0 || build.pr === void 0 || build.pr === build.github.pr, {
 	message: "pr and github.pr name different pull requests",
 	path: ["github", "pr"]
@@ -867,7 +971,12 @@ const DevRepositorySchema = z.object({
 		id: GitHubIdSchema,
 		account_id: GitHubIdSchema,
 		account_login: z.string()
-	}).optional()
+	}).optional(),
+	/**
+	* Credits granted to a new organization, so local builds aren't refused for want of them
+	* (docs/billing.md). An organization that already exists keeps what it has. 0 grants none.
+	*/
+	credits: z.number().int().nonnegative().max(1e9).default(1e8)
 });
 const DevRepositoryCreatedSchema = z.object({
 	org_id: z.string(),
@@ -1100,6 +1209,59 @@ const organizationParams = { org: {
 		message: (raw) => `no organization ${raw}`
 	}
 } };
+const orgsBilling = {
+	id: "orgs.billing",
+	method: "GET",
+	path: "/v1/orgs/{org}/billing",
+	summary: "An organization's billing: this month's screenshots against the free allowance, paid credits left, the packs for sale, and the latest purchases and grants.",
+	access: "session",
+	params: organizationParams,
+	response: BillingSummarySchema,
+	status: [200],
+	errors: ["organization_not_found"]
+};
+const orgsBillingCheckout = {
+	id: "orgs.billing.checkout",
+	method: "POST",
+	path: "/v1/orgs/{org}/billing/checkout",
+	summary: "Start buying a credit pack: a Stripe Checkout page to send the browser to. The credits arrive with Stripe's webhook once the payment succeeds. Owners and admins only.",
+	access: "session",
+	params: organizationParams,
+	body: CheckoutRequestSchema,
+	response: RedirectSchema,
+	status: [200],
+	errors: [
+		"organization_not_found",
+		"forbidden",
+		"unknown_pack",
+		"billing_unavailable"
+	]
+};
+const orgsBillingPortal = {
+	id: "orgs.billing.portal",
+	method: "POST",
+	path: "/v1/orgs/{org}/billing/portal",
+	summary: "Open the Stripe customer portal (receipts and saved cards) for an organization that has bought credits. Owners and admins only.",
+	access: "session",
+	params: organizationParams,
+	response: RedirectSchema,
+	status: [200],
+	errors: [
+		"organization_not_found",
+		"forbidden",
+		"no_billing_customer",
+		"billing_unavailable"
+	]
+};
+/** `/v1/admin/organizations/{org}`: staff name any organization, by its slug. */
+const adminOrganizationParams = { org: {
+	schema: SlugSchema,
+	description: "The organization's slug.",
+	invalid: {
+		code: "organization_not_found",
+		message: (raw) => `no organization ${raw}`
+	}
+} };
 /** The inbox's position: the last pull request of the previous page. */
 const INBOX_CURSOR_PATTERN = /^(\d{1,15}):([\w-]{1,64}):([1-9]\d{0,9})$/;
 const orgsSummary = {
@@ -1178,7 +1340,8 @@ const endpoints = {
 		errors: [
 			"nonce_conflict",
 			"pr_mismatch",
-			"ref_mismatch"
+			"ref_mismatch",
+			"credits_exhausted"
 		]
 	},
 	"builds.list": buildsList,
@@ -1295,14 +1458,7 @@ const endpoints = {
 		path: "/v1/admin/organizations/{org}/billing",
 		summary: "Staff only: set an organization's billing kind and its linked WorkOS organization.",
 		access: "session",
-		params: { org: {
-			schema: SlugSchema,
-			description: "The organization's slug.",
-			invalid: {
-				code: "organization_not_found",
-				message: (raw) => `no organization ${raw}`
-			}
-		} },
+		params: adminOrganizationParams,
 		body: SetBillingSchema,
 		response: BillingResultSchema,
 		status: [200],
@@ -1310,6 +1466,34 @@ const endpoints = {
 			"forbidden",
 			"organization_not_found",
 			"workos_org_taken"
+		]
+	},
+	"admin.organizations.credits": {
+		id: "admin.organizations.credits",
+		method: "POST",
+		path: "/v1/admin/organizations/{org}/credits",
+		summary: "Staff only: grant an organization credits, with the reason, recorded in its ledger.",
+		access: "session",
+		params: adminOrganizationParams,
+		body: GrantCreditsSchema,
+		response: GrantResultSchema,
+		status: [201],
+		errors: ["forbidden", "organization_not_found"]
+	},
+	"stripe.webhook": {
+		id: "stripe.webhook",
+		method: "POST",
+		path: "/v1/stripe/webhook",
+		summary: "Stripe's webhook events. Signed with Stripe-Signature (HMAC-SHA256 of the timestamp and the raw body); applied once per event id.",
+		access: "public",
+		body: StripeEventSchema,
+		response: StripeReceiptSchema,
+		status: [200],
+		errors: [
+			"bad_stripe_signature",
+			"webhook_too_large",
+			"billing_unavailable",
+			"payment_not_recorded"
 		]
 	},
 	"github.webhooks": {
@@ -1365,6 +1549,9 @@ const endpoints = {
 	},
 	"orgs.summary": orgsSummary,
 	"orgs.pulls": orgsPulls,
+	"orgs.billing": orgsBilling,
+	"orgs.billing.checkout": orgsBillingCheckout,
+	"orgs.billing.portal": orgsBillingPortal,
 	"suites.settings.get": suitesSettingsGet,
 	"repos.suites.settings.get": inRepository(suitesSettingsGet, "repos.suites.settings.get"),
 	"suites.settings.put": suitesSettingsPut,
@@ -4222,7 +4409,10 @@ async function uploadShard(options) {
 	const now = options.now ?? Date.now;
 	const entries = screenshots.map((screenshot) => screenshot.entry);
 	if (entries.length > LIMITS.screenshotsPerBuild) throw new Error(`${entries.length.toLocaleString("en-US")} screenshots; a build holds at most ${LIMITS.screenshotsPerBuild.toLocaleString("en-US")}: split them into suites`);
-	const created = await client.createBuild(options.build);
+	const created = await client.createBuild({
+		...options.build,
+		screenshots: entries.length
+	});
 	log(`Build #${created.number} (${created.id}), reference ${created.reference_build_id ?? "none"}`);
 	const { missing } = await client.register(created.id, shard, entries);
 	await uploadMissing(client, created.id, screenshots, missing, log);
@@ -4551,8 +4741,10 @@ async function runCli(argv, deps) {
 		await report(client, build, deps);
 		return exitCode(build, failOnChanges);
 	} catch (error) {
-		const hint = error instanceof ApiError && error.code === "shard_finalized" ? "; if several jobs upload the same suite (a matrix, say), use a distinct --suite per matrix job, or make them shards of one build with --shard and --shards" : "";
-		deps.err(`error: ${error.message}${hint}`);
+		const code = error instanceof ApiError ? error.code : null;
+		const hint = code === "shard_finalized" ? "; if several jobs upload the same suite (a matrix, say), use a distinct --suite per matrix job, or make them shards of one build with --shard and --shards" : "";
+		const lead = code === "credits_exhausted" ? "out of screenshots, so no build was started. " : "";
+		deps.err(`error: ${lead}${error.message}${hint}`);
 		return 2;
 	}
 }
