@@ -4,6 +4,7 @@ The `visualtests` command uploads a directory of screenshots to visualtests, the
 comparison.
 
 ```bash
+pnpm add -D @visualtests/cli   # or: npm install -D @visualtests/cli
 pnpm exec visualtests upload test-results --suite pages
 ```
 
