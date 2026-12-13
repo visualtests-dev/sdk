@@ -362,7 +362,9 @@ const PullViewSchema = z.object({
 	progress: ReviewProgressSchema
 });
 /**
-* Organization-wide reads (`/v1/orgs/{org}/…`): one read of the organization's Durable Object.
+* Organization-wide reads (`/v1/orgs/{org}/…`). Usage is summed from the usage database; pull
+* requests are asked of each repository's Durable Object and merged. A repository whose object
+* didn't answer is named in `unavailable_repositories`, and the rest is answered without it.
 *
 * Screenshots are the screenshots each build registered, counted once when its last shard
 * finalizes, on that UTC day; changes are its changed, added and removed screenshots, counted when
@@ -395,6 +397,8 @@ z.object({
 	}),
 	/** Pull requests built in the last `INBOX_DAYS` whose latest build of some suite awaits review. */
 	pulls_awaiting_review: z.number().int().nonnegative(),
+	/** Slugs of repositories whose pull requests couldn't be read just now: not in `pulls_awaiting_review`. */
+	unavailable_repositories: z.array(z.string()),
 	/** The last `USAGE_SERIES_DAYS` UTC days, oldest first, today last; days without builds are zeros. */
 	daily: z.array(UsageDaySchema)
 });
@@ -423,7 +427,9 @@ const OrgPullSchema = z.object({
 z.object({
 	pulls: z.array(OrgPullSchema),
 	/** Pass as `cursor` for the next page; null on the last. */
-	next_cursor: z.string().nullable()
+	next_cursor: z.string().nullable(),
+	/** Slugs of repositories whose pull requests couldn't be read just now: missing from this page. */
+	unavailable_repositories: z.array(z.string())
 });
 /** Who a credential is, for the UI's header and links. */
 const SessionViewSchema = z.object({
