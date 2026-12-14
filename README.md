@@ -19,7 +19,8 @@ Every screenshot is:
 
 - **stabilised:** before each screenshot the SDK hides the caret and samples Web Animations,
   CSS animations and transitions in the document, open shadow roots and reachable iframes.
-  Scroll-driven animations stay live.
+  Scroll-driven animations stay live. Effects on a pseudo-element also stay live
+  when it animates its size or flex sizing. The stability check still compares those pixels.
   Finished effects and effects with zero playback rate keep their current frame. For other effects,
   finite animations show their end state and infinite animations show the underlying styles.
   Each sample is a snapshot. Between sampling and Playwright taking the screenshot,

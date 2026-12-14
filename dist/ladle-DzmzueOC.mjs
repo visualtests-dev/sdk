@@ -2156,6 +2156,7 @@ state.webAnimations.clear();
 * - Adopt `STABILIZE_CSS` into `document` and every open shadow root (nested and dynamically added).
 * - Freeze animations before measuring geometry. Show the end state of finite effects and the
 *   underlying styles for infinite ones without finishing or cancelling the application's animations.
+*   Leave sizing animations on pseudo-elements to the browser because CSS Typed OM cannot read them.
 * - Pause SVG SMIL animations: reproducible frame 0 for indefinite animations, intended end state
 *   for finite animations, recording each SVG's original time and paused state for restoration.
 * - Pause `<video>` elements and disable autoplay, recording their original state for restoration.
@@ -2200,10 +2201,35 @@ const APPLY_CAPTURE_STATE = `(async () => {
 	// Sample parents first so even the resolved-style fallback sees their final size.
 	for (const element of elements) {
 		if (!stacks.has(element)) continue;
-		const stack = Array.from(stacks.get(element).values());
-		if (!stack.some(layer => !layer.scroll && !layer.fixed)) continue;
 		// Chromium omits transition property values once the target is detached.
-		for (const layer of stack) layer.keys = layer.saved.effect.getKeyframes();
+		const layers = Array.from(stacks.get(element).values());
+		for (const layer of layers) layer.keys = layer.saved.effect.getKeyframes();
+		// A pseudo-element's resolved width can bake in shrink and min/max clamping.
+		// Keep all effects on that pseudo-element together and leave its layout live.
+		const sizeProperties = ${JSON.stringify([
+	"width",
+	"height",
+	"inlineSize",
+	"blockSize",
+	"minWidth",
+	"maxWidth",
+	"minHeight",
+	"maxHeight",
+	"minInlineSize",
+	"maxInlineSize",
+	"minBlockSize",
+	"maxBlockSize",
+	"flex",
+	"flexBasis",
+	"flexGrow",
+	"flexShrink"
+])};
+		const live = new Set(layers
+			.filter(({ saved, keys }) => saved.effect.pseudoElement &&
+				keys.some(key => sizeProperties.some(property => property in key)))
+			.map(({ saved }) => saved.effect.pseudoElement));
+		const stack = layers.filter(({ saved }) => !live.has(saved.effect.pseudoElement));
+		if (!stack.some(layer => !layer.scroll && !layer.fixed)) continue;
 		// Read the underlying style without counting additive motion twice. Reattach
 		// synchronously so layout callbacks can find and finish their own animations.
 		// Changing their playback rate to zero would make finish() throw.
@@ -2217,26 +2243,11 @@ const APPLY_CAPTURE_STATE = `(async () => {
 				// keyframe shrinks the item twice or pins it to a sibling's old size.
 				const computed = effect.pseudoElement ? null : target.computedStyleMap?.();
 				const values = {};
-				let pseudoSizes;
 				for (const { offset, computedOffset, easing, composite, ...properties } of keys) {
 					for (const name in properties) {
 						if (name === "width" || name === "height" || name === "inlineSize" || name === "blockSize") {
 							const property = name.replace("Size", "-size");
-							// CSS Typed OM cannot read pseudo-elements. Exclude flex
-							// adjustment on this box without changing CSS transition targets.
-							if (effect.pseudoElement && !pseudoSizes) {
-								const sizing = { flexGrow: 0, flexShrink: 0 };
-								const probe = new Animation(new KeyframeEffect(target, [sizing, sizing], {
-									duration: 1, fill: "both", pseudoElement: effect.pseudoElement,
-								}));
-								probe.currentTime = 1;
-								try {
-									pseudoSizes = { width: style.width, height: style.height, inlineSize: style.inlineSize, blockSize: style.blockSize };
-								} finally {
-									probe.effect = null;
-								}
-							}
-							values[name] = pseudoSizes?.[name] ?? computed?.get(property)?.toString() ?? style[name];
+							values[name] = computed?.get(property)?.toString() ?? style[name];
 						} else values[name] = name.startsWith("--") ? style.getPropertyValue(name) : style[name];
 					}
 				}
