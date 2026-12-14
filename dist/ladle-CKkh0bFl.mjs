@@ -16,14 +16,24 @@ const AutoTopUpSetupSchema = z.object({
 	threshold: z.number().int().positive().max(1e7),
 	monthly_limit: AutoTopUpAmount
 });
-z.discriminatedUnion("action", [AutoTopUpSetupSchema.extend({ action: z.literal("enable") }), z.object({ action: z.literal("disable") })]);
+z.discriminatedUnion("action", [
+	AutoTopUpSetupSchema.extend({ action: z.literal("enable") }),
+	z.object({ action: z.literal("disable") }),
+	z.object({
+		action: z.literal("activate"),
+		consent_id: z.uuid()
+	})
+]);
 z.object({ url: z.url().nullable() });
-const AutoTopUpStatusSchema = AutoTopUpSetupSchema.extend({ status: z.enum([
+const AutoTopUpStatusSchema = z.discriminatedUnion("status", [AutoTopUpSetupSchema.extend({ status: z.enum([
 	"setup",
 	"enabled",
 	"paused",
 	"off"
-]) });
+]) }), AutoTopUpSetupSchema.extend({
+	status: z.literal("ready"),
+	consent_id: z.uuid()
+})]);
 /**
 * Billing's API shapes (docs/billing.md): an organization's month against its free allowance, its
 * paid credits, the packs for sale, and the staff grant. Credits are screenshots: one pays for one

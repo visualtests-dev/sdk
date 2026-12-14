@@ -1,6 +1,6 @@
 import { relative, sep } from "node:path";
 import { expect, test as test$1 } from "@playwright/test";
-import { a as freeze, i as captureScreenshot, o as ReportableCaptureRerunSchema, t as captureLadle } from "./ladle-5eCbXb5h.mjs";
+import { a as freeze, i as captureScreenshot, o as ReportableCaptureRerunSchema, t as captureLadle } from "./ladle-CKkh0bFl.mjs";
 // src/fixture.ts
 /** Capture with Playwright's metadata when called from a test, or to a local directory from a script. */
 function screenshot(page, name, { testInfo, reportImages, ...options } = {}) {
