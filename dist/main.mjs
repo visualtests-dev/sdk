@@ -928,6 +928,8 @@ const SuiteSettingsPatchSchema = SuiteSettingsSchema.partial().strict();
 * the head is only thumbnailed. `thumb` asks for the head's thumbnail, unless one is stored.
 */
 const DiffPairSchema = z.object({
+	/** Repository-issued settings/ignore key, echoed in the receipt. Empty for thumbnails and absent on older jobs. */
+	comparison_key: z.string().optional(),
 	name: z.string(),
 	base: LocationSchema.nullable(),
 	head: LocationSchema,
@@ -950,8 +952,12 @@ z.object({
 	pairs: z.array(DiffPairSchema).min(1).max(25)
 });
 z.object({
+	/** Absent on results reported by consumers from before ignore-aware comparison keys. */
+	comparison_key: DiffPairSchema.shape.comparison_key,
 	base_sha256: Sha256Schema.nullable(),
 	head_sha256: Sha256Schema,
+	/** This pair supplied a thumbnail. Several results in the same receipt can share a head. */
+	produced_thumbnail: z.literal(true).optional(),
 	outcome: z.enum([
 		"unchanged",
 		"changed",
