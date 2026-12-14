@@ -137,6 +137,9 @@ const LIMITS = {
 	maxPngBytes: 26214400,
 	imagesPerPack: 1e3,
 	maxPackBytes: 50331648,
+	/** Includes the first request. Retries also consume ingress, even if the pack was already stored. */
+	packAttemptsPerImage: 8,
+	maxJsonBodyBytes: 33554432,
 	/** The gzipped footer of a pack. 1,000 entries compress to a few tens of KB. */
 	maxFooterBytes: 1048576,
 	ignoreRectsPerScreenshot: 32,

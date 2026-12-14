@@ -143,6 +143,9 @@ const LIMITS = {
 	maxPngBytes: 26214400,
 	imagesPerPack: 1e3,
 	maxPackBytes: 50331648,
+	/** Includes the first request. Retries also consume ingress, even if the pack was already stored. */
+	packAttemptsPerImage: 8,
+	maxJsonBodyBytes: 33554432,
 	/** The gzipped footer of a pack. 1,000 entries compress to a few tens of KB. */
 	maxFooterBytes: 1048576,
 	ignoreRectsPerScreenshot: 32,
@@ -167,6 +170,12 @@ const LIMITS = {
 	*/
 	rerunSettleMinMs: 3e5,
 	rerunSettleMaxMs: 18e5
+};
+/** Approximate request limits per Cloudflare location. Hard upload budgets are enforced separately. */
+const TRAFFIC_LIMITS = {
+	api: 600,
+	mcp: 120,
+	period: 60
 };
 // ../shared/src/diagnostics.ts
 /** Bounded observations made by the capture SDK. Application-specific readiness is known by the test. */
@@ -1918,7 +1927,9 @@ const endpoints = {
 			"bad_pack_index",
 			"length_required",
 			"build_closed",
-			"bad_pack"
+			"bad_pack",
+			"build_upload_budget_exceeded",
+			"registration_required"
 		]
 	},
 	"shards.finalize": {
@@ -2119,6 +2130,47 @@ const endpoints = {
 		dev: true
 	}
 };
+// ../shared/src/api/throttling.ts
+function httpDate(value, now) {
+	let canonical = value;
+	const old = /^(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday), (\d{2})-([A-Z][a-z]{2})-(\d{2}) (\d{2}:\d{2}:\d{2} GMT)$/.exec(value);
+	if (old) {
+		const [, , day, month, shortYear, time] = old;
+		const cutoff = new Date(now);
+		cutoff.setUTCFullYear(cutoff.getUTCFullYear() + 50);
+		const year = cutoff.getUTCFullYear() - (cutoff.getUTCFullYear() - Number(shortYear)) % 100;
+		const date = (y) => `${value.slice(0, 3)}, ${day} ${month} ${y} ${time}`;
+		canonical = date(year);
+		if (Date.parse(canonical) > cutoff.getTime()) canonical = date(year - 100);
+	} else canonical = value.replace(/^(\w{3}) (\w{3}) ([ \d]\d) (\d{2}:\d{2}:\d{2}) (\d{4})$/, (_all, weekday, month, day, time, year) => `${weekday}, ${day.trim().padStart(2, "0")} ${month} ${year} ${time} GMT`);
+	const date = new Date(canonical);
+	return date.toUTCString() === canonical ? date.getTime() : NaN;
+}
+/** HTTP Retry-After is delay-seconds or an HTTP date (RFC 9110 §10.2.3). */
+function retryAfterMs(value, now = Date.now) {
+	if (value === null) return void 0;
+	if (/^\d+$/.test(value)) {
+		const delay = Number(value) * 1e3;
+		return Number.isSafeInteger(delay) ? delay : 1e400;
+	}
+	const current = now();
+	const at = httpDate(value, current);
+	return Number.isFinite(at) ? Math.max(0, at - current) : void 0;
+}
+/** A 429 can come from the service or from an edge that answers with HTML or an empty body. */
+function describeThrottle(headers, now = Date.now) {
+	const delay = retryAfterMs(headers.get("retry-after"), now);
+	const retryAfterSeconds = delay === void 0 || !Number.isFinite(delay) ? void 0 : Math.ceil(delay / 1e3);
+	const requestId = headers.get("x-request-id") ?? void 0;
+	const rayId = headers.get("cf-ray") ?? void 0;
+	return {
+		code: "request_rate_limited",
+		message: `Too many requests. ${retryAfterSeconds === void 0 ? "Wait before retrying." : `Retry after ${retryAfterSeconds}s.`}${!requestId && rayId ? ` (Cloudflare Ray ID ${rayId})` : ""}`,
+		requestId,
+		rayId,
+		retryAfterSeconds
+	};
+}
 // ../shared/src/bytes.ts
 /** SHA-256 of some bytes, as lowercase hex. */
 async function sha256Hex(bytes) {
@@ -3439,39 +3491,22 @@ async function encode(spec) {
 	};
 }
 // src/retry.ts
-function httpDate(value, now) {
-	let canonical = value;
-	const old = /^(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday), (\d{2})-([A-Z][a-z]{2})-(\d{2}) (\d{2}:\d{2}:\d{2} GMT)$/.exec(value);
-	if (old) {
-		const [, , day, month, shortYear, time] = old;
-		const cutoff = new Date(now);
-		cutoff.setUTCFullYear(cutoff.getUTCFullYear() + 50);
-		const year = cutoff.getUTCFullYear() - (cutoff.getUTCFullYear() - Number(shortYear)) % 100;
-		const date = (y) => `${value.slice(0, 3)}, ${day} ${month} ${y} ${time}`;
-		canonical = date(year);
-		if (Date.parse(canonical) > cutoff.getTime()) canonical = date(year - 100);
-	} else canonical = value.replace(/^(\w{3}) (\w{3}) ([ \d]\d) (\d{2}:\d{2}:\d{2}) (\d{4})$/, (_all, weekday, month, day, time, year) => `${weekday}, ${day.trim().padStart(2, "0")} ${month} ${year} ${time} GMT`);
-	const date = new Date(canonical);
-	return date.toUTCString() === canonical ? date.getTime() : NaN;
-}
 function backoff(attempt, retryAfter, random = Math.random, now = Date.now) {
-	if (retryAfter !== null) {
-		if (/^\d+$/.test(retryAfter)) return Math.min(3e4, Number(retryAfter) * 1e3);
-		const current = now();
-		const at = httpDate(retryAfter, current);
-		if (Number.isFinite(at)) return Math.min(3e4, Math.max(0, at - current));
-	}
+	const delay = retryAfterMs(retryAfter, now);
+	if (delay !== void 0) return Math.min(3e4, delay);
 	const ceiling = Math.min(500 * 2 ** (attempt - 1), 1e4);
 	return Math.round(ceiling * (1 + random()) / 2);
 }
+const RATE_LIMIT_WAIT_BUDGET_MS = TRAFFIC_LIMITS.period * 1e3;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 /** Prepare each attempt before catching transport errors, so a credential refusal isn't retried. */
 async function retryFetch(fetch, url, init, options, networkError, prepare) {
 	const attempts = options.attempts ?? 7;
 	if (!Number.isSafeInteger(attempts) || attempts < 1) throw new RangeError("attempts must be a positive finite integer");
+	let rateLimitWaitLeft = RATE_LIMIT_WAIT_BUDGET_MS;
 	for (let attempt = 1;; attempt++) {
 		await prepare?.();
-		let retryAfter = null;
+		let delay;
 		try {
 			const response = await fetch(url, init);
 			if (response.ok) return {
@@ -3485,12 +3520,22 @@ async function retryFetch(fetch, url, init, options, networkError, prepare) {
 				attempt,
 				text: ""
 			};
-			retryAfter = response.headers.get("retry-after");
-			await response.body?.cancel();
+			const retryAfter = response.headers.get("retry-after");
+			if (response.status === 429) {
+				delay = retryAfterMs(retryAfter, options.now) ?? backoff(attempt, null, options.random, options.now);
+				if (delay > rateLimitWaitLeft) return {
+					response,
+					attempt,
+					text: ""
+				};
+				rateLimitWaitLeft -= delay;
+			}
+			response.body?.cancel().catch(() => void 0);
+			delay ??= backoff(attempt, retryAfter, options.random, options.now);
 		} catch (error) {
 			if (attempt >= attempts) throw networkError(error, attempt);
 		}
-		await (options.sleep ?? sleep)(backoff(attempt, retryAfter, options.random, options.now));
+		await (options.sleep ?? sleep)(delay ?? backoff(attempt, null, options.random, options.now));
 	}
 }
 // src/api.ts
@@ -3522,13 +3567,17 @@ var ApiError = class extends Error {
 	code;
 	details;
 	requestId;
-	constructor(status, code, message, details, requestId) {
+	retryAfterSeconds;
+	rayId;
+	constructor(status, code, message, details, requestId, throttle) {
 		super(requestId ? `${message} (request ${requestId})` : message);
 		this.name = "ApiError";
 		this.status = status;
 		this.code = code;
 		this.details = details;
 		this.requestId = requestId;
+		this.retryAfterSeconds = throttle?.retryAfterSeconds;
+		this.rayId = throttle?.rayId;
 	}
 };
 /**
@@ -3658,6 +3707,11 @@ var ApiClient = class {
 		} catch {
 			const type = response.headers.get("content-type") ?? "no content type";
 			throw new ApiError(response.status, "not_json", `${operation} answered ${response.status} with ${type}, not JSON: is ${origin} the visualtests API?`);
+		}
+		if (response.status === 429) {
+			const throttle = describeThrottle(response.headers, this.retry.now);
+			response.body?.cancel().catch(() => void 0);
+			throw new ApiError(429, throttle.code, throttle.message, void 0, throttle.requestId, throttle);
 		}
 		const requestId = response.headers.get("x-request-id") ?? void 0;
 		const error = await response.json().catch(() => null);
@@ -4275,7 +4329,13 @@ async function uploadShard(options) {
 	const reference = created.reference_reason ? referenceExplanation(created.suite, created.reference_reason) : `reference ${created.reference_build_id ?? "none"}`;
 	log(`Build #${created.number} (${created.id}), ${reference}`);
 	const { missing } = await client.register(created.id, shard, entries);
-	await uploadMissing(client, created.id, screenshots, missing, log);
+	try {
+		await uploadMissing(client, created.id, screenshots, missing, log);
+	} catch (error) {
+		if (!(error instanceof ApiError) || error.code !== "registration_required") throw error;
+		const refreshed = await client.register(created.id, shard, entries);
+		await uploadMissing(client, created.id, screenshots, refreshed.missing, log);
+	}
 	let finalizedResult;
 	try {
 		finalizedResult = await client.finalize(created.id, shard);
