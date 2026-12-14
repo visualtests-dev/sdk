@@ -50,8 +50,8 @@ Every screenshot is:
   comparison threshold. This tolerates small rendering differences without altering the saved PNG.
   An unreadable pair of different PNGs also counts as unstable. The SDK saves the last PNG
   even when it detects motion. With `checkStability: false`, it captures once and skips the comparison.
-- **described:** the sidecar records the browser, the page's viewport and device scale factor,
-  and the Node runner's operating system and architecture.
+- **described:** capture evidence records the browser and page viewport, the Node runner,
+  and any renderer host details you supply.
 
 Install it with the CLI that uploads its screenshots, `pnpm add -D @visualtests/playwright
 @visualtests/cli` (or `npm install -D`). `@playwright/test` (>= 1.50) is a peer dependency. Install
@@ -152,6 +152,32 @@ Remove the old network, layout and DOM quiet options. Remove `settleMs` and `set
 from Ladle story metadata and rebuild the bundle before capture or replay. Use the story's
 `waitFor` selector when it needs to signal that it has finished rendering.
 
+### Remote browsers
+
+The Node runner and the renderer can run on different machines. Capture evidence records the
+runner's OS, OS release, and Node binary architecture. Playwright supplies the browser name and
+version, and the page supplies the viewport and device scale factor. The renderer host is unknown
+unless the code provisioning the browser supplies its details.
+
+If your browser image or provider configuration gives you the renderer's OS, pass it with the capture.
+
+```ts
+await screenshot(page, "pages/pricing", {
+	rendererEnvironment: { os: "linux", arch: "x64" },
+});
+```
+
+`os` is required when supplying renderer details. Include `os_release` and `arch` when known. Omit
+unknown values.
+The recorded browser, viewport, runner, and declared renderer details go into the sidecar.
+They travel with the screenshot at upload and appear in the diagnostic JSON when Playwright
+attaches a capture warning. Use the same option with
+`visualtests.screenshot(name, options)` or the programmatic `captureLadle(options)`.
+
+Rerun diagnostics show runner and renderer changes separately. Matching reported renderer details
+and capture settings let the Tests page compare rerun bytes. If the renderer is unknown, the
+same-commit rerun is marked incomparable. Visual review still compares the captured images.
+
 ### Diagnose a capture
 
 Capture saves readiness and stability evidence beside the PNG. When a wait times out or
@@ -161,7 +187,9 @@ and the sampled, masked images. Set `reportImages: false` on the capture call or
 The diagnostic JSON and local PNG are still available. Ignore regions leave pixels
 visible. Use `mask` to cover sensitive elements before capture.
 Use the CLI's `diagnose` command on the PNG to inspect the same record offline, including the
-test identity. From the original checkout, the CLI prepares a rerun with isolated temporary output.
+test identity. Version 2 of the diagnostic JSON puts the environment under
+`capture_evidence.environment`. From the original checkout, the CLI prepares a rerun with isolated
+temporary output.
 A stable empty chart still needs the application's own readiness assertion.
 
 ### Fix a noisy capture
@@ -280,6 +308,27 @@ In this example the story sets `data-ready="true"` on the chart when its series 
 A story that throws, renders nothing, isn't found, never finishes rendering, or has invalid
 options is reported with the reason and the run exits 1; every other story is still captured.
 
+### Shard Ladle in CI
+
+Use `--shard <index>/<total>` in a CI matrix or pass `shard: { index, total }` to
+`captureLadle`. After applying the filters, the capture hashes each story ID to assign all
+its viewports to one shard. Every job should use the same build, filters, viewports and shard
+total. Use a separate output directory per job if they share a filesystem.
+
+```yaml
+strategy:
+  matrix:
+    shardIndex: [1, 2, 3, 4]
+steps:
+  # After checkout, dependency setup and the Ladle build:
+  - run: pnpm exec visualtests-capture ladle build --out visualtests --shard ${{ matrix.shardIndex }}/4
+  - run: pnpm exec visualtests upload visualtests --suite components --shard $(( ${{ matrix.shardIndex }} - 1 )) --shards 4
+```
+
+Capture indexes start at 1 and upload indexes start at 0. Upload every shard, including an
+empty one, so the server can complete the build. Use `--list --shard <index>/<total>` to
+inspect a shard's screenshot names before capture.
+
 ## Why a separate binary
 
 `visualtests-capture` lives in this package rather than as `visualtests capture-ladle`, so the
@@ -296,30 +345,30 @@ Each `<file>.png` has its own `<file>.png.visualtests.json` beside it:
 	"name": "pages/pricing",
 	"sha256": "9f2c…",
 	"ignore": [[182, 114, 87, 16]],
-	"meta": {
-		"browser": "chromium",
-		"browser_version": "160.0.8195.19",
-		"viewport": "1280x800",
-		"device_scale_factor": 1,
-		"os": "linux",
-		"os_version": "6.8.0",
-		"arch": "x64"
+	"meta": { "viewport": "1280x800" },
+	"capture_evidence": {
+		"version": 1,
+		"target": "viewport",
+		"width": 1280,
+		"height": 800,
+		"frames_sampled": 2,
+		"readiness": { "checked": ["assets", "media"], "timed_out": [], "application": "unknown" },
+		"motion": "outside_ignore",
+		"environment": {
+			"browser": { "name": "chromium", "version": "160.0.8195.19" },
+			"viewport": { "width": 1280, "height": 800, "device_scale_factor": 1 },
+			"runner": { "os": "darwin", "os_release": "25.6.0", "arch": "arm64" },
+			"renderer": { "os": "linux", "arch": "x64" }
+		}
 	},
 	"unstable": true,
 	"test": { "id": "4b1e…", "title": "pricing.spec.ts › pricing", "retry": 0, "repeat": 0 }
 }
 ```
 
-`browser` and `browser_version` default to Playwright's browser name and version. The
-`viewport` in CSS pixels and `device_scale_factor` default to the values measured on the page.
-`os`, `os_version`, and `arch` default to the Node runner's platform, OS release, and Node binary
-architecture. A macOS runner connected to Chromium on Linux therefore records `os: "darwin"`
-by default. The runner fields alone leave the remote browser's operating system unknown.
-Values you supply in `meta` can override any of these defaults.
-
 The schema is `ScreenshotSidecarSchema` in `@visualtests/shared`. `visualtests upload` uploads
 the PNG as `name` (its path under the directory when there is none), applies `ignore` and `meta`,
-and sends `unstable` as `meta.unstable`. `sha256` is the PNG's: upload refuses a sidecar beside
+shares capture evidence, and sends `unstable` as `meta.unstable`. `sha256` is the PNG's: upload refuses a sidecar beside
 another image, which a capture stopped between writing the two leaves. `test` (written by the
 fixture) is for the checks on names and isn't uploaded. Each file is written whole to a temporary
 file and renamed into place, the sidecar first, so neither is ever seen half-written.

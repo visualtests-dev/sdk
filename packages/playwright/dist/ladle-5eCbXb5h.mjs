@@ -217,6 +217,32 @@ const ExternalMediaSchema = z.object({
 		"iframe"
 	])
 });
+const environmentValue = z.string().regex(/^[\w.+-]{1,128}$/);
+const reportedEnvironmentValue = environmentValue.refine((value) => value.toLowerCase() !== "unknown", "Omit unknown environment details");
+const RendererEnvironmentSchema = z.object({
+	os: reportedEnvironmentValue,
+	os_release: reportedEnvironmentValue.optional(),
+	arch: reportedEnvironmentValue.optional()
+});
+const CaptureBrowserSchema = z.object({
+	name: reportedEnvironmentValue,
+	version: reportedEnvironmentValue
+});
+const CaptureEnvironmentSchema = z.object({
+	browser: CaptureBrowserSchema.nullable(),
+	viewport: z.object({
+		width: z.number().int().positive(),
+		height: z.number().int().positive(),
+		device_scale_factor: z.number().positive()
+	}),
+	runner: z.object({
+		os: environmentValue,
+		os_release: environmentValue.nullable(),
+		arch: environmentValue
+	}),
+	/** Renderer host details supplied by the caller that provisions the browser. */
+	renderer: RendererEnvironmentSchema.nullable()
+});
 const CaptureEvidenceSchema = z.object({
 	version: z.literal(1),
 	target: z.enum([
@@ -226,6 +252,7 @@ const CaptureEvidenceSchema = z.object({
 	]),
 	width: z.number().int().positive(),
 	height: z.number().int().positive(),
+	environment: CaptureEnvironmentSchema.optional(),
 	geometry: z.object({
 		document_origin_css: z.tuple([z.number(), z.number()]).nullable(),
 		device_scale_factor: z.number().positive()
@@ -1603,15 +1630,6 @@ const annotations = {
 };
 ({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
 // ../shared/src/capture-report.ts
-const CAPTURE_ENVIRONMENT_KEYS = [
-	"browser",
-	"browser_version",
-	"viewport",
-	"device_scale_factor",
-	"os",
-	"os_version",
-	"arch"
-];
 /** The same observations and replay identity in the local report and the repository's MCP response. */
 function captureDiagnostics(evidence, rerun) {
 	return {
@@ -1623,17 +1641,11 @@ function captureDiagnostics(evidence, rerun) {
 }
 /** The local CLI and Playwright attachment use the same view. User metadata may contain URLs or secrets. */
 function captureReport(sidecar, fallbackName) {
-	const environment = {};
-	for (const key of CAPTURE_ENVIRONMENT_KEYS) {
-		const value = sidecar.meta?.[key];
-		if (typeof value === "number" || typeof value === "string" && /^[\w.+-]{1,128}$/.test(value)) environment[key] = value;
-	}
 	return {
-		version: 1,
+		version: 2,
 		name: sidecar.name ?? fallbackName,
 		sha256: sidecar.sha256 ?? null,
 		ignore: sidecar.ignore,
-		environment,
 		...captureDiagnostics(sidecar.capture_evidence, sidecar.rerun)
 	};
 }
@@ -3193,6 +3205,7 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 	if (nameError) throw new Error(nameError);
 	const outDir = options.outDir ?? "visualtests";
 	const fullPage = options.fullPage ?? false;
+	const renderer = RendererEnvironmentSchema.nullable().parse(options.rendererEnvironment ?? null);
 	const surface = captureSurface(page, name, fullPage, options.target);
 	const { stabilized, beforeSample, inspected, assetCrop } = await stabilizeCapture(page, options, surface.target, surface.bounds, fullPage);
 	let saved;
@@ -3295,7 +3308,7 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 	const { bytes, width, height, ignore, innerWidth, innerHeight, scale, origin } = saved;
 	const animatedMeta = formatAnimatedImagesMeta(stabilized.animatedImages);
 	const meta = {
-		...await captureMeta(page, innerWidth, innerHeight, scale),
+		viewport: `${innerWidth}x${innerHeight}`,
 		...animatedMeta ? { animated_images: animatedMeta } : {},
 		...options.meta
 	};
@@ -3307,6 +3320,7 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 		target: surface.kind,
 		width,
 		height,
+		environment: captureEnvironment(page, innerWidth, innerHeight, scale, renderer),
 		geometry: {
 			document_origin_css: origin,
 			device_scale_factor: scale
@@ -3439,20 +3453,24 @@ async function boxesOf(locators) {
 	}
 	return boxes;
 }
-/**
-* What the comparison shows next to a changed screenshot when it differs from the reference's:
-* browser and version, viewport, device scale factor and OS.
-*/
-async function captureMeta(page, width, height, scale) {
+function captureEnvironment(page, width, height, scale, renderer) {
 	const browser = page.context().browser();
 	return {
-		browser: browser ? browser.browserType().name() : "unknown",
-		browser_version: browser ? browser.version() : "unknown",
-		viewport: `${width}x${height}`,
-		device_scale_factor: scale,
-		os: platform(),
-		os_version: release(),
-		arch: arch()
+		browser: browser ? CaptureBrowserSchema.safeParse({
+			name: browser.browserType().name(),
+			version: browser.version()
+		}).data ?? null : null,
+		viewport: {
+			width,
+			height,
+			device_scale_factor: scale
+		},
+		runner: {
+			os: platform(),
+			os_release: RendererEnvironmentSchema.shape.os_release.safeParse(release()).data ?? null,
+			arch: arch()
+		},
+		renderer
 	};
 }
 // src/ladle-output.ts
@@ -3645,7 +3663,11 @@ async function captureLadle(options) {
 	try {
 		server = options.buildDir ? await serveStatic(options.buildDir) : void 0;
 		const base = server?.url ?? options.url;
-		const { tasks, skipped, failed, storyCount } = planStories(await listStories(base), options);
+		const { tasks, skipped, failed, storyCount, matchingCount } = planStories(await listStories(base), options);
+		if (options.shard) {
+			const { index, total } = options.shard;
+			log(`Ladle shard ${index}/${total}: ${storyCount} of ${matchingCount} matching stories`);
+		}
 		const result = {
 			captured: [],
 			skipped,
@@ -3720,29 +3742,43 @@ async function listLadleCaptures(options) {
 		failed
 	};
 }
+function validateLadleShard({ index, total }) {
+	if (!(Number.isInteger(index) && Number.isInteger(total) && index >= 1 && index <= total && total <= LIMITS.maxShards)) throw new Error(`expected a shard index from 1 through total, with total at most ${LIMITS.maxShards}`);
+}
+function storyShard(id, total) {
+	let hash = 0x811c9dc5;
+	for (const byte of new TextEncoder().encode(id)) hash = Math.imul(hash ^ byte, 16777619);
+	return (hash >>> 0) % total + 1;
+}
 function planStories(stories, options) {
 	const viewports = options.viewports ?? DEFAULT_VIEWPORTS;
 	const skipped = [];
 	const failed = [];
 	const tasks = [];
+	const paths = [];
 	const matching = stories.filter(({ id }) => selected(id, options.include, options.exclude));
 	if (!matching.length && (options.include?.length || options.exclude?.length)) throw new Error("no stories match the include/exclude filters");
+	const { shard } = options;
+	if (shard) validateLadleShard(shard);
+	let storyCount = 0;
 	for (const story of matching) {
+		const onShard = !shard || storyShard(story.id, shard.total) === shard.index;
+		if (onShard) storyCount++;
 		const parsed = StoryOptionsSchema.safeParse(story.options);
 		if (!parsed.success) {
-			failed.push({
+			if (onShard) failed.push({
 				name: `stories/${story.id}`,
 				error: `invalid meta.visualtests: ${z.prettifyError(parsed.error)}`
 			});
 			continue;
 		}
 		if (parsed.data.skip) {
-			skipped.push(story.id);
+			if (onShard) skipped.push(story.id);
 			continue;
 		}
 		const chosen = storyViewports(parsed.data, viewports);
 		if (typeof chosen === "string") {
-			failed.push({
+			if (onShard) failed.push({
 				name: `stories/${story.id}`,
 				error: chosen
 			});
@@ -3753,13 +3789,14 @@ function planStories(stories, options) {
 			const tooLong = `${name}.png${SIDECAR_SUFFIX}`.split("/").some((part) => Buffer.byteLength(part) > 255);
 			const error = screenshotNameError(name) ?? (tooLong ? "PNG and sidecar path components must each fit in 255 UTF-8 bytes" : void 0);
 			if (error) {
-				failed.push({
+				if (onShard) failed.push({
 					name,
 					error
 				});
 				continue;
 			}
-			tasks.push({
+			paths.push({ name });
+			if (onShard) tasks.push({
 				...story,
 				name,
 				options: parsed.data,
@@ -3767,12 +3804,13 @@ function planStories(stories, options) {
 			});
 		}
 	}
-	checkOutputPaths(tasks);
+	checkOutputPaths(paths);
 	return {
 		tasks,
 		skipped,
 		failed,
-		storyCount: matching.length
+		storyCount,
+		matchingCount: matching.length
 	};
 }
 /** Check every planned file before capture can replace the previous output. */
@@ -3903,6 +3941,7 @@ async function captureStory(browser, base, task, options, replay) {
 			mask: story.mask,
 			ignore: story.ignore,
 			checkStability: options.checkStability,
+			rendererEnvironment: options.rendererEnvironment,
 			meta: {
 				story: id,
 				viewport_name: viewport.name
@@ -3965,4 +4004,4 @@ async function pool(items, limit, work) {
 	const results = await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
 	for (const result of results) if (result.status === "rejected") throw result.reason;
 }
-export { ReportableCaptureRerunSchema as a, freeze as i, listLadleCaptures as n, displayLine as o, captureScreenshot as r, captureLadle as t };
+export { freeze as a, captureScreenshot as i, listLadleCaptures as n, ReportableCaptureRerunSchema as o, validateLadleShard as r, displayLine as s, captureLadle as t };
