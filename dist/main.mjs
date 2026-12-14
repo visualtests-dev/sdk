@@ -229,6 +229,32 @@ const ExternalMediaSchema = z.object({
 		"iframe"
 	])
 });
+const environmentValue = z.string().regex(/^[\w.+-]{1,128}$/);
+const reportedEnvironmentValue = environmentValue.refine((value) => value.toLowerCase() !== "unknown", "Omit unknown environment details");
+const RendererEnvironmentSchema = z.object({
+	os: reportedEnvironmentValue,
+	os_release: reportedEnvironmentValue.optional(),
+	arch: reportedEnvironmentValue.optional()
+});
+const CaptureBrowserSchema = z.object({
+	name: reportedEnvironmentValue,
+	version: reportedEnvironmentValue
+});
+const CaptureEnvironmentSchema = z.object({
+	browser: CaptureBrowserSchema.nullable(),
+	viewport: z.object({
+		width: z.number().int().positive(),
+		height: z.number().int().positive(),
+		device_scale_factor: z.number().positive()
+	}),
+	runner: z.object({
+		os: environmentValue,
+		os_release: environmentValue.nullable(),
+		arch: environmentValue
+	}),
+	/** Renderer host details supplied by the caller that provisions the browser. */
+	renderer: RendererEnvironmentSchema.nullable()
+});
 const CaptureEvidenceSchema = z.object({
 	version: z.literal(1),
 	target: z.enum([
@@ -238,6 +264,7 @@ const CaptureEvidenceSchema = z.object({
 	]),
 	width: z.number().int().positive(),
 	height: z.number().int().positive(),
+	environment: CaptureEnvironmentSchema.optional(),
 	geometry: z.object({
 		document_origin_css: z.tuple([z.number(), z.number()]).nullable(),
 		device_scale_factor: z.number().positive()
@@ -2267,15 +2294,26 @@ function concat(parts) {
 	return out;
 }
 // ../shared/src/capture-report.ts
-const CAPTURE_ENVIRONMENT_KEYS = [
-	"browser",
-	"browser_version",
-	"viewport",
-	"device_scale_factor",
-	"os",
-	"os_version",
-	"arch"
-];
+/** The CLI and review UI use the same labels for recorded observations and caller declarations. */
+function captureEnvironmentDetails(environment) {
+	if (!environment) return [];
+	const { runner, browser, viewport, renderer } = environment;
+	return [
+		`Runner: ${[
+			runner.os,
+			runner.os_release,
+			runner.arch
+		].filter(Boolean).join(" ")}`,
+		`Browser: ${browser ? `${browser.name} ${browser.version}` : "unknown"}`,
+		`Viewport: ${viewport.width}×${viewport.height} CSS px at ${viewport.device_scale_factor}×`,
+		`Renderer host: ${renderer ? [
+			renderer.os,
+			renderer.os_release,
+			renderer.arch,
+			"(reported)"
+		].filter(Boolean).join(" ") : "unknown"}`
+	];
+}
 /** The same observations and replay identity in the local report and the repository's MCP response. */
 function captureDiagnostics(evidence, rerun) {
 	return {
@@ -2287,17 +2325,11 @@ function captureDiagnostics(evidence, rerun) {
 }
 /** The local CLI and Playwright attachment use the same view. User metadata may contain URLs or secrets. */
 function captureReport(sidecar, fallbackName) {
-	const environment = {};
-	for (const key of CAPTURE_ENVIRONMENT_KEYS) {
-		const value = sidecar.meta?.[key];
-		if (typeof value === "number" || typeof value === "string" && /^[\w.+-]{1,128}$/.test(value)) environment[key] = value;
-	}
 	return {
-		version: 1,
+		version: 2,
 		name: sidecar.name ?? fallbackName,
 		sha256: sidecar.sha256 ?? null,
 		ignore: sidecar.ignore,
-		environment,
 		...captureDiagnostics(sidecar.capture_evidence, sidecar.rerun)
 	};
 }
@@ -4080,7 +4112,7 @@ async function diagnose(file, json, deps) {
 			if (evidence?.geometry) deps.out(`Capture geometry (document CSS origin and device scale): ${JSON.stringify(evidence.geometry)}`);
 			if (evidence?.readiness.settings) deps.out(`Readiness settings: ${JSON.stringify(evidence.readiness.settings)}`);
 			deps.out(`Ignore rectangles in image pixels: ${JSON.stringify(report.ignore)}`);
-			deps.out(`Capture environment: ${JSON.stringify(report.environment)}`);
+			for (const detail of captureEnvironmentDetails(evidence?.environment)) deps.out(detail);
 			if (ladle) {
 				deps.out(`Ladle story: ${displayLine(ladle.story)}`);
 				if (ladle.location) deps.out(`Story source (relative to the Ladle project): ${displayLine(ladle.location.file)}:${ladle.location.line}`);
