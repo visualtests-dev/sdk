@@ -10,7 +10,20 @@ import { toUSVString } from "node:util";
 import { caseFold } from "unicode-case-folding";
 import { lstatSync } from "node:fs";
 import { createServer } from "node:http";
-// ../shared/src/billing.ts
+const AutoTopUpAmount = z.number().int().min(2500).max(99999999);
+const AutoTopUpSetupSchema = z.object({
+	amount: AutoTopUpAmount,
+	threshold: z.number().int().positive().max(1e7),
+	monthly_limit: AutoTopUpAmount
+});
+z.discriminatedUnion("action", [AutoTopUpSetupSchema.extend({ action: z.literal("enable") }), z.object({ action: z.literal("disable") })]);
+z.object({ url: z.url().nullable() });
+const AutoTopUpStatusSchema = AutoTopUpSetupSchema.extend({ status: z.enum([
+	"setup",
+	"enabled",
+	"paused",
+	"off"
+]) });
 /**
 * Billing's API shapes (docs/billing.md): an organization's month against its free allowance, its
 * paid credits, the packs for sale, and the staff grant. Credits are screenshots: one pays for one
@@ -96,6 +109,7 @@ z.object({
 	}),
 	/** Whether the Stripe customer portal (receipts, saved cards) can be opened: after the first purchase. */
 	portal: z.boolean(),
+	auto_top_up: AutoTopUpStatusSchema.nullable().optional(),
 	packs: z.array(CreditPackSchema),
 	/** The lots with credits left, the one used next first: the soonest to expire. */
 	lots: z.array(CreditLotSchema),
