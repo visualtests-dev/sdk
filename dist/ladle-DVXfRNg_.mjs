@@ -188,6 +188,17 @@ const motion = z.enum([
 	"geometry_changed",
 	"unavailable"
 ]);
+const ExternalMediaSchema = z.object({
+	origin: z.string().max(255).refine((value) => {
+		const url = URL.parse(value);
+		return url !== null && (url.protocol === "http:" || url.protocol === "https:") && url.origin === value;
+	}),
+	type: z.enum([
+		"image",
+		"video",
+		"iframe"
+	])
+});
 const CaptureEvidenceSchema = z.object({
 	version: z.literal(1),
 	target: z.enum([
@@ -212,7 +223,8 @@ const CaptureEvidenceSchema = z.object({
 		unstabilized_frames: z.number().int().positive().optional(),
 		unfrozen_images: z.number().int().positive().optional()
 	}).refine((record) => [...record.timed_out, ...record.unmet ?? []].every((stage) => record.checked.includes(stage))),
-	motion
+	motion,
+	external_media: z.array(ExternalMediaSchema).max(8).optional()
 }).refine((record) => record.frames_sampled === 1 ? record.motion === "unchecked" || record.motion === "geometry_changed" : record.motion !== "unchecked");
 /** Rerun from the original working directory. Paths and titles stay local by default. */
 const text = z.string().min(1).max(1024).regex(/^[^\p{Cc}]+$/u);
@@ -303,6 +315,8 @@ const RectSchema = z.tuple([
 const SharedCaptureRerunSchema = ReportableCaptureRerunSchema.refine((rerun) => JSON.stringify(rerun).length <= 2048, "selectors shared with reviewers must fit in 2048 characters");
 /** The public subset of a capture sidecar. Frame files stay local. The test selector is optional. */
 const captureFields = {
+	/** An opaque hash of the local Playwright project, available independently of replay sharing. */
+	capture_project: Sha256Schema.optional(),
 	capture_evidence: CaptureEvidenceSchema.optional(),
 	rerun_selector: SharedCaptureRerunSchema.optional()
 };
@@ -448,6 +462,15 @@ const RecentComparisonsSchema = z.object({
 	})).max(20),
 	unstable: z.array(comparisonAge).max(20)
 });
+const SameCommitCaptureSchema = z.object({
+	previous_build_id: z.string(),
+	previous_build_number: z.number().int().positive(),
+	outcome: z.enum([
+		"same_bytes",
+		"different_bytes",
+		"incomparable"
+	])
+});
 /** Current test names and their base-branch history, without image locations or diff data. */
 const TestSummarySchema = z.object({
 	name: z.string(),
@@ -456,11 +479,14 @@ const TestSummarySchema = z.object({
 	changes: z.array(comparisonAge).max(20),
 	/** Largest number of matching diffs, or zero if none repeated. */
 	repeated: historyCount,
-	unstable: historyCount
+	unstable: historyCount,
+	external_media: CaptureEvidenceSchema.shape.external_media,
+	same_commit_capture: SameCommitCaptureSchema.optional()
 });
 const TestListSchema = z.array(TestSummarySchema);
 const ResultEntrySchema = z.object({
 	...captureFields,
+	same_commit_capture: SameCommitCaptureSchema.optional(),
 	recent_comparisons: RecentComparisonsSchema.optional(),
 	name: z.string(),
 	status: z.enum(ENTRY_STATUSES),
@@ -532,6 +558,14 @@ const AnnotationThreadSchema = z.object({
 	})).min(1)
 });
 const AnnotationsSchema = z.array(AnnotationThreadSchema);
+/** Only screenshots with discussions. A lone thread can be opened directly. */
+const AnnotationSummarySchema = z.object({
+	name: ScreenshotNameSchema,
+	open: z.number().int().nonnegative(),
+	total: z.number().int().positive(),
+	thread: z.uuid().nullable()
+});
+z.array(AnnotationSummarySchema);
 const MAX_DECISIONS_PER_REVIEW = 1e3;
 const ReviewDecisionSchema = z.object({
 	name: ScreenshotNameSchema,
@@ -1540,7 +1574,7 @@ const annotations = {
 		"forbidden"
 	]
 };
-({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
+({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
 // ../shared/src/capture-report.ts
 const CAPTURE_ENVIRONMENT_KEYS = [
 	"browser",
@@ -1685,230 +1719,69 @@ z.object({
 	version: z.literal(1),
 	screenshots: z.record(ScreenshotNameSchema, SidecarEntrySchema)
 });
-// src/png.ts
-/** Restrict @jimp/pngjs to the bounded, non-interlaced 8-bit formats used for screenshots.
-* Its synchronous decoder caps inflation at the scanline size for non-interlaced images. */
-function decodePng(bytes) {
-	if (bytes.length > LIMITS.maxPngBytes) return null;
-	const header = readPngHeader(bytes);
-	if (!header.ok || header.header.bitDepth !== 8 || ![
-		0,
-		2,
-		4,
-		6
-	].includes(header.header.colorType)) return null;
-	try {
-		const { width, height, data } = decode(bytes);
-		return {
-			width,
-			height,
-			rgba: data
-		};
-	} catch {
-		return null;
-	}
-}
-function sameBytes(a, b) {
-	return a.length === b.length && a.every((byte, i) => byte === b[i]);
-}
-function sameRects(a, b) {
-	const keys = (rects) => rects.map((rect) => rect.join(",")).sort().join(";");
-	return keys(a) === keys(b);
-}
-const Y = [
-	2989,
-	5866,
-	1145
-];
-const I = [
-	5960,
-	-2742,
-	-3218
-];
-const Q = [
-	2115,
-	-5226,
-	3111
-];
-const WEIGHTS = [
-	5053,
-	2990,
-	1957
-];
-function weighted(dr, dg, db) {
-	const y = Y[0] * dr + Y[1] * dg + Y[2] * db;
-	const i = I[0] * dr + I[1] * dg + I[2] * db;
-	const q = Q[0] * dr + Q[1] * dg + Q[2] * db;
-	return WEIGHTS[0] * y * y + WEIGHTS[1] * i * i + WEIGHTS[2] * q * q;
-}
-const MAX_DELTA = Math.max(weighted(255, 255, 255), weighted(255, 255, -255), weighted(255, -255, 255), weighted(255, -255, -255));
-/**
-* `threshold_limit`: a pixel is changed when its delta is strictly greater. The engine holds the
-* threshold as an `f32`, so round it the same way. Every delta near the limit is far below 2⁵³, so
-* the comparison is exact.
-*/
-const THRESHOLD = Math.fround(DEFAULT_SUITE_SETTINGS.threshold);
-const LIMIT = Math.floor(THRESHOLD * THRESHOLD * MAX_DELTA);
-/** `over_white`: composite one 8-bit channel with alpha `a` onto white, rounding to nearest. */
-const overWhite = (c, a) => Math.floor((c * a + 255 * (255 - a) + 127) / 255);
-/** Whether the pixel at byte offset `i` would count as changed between `a` and `b`. */
-function pixelChanged(a, b, i) {
-	if (a[i] === b[i] && a[i + 1] === b[i + 1] && a[i + 2] === b[i + 2] && a[i + 3] === b[i + 3]) return false;
-	const aa = a[i + 3];
-	const ba = b[i + 3];
-	return weighted(overWhite(a[i], aa) - overWhite(b[i], ba), overWhite(a[i + 1], aa) - overWhite(b[i + 1], ba), overWhite(a[i + 2], aa) - overWhite(b[i + 2], ba)) > LIMIT;
-}
-/** Whether two decoded PNGs differ visibly at any pixel outside `ignore` rectangles. */
-function pixelsDifferOutside(a, b, ignore) {
-	if (a.width !== b.width || a.height !== b.height) return true;
-	const { width, height } = a;
-	const regions = [...ignore].sort(([left], [right]) => left - right);
-	for (let y = 0; y < height; y++) {
-		let cursor = 0;
-		for (const [x, top, w, h] of regions) {
-			if (y < top || y >= top + h) continue;
-			for (const end = Math.min(x, width); cursor < end; cursor++) if (pixelChanged(a.rgba, b.rgba, (y * width + cursor) * 4)) return true;
-			cursor = Math.max(cursor, x + w);
-		}
-		for (; cursor < width; cursor++) if (pixelChanged(a.rgba, b.rgba, (y * width + cursor) * 4)) return true;
-	}
-	return false;
-}
-/** Classify the two samples once. Identical PNG bytes never require a decode. */
-function frameMotion(first, second, ignore) {
-	if (sameBytes(first, second)) return "none";
-	const a = decodePng(first);
-	const b = decodePng(second);
-	if (!a || !b) return "unavailable";
-	if (a.width !== b.width || a.height !== b.height) return "geometry_changed";
-	if (pixelsDifferOutside(a, b, ignore)) return "outside_ignore";
-	return pixelsDifferOutside(a, b, []) ? "ignored_only" : "none";
-}
-// src/rects.ts
-/** Top-left corner of the PNG in document CSS pixels. Playwright snaps locator edges
-* within 0.001 CSS px of an integer and encloses the rest in whole CSS pixels. */
-function documentOrigin(frame) {
-	if (frame.crop) return [Math.floor(frame.crop.x + frame.scrollX + .001), Math.floor(frame.crop.y + frame.scrollY + .001)];
-	return frame.fullPage ? [0, 0] : [frame.scrollX, frame.scrollY];
-}
-/**
-* Turn element boxes into ignore rectangles in image pixels: offset by the scroll position for a
-* full-page capture, scaled by the device scale factor, rounded outwards so the whole element is
-* covered, and clipped to the image. Boxes entirely outside the image are dropped.
-*/
-function toIgnoreRects(boxes, frame) {
-	const [originX, originY] = documentOrigin(frame);
-	const offsetX = frame.scrollX - originX;
-	const offsetY = frame.scrollY - originY;
-	const rects = [];
-	for (const box of boxes) {
-		const left = Math.max(0, Math.floor((box.x + offsetX) * frame.scale));
-		const top = Math.max(0, Math.floor((box.y + offsetY) * frame.scale));
-		const right = Math.min(frame.width, Math.ceil((box.x + offsetX + box.width) * frame.scale));
-		const bottom = Math.min(frame.height, Math.ceil((box.y + offsetY + box.height) * frame.scale));
-		if (right > left && bottom > top) rects.push([
-			left,
-			top,
-			right - left,
-			bottom - top
-		]);
-	}
-	return rects;
-}
-// src/sidecar.ts
-/** The sidecar beside a screenshot: `<outDir>/<name>.png.visualtests.json`. */
-function sidecarPath(outDir, name) {
-	return join(outDir, `${name}.png${SIDECAR_SUFFIX}`);
-}
-/**
-* Write `<outDir>/<name>.png` and its sidecar `<name>.png.visualtests.json`, which names it and,
-* from the Playwright fixture, the test that took it. Nothing is shared between screenshots, so
-* parallel writers need no lock; which test took a name is checked by `visualtests upload`,
-* which sees every test's output (the fixture writes into each test's own output folder).
-*
-* Both files are written in full to temporary files in the same directory, then renamed into
-* place, so neither is ever seen half-written. The sidecar goes first: one whose PNG never arrived
-* describes nothing, and upload ignores it; and because it records the PNG's SHA-256, upload
-* refuses a new sidecar beside an older PNG (a capture stopped between the two renames) rather
-* than apply the wrong ignore regions.
-*/
-async function writeScreenshot(outDir, name, bytes, entry, test) {
-	return (await writeCapture(outDir, name, bytes, entry, test)).path;
-}
-async function writeCapture(outDir, name, bytes, entry, test, logicalName = name) {
-	const png = join(outDir, `${name}.png`);
-	const sidecar = sidecarPath(outDir, name);
-	const directory = dirname(png);
-	await mkdir(directory, { recursive: true });
-	await clearCaseVariants(outDir, name, test);
-	const token = randomBytes(12).toString("base64url");
-	const pngTemp = join(directory, `.p${token}.tmp`);
-	const sidecarTemp = join(directory, `.s${token}.tmp`);
-	const content = {
-		version: 2,
-		name: logicalName,
-		sha256: createHash("sha256").update(bytes).digest("hex"),
-		...entry,
-		...test ? { test } : {}
-	};
-	try {
-		await writeFile(sidecarTemp, `${JSON.stringify(content, null, "	")}\n`);
-		await writeFile(pngTemp, bytes);
-		await rename(sidecarTemp, sidecar);
-		await rename(pngTemp, png);
-	} finally {
-		await rm(sidecarTemp, { force: true });
-		await rm(pngTemp, { force: true });
-	}
-	return {
-		path: png,
-		sidecar: content
-	};
-}
-/**
-* A name differing only in case is one file on macOS and Windows, so this screenshot would land on
-* the other one. In a test's own output folder the other is this test's: refused. Elsewhere (Ladle's
-* `--out`, `screenshot()` on its own) it is left from an earlier capture: removed, with its PNG.
-*/
-async function clearCaseVariants(outDir, name, test) {
-	for (const other of await namesLike(outDir, name)) {
-		if (other === name) continue;
-		if (test) throw new Error(`screenshot "${name}" differs only in case from "${other}", which this test took: macOS and Windows store them as one file; rename one`);
-		await rm(join(outDir, `${other}.png`), { force: true });
-		await rm(sidecarPath(outDir, other), { force: true });
-	}
-}
-/**
-* The names on disk equal to `name` ignoring case, each path segment matched separately: on a
-* case-sensitive file system `Pages/home` and `pages/home` can both exist.
-*/
-async function namesLike(outDir, name) {
-	const segments = name.split("/");
-	let found = [""];
-	for (const [index, segment] of segments.entries()) {
-		const last = index === segments.length - 1;
-		const next = /* @__PURE__ */ new Set();
-		for (const prefix of found) for (const entry of await readdir(join(outDir, prefix), { withFileTypes: true })) {
-			const stem = last ? screenshotStem(entry.name) : entry.isDirectory() ? entry.name : void 0;
-			if (stem?.toLowerCase() === segment.toLowerCase()) next.add(prefix ? `${prefix}/${stem}` : stem);
-		}
-		found = [...next];
-	}
-	return found;
-}
-/** `home` for `home.png` and `home.png.visualtests.json`; undefined for any other file. */
-function screenshotStem(file) {
-	return /^(.+)\.png(\.visualtests\.json)?$/.exec(file)?.[1];
-}
-/** A sidecar's contents, or undefined when it's missing or isn't one. */
-async function readSidecarFile(path) {
-	try {
-		return ScreenshotSidecarSchema.parse(JSON.parse(await readFile(path, "utf8")));
-	} catch {
-		return;
-	}
-}
 // src/agent.ts
+/** Bounded origins for media intersecting the captured surface. */
+function externalMediaSource(crop, fullPage, limit) {
+	return `(({ crop, fullPage, limit }) => {
+	${WALK_ROOTS}
+	const found = [];
+	const seen = new Set();
+	const scan = (doc, face) => {
+		for (const element of walkRoots(doc).elements) {
+			if (found.length >= limit) break;
+			const tag = element.tagName;
+			if (tag !== "IMG" && tag !== "VIDEO" && tag !== "IFRAME") continue;
+			const box = element.getBoundingClientRect();
+			if (box.width <= 0 || box.height <= 0 || doc.defaultView.getComputedStyle(element).visibility !== "visible") continue;
+			const left = Math.max(box.left, face.left);
+			const top = Math.max(box.top, face.top);
+			const right = Math.min(box.right, face.right);
+			const bottom = Math.min(box.bottom, face.bottom);
+			if (left >= right || top >= bottom) continue;
+
+			const frozen = doc.defaultView.__visualtestsCapture?.images.get(element);
+			const source = tag === "IMG" ? (frozen && element.currentSrc === frozen.installed ? frozen.current : element.currentSrc)
+				: tag === "VIDEO" ? ((element.readyState < 2 && element.getAttribute("poster")) || element.currentSrc)
+				: element.getAttribute("src");
+			const type = tag === "IMG" ? "image" : tag === "VIDEO" ? "video" : "iframe";
+			if (source) {
+				let url;
+				try { url = new URL(source, doc.baseURI); } catch { continue; }
+				if ((url.protocol === "https:" || url.protocol === "http:") &&
+					url.origin !== location.origin && url.origin.length <= 255) {
+					const key = type + ":" + url.origin;
+					if (!seen.has(key)) {
+						seen.add(key);
+						found.push({ origin: url.origin, type });
+					}
+				}
+			}
+			if (tag === "IFRAME" && element.contentDocument) {
+				// Child viewport coordinates exclude the frame's border.
+				const displayWidth = Math.max(1, element.offsetWidth);
+				const displayHeight = Math.max(1, element.offsetHeight);
+				const sx = displayWidth / box.width;
+				const sy = displayHeight / box.height;
+				scan(element.contentDocument, {
+					left: Math.max(0, (left - box.left) * sx - element.clientLeft),
+					top: Math.max(0, (top - box.top) * sy - element.clientTop),
+					right: Math.min(element.clientWidth, (right - box.left) * sx - element.clientLeft),
+					bottom: Math.min(element.clientHeight, (bottom - box.top) * sy - element.clientTop),
+				});
+			}
+		}
+	};
+	scan(document, fullPage
+		? { left: -Infinity, top: -Infinity, right: Infinity, bottom: Infinity }
+		: { left: crop?.x ?? 0, top: crop?.y ?? 0, right: crop ? crop.x + crop.width : innerWidth,
+			bottom: crop ? crop.y + crop.height : innerHeight });
+	return found;
+	})(${JSON.stringify({
+		crop,
+		fullPage,
+		limit
+	})})`;
+}
 /** Changing animation durations or disabling transitions would fire application callbacks. */
 const STABILIZE_CSS = `
 *, *::before, *::after {
@@ -2605,7 +2478,7 @@ const FREEZE_ANIMATED_IMAGES = `(async () => {
 					el.closest("picture") !== picture || sources.some(([source, value]) => source.getAttribute("srcset") !== value)) return;
 				// A density descriptor can give the selected resource a different intrinsic CSS size.
 				if (!info.dataUrl || el.naturalWidth !== info.width || el.naturalHeight !== info.height) return report(info.src, false);
-				const saved = { src, srcset, sources, installed: info.dataUrl };
+				const saved = { src, srcset, sources, current, installed: info.dataUrl };
 				state.images.set(el, saved);
 				for (const [source] of sources) source.removeAttribute("srcset");
 				el.removeAttribute("srcset");
@@ -2872,6 +2745,229 @@ const WATCH_PAGE = `(() => {
 })();`;
 /** The first error `WATCH_PAGE` recorded, uncaught ones first, or "". */
 const FIRST_ERROR = `(window.__visualtestsUncaught || [])[0] || (window.__visualtestsErrors || [])[0] || ""`;
+// src/png.ts
+/** Restrict @jimp/pngjs to the bounded, non-interlaced 8-bit formats used for screenshots.
+* Its synchronous decoder caps inflation at the scanline size for non-interlaced images. */
+function decodePng(bytes) {
+	if (bytes.length > LIMITS.maxPngBytes) return null;
+	const header = readPngHeader(bytes);
+	if (!header.ok || header.header.bitDepth !== 8 || ![
+		0,
+		2,
+		4,
+		6
+	].includes(header.header.colorType)) return null;
+	try {
+		const { width, height, data } = decode(bytes);
+		return {
+			width,
+			height,
+			rgba: data
+		};
+	} catch {
+		return null;
+	}
+}
+function sameBytes(a, b) {
+	return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+function sameRects(a, b) {
+	const keys = (rects) => rects.map((rect) => rect.join(",")).sort().join(";");
+	return keys(a) === keys(b);
+}
+const Y = [
+	2989,
+	5866,
+	1145
+];
+const I = [
+	5960,
+	-2742,
+	-3218
+];
+const Q = [
+	2115,
+	-5226,
+	3111
+];
+const WEIGHTS = [
+	5053,
+	2990,
+	1957
+];
+function weighted(dr, dg, db) {
+	const y = Y[0] * dr + Y[1] * dg + Y[2] * db;
+	const i = I[0] * dr + I[1] * dg + I[2] * db;
+	const q = Q[0] * dr + Q[1] * dg + Q[2] * db;
+	return WEIGHTS[0] * y * y + WEIGHTS[1] * i * i + WEIGHTS[2] * q * q;
+}
+const MAX_DELTA = Math.max(weighted(255, 255, 255), weighted(255, 255, -255), weighted(255, -255, 255), weighted(255, -255, -255));
+/**
+* `threshold_limit`: a pixel is changed when its delta is strictly greater. The engine holds the
+* threshold as an `f32`, so round it the same way. Every delta near the limit is far below 2⁵³, so
+* the comparison is exact.
+*/
+const THRESHOLD = Math.fround(DEFAULT_SUITE_SETTINGS.threshold);
+const LIMIT = Math.floor(THRESHOLD * THRESHOLD * MAX_DELTA);
+/** `over_white`: composite one 8-bit channel with alpha `a` onto white, rounding to nearest. */
+const overWhite = (c, a) => Math.floor((c * a + 255 * (255 - a) + 127) / 255);
+/** Whether the pixel at byte offset `i` would count as changed between `a` and `b`. */
+function pixelChanged(a, b, i) {
+	if (a[i] === b[i] && a[i + 1] === b[i + 1] && a[i + 2] === b[i + 2] && a[i + 3] === b[i + 3]) return false;
+	const aa = a[i + 3];
+	const ba = b[i + 3];
+	return weighted(overWhite(a[i], aa) - overWhite(b[i], ba), overWhite(a[i + 1], aa) - overWhite(b[i + 1], ba), overWhite(a[i + 2], aa) - overWhite(b[i + 2], ba)) > LIMIT;
+}
+/** Whether two decoded PNGs differ visibly at any pixel outside `ignore` rectangles. */
+function pixelsDifferOutside(a, b, ignore) {
+	if (a.width !== b.width || a.height !== b.height) return true;
+	const { width, height } = a;
+	const regions = [...ignore].sort(([left], [right]) => left - right);
+	for (let y = 0; y < height; y++) {
+		let cursor = 0;
+		for (const [x, top, w, h] of regions) {
+			if (y < top || y >= top + h) continue;
+			for (const end = Math.min(x, width); cursor < end; cursor++) if (pixelChanged(a.rgba, b.rgba, (y * width + cursor) * 4)) return true;
+			cursor = Math.max(cursor, x + w);
+		}
+		for (; cursor < width; cursor++) if (pixelChanged(a.rgba, b.rgba, (y * width + cursor) * 4)) return true;
+	}
+	return false;
+}
+/** Classify the two samples once. Identical PNG bytes never require a decode. */
+function frameMotion(first, second, ignore) {
+	if (sameBytes(first, second)) return "none";
+	const a = decodePng(first);
+	const b = decodePng(second);
+	if (!a || !b) return "unavailable";
+	if (a.width !== b.width || a.height !== b.height) return "geometry_changed";
+	if (pixelsDifferOutside(a, b, ignore)) return "outside_ignore";
+	return pixelsDifferOutside(a, b, []) ? "ignored_only" : "none";
+}
+// src/rects.ts
+/** Top-left corner of the PNG in document CSS pixels. Playwright snaps locator edges
+* within 0.001 CSS px of an integer and encloses the rest in whole CSS pixels. */
+function documentOrigin(frame) {
+	if (frame.crop) return [Math.floor(frame.crop.x + frame.scrollX + .001), Math.floor(frame.crop.y + frame.scrollY + .001)];
+	return frame.fullPage ? [0, 0] : [frame.scrollX, frame.scrollY];
+}
+/**
+* Turn element boxes into ignore rectangles in image pixels: offset by the scroll position for a
+* full-page capture, scaled by the device scale factor, rounded outwards so the whole element is
+* covered, and clipped to the image. Boxes entirely outside the image are dropped.
+*/
+function toIgnoreRects(boxes, frame) {
+	const [originX, originY] = documentOrigin(frame);
+	const offsetX = frame.scrollX - originX;
+	const offsetY = frame.scrollY - originY;
+	const rects = [];
+	for (const box of boxes) {
+		const left = Math.max(0, Math.floor((box.x + offsetX) * frame.scale));
+		const top = Math.max(0, Math.floor((box.y + offsetY) * frame.scale));
+		const right = Math.min(frame.width, Math.ceil((box.x + offsetX + box.width) * frame.scale));
+		const bottom = Math.min(frame.height, Math.ceil((box.y + offsetY + box.height) * frame.scale));
+		if (right > left && bottom > top) rects.push([
+			left,
+			top,
+			right - left,
+			bottom - top
+		]);
+	}
+	return rects;
+}
+// src/sidecar.ts
+/** The sidecar beside a screenshot: `<outDir>/<name>.png.visualtests.json`. */
+function sidecarPath(outDir, name) {
+	return join(outDir, `${name}.png${SIDECAR_SUFFIX}`);
+}
+/**
+* Write `<outDir>/<name>.png` and its sidecar `<name>.png.visualtests.json`, which names it and,
+* from the Playwright fixture, the test that took it. Nothing is shared between screenshots, so
+* parallel writers need no lock; which test took a name is checked by `visualtests upload`,
+* which sees every test's output (the fixture writes into each test's own output folder).
+*
+* Both files are written in full to temporary files in the same directory, then renamed into
+* place, so neither is ever seen half-written. The sidecar goes first: one whose PNG never arrived
+* describes nothing, and upload ignores it; and because it records the PNG's SHA-256, upload
+* refuses a new sidecar beside an older PNG (a capture stopped between the two renames) rather
+* than apply the wrong ignore regions.
+*/
+async function writeScreenshot(outDir, name, bytes, entry, test) {
+	return (await writeCapture(outDir, name, bytes, entry, test)).path;
+}
+async function writeCapture(outDir, name, bytes, entry, test, logicalName = name) {
+	const png = join(outDir, `${name}.png`);
+	const sidecar = sidecarPath(outDir, name);
+	const directory = dirname(png);
+	await mkdir(directory, { recursive: true });
+	await clearCaseVariants(outDir, name, test);
+	const token = randomBytes(12).toString("base64url");
+	const pngTemp = join(directory, `.p${token}.tmp`);
+	const sidecarTemp = join(directory, `.s${token}.tmp`);
+	const content = {
+		version: 2,
+		name: logicalName,
+		sha256: createHash("sha256").update(bytes).digest("hex"),
+		...entry,
+		...test ? { test } : {}
+	};
+	try {
+		await writeFile(sidecarTemp, `${JSON.stringify(content, null, "	")}\n`);
+		await writeFile(pngTemp, bytes);
+		await rename(sidecarTemp, sidecar);
+		await rename(pngTemp, png);
+	} finally {
+		await rm(sidecarTemp, { force: true });
+		await rm(pngTemp, { force: true });
+	}
+	return {
+		path: png,
+		sidecar: content
+	};
+}
+/**
+* A name differing only in case is one file on macOS and Windows, so this screenshot would land on
+* the other one. In a test's own output folder the other is this test's: refused. Elsewhere (Ladle's
+* `--out`, `screenshot()` on its own) it is left from an earlier capture: removed, with its PNG.
+*/
+async function clearCaseVariants(outDir, name, test) {
+	for (const other of await namesLike(outDir, name)) {
+		if (other === name) continue;
+		if (test) throw new Error(`screenshot "${name}" differs only in case from "${other}", which this test took: macOS and Windows store them as one file; rename one`);
+		await rm(join(outDir, `${other}.png`), { force: true });
+		await rm(sidecarPath(outDir, other), { force: true });
+	}
+}
+/**
+* The names on disk equal to `name` ignoring case, each path segment matched separately: on a
+* case-sensitive file system `Pages/home` and `pages/home` can both exist.
+*/
+async function namesLike(outDir, name) {
+	const segments = name.split("/");
+	let found = [""];
+	for (const [index, segment] of segments.entries()) {
+		const last = index === segments.length - 1;
+		const next = /* @__PURE__ */ new Set();
+		for (const prefix of found) for (const entry of await readdir(join(outDir, prefix), { withFileTypes: true })) {
+			const stem = last ? screenshotStem(entry.name) : entry.isDirectory() ? entry.name : void 0;
+			if (stem?.toLowerCase() === segment.toLowerCase()) next.add(prefix ? `${prefix}/${stem}` : stem);
+		}
+		found = [...next];
+	}
+	return found;
+}
+/** `home` for `home.png` and `home.png.visualtests.json`; undefined for any other file. */
+function screenshotStem(file) {
+	return /^(.+)\.png(\.visualtests\.json)?$/.exec(file)?.[1];
+}
+/** A sidecar's contents, or undefined when it's missing or isn't one. */
+async function readSidecarFile(path) {
+	try {
+		return ScreenshotSidecarSchema.parse(JSON.parse(await readFile(path, "utf8")));
+	} catch {
+		return;
+	}
+}
 // src/stabilize.ts
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ignoreError = () => {};
@@ -3238,6 +3334,7 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 		const sample = async () => {
 			await beforeSample();
 			const before = await measure(true);
+			const externalMedia = await externalMediaInCapture(page, before.crop ?? null, fullPage);
 			const bytes = await surface.screenshot(mask);
 			const [width, height] = pngDimensions(bytes);
 			const rects = (measurement) => {
@@ -3280,6 +3377,7 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 				ignore: moved ? [] : ignore,
 				moved,
 				origin,
+				externalMedia,
 				innerWidth: before.iw,
 				innerHeight: before.ih,
 				scale: before.dpr
@@ -3328,7 +3426,8 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 			unstabilized_frames: stabilized.unstabilizedFrames.length || void 0,
 			unfrozen_images: stabilized.animatedImages.filter((image) => !image.frozen).length || void 0
 		},
-		motion
+		motion,
+		...saved.externalMedia.length ? { external_media: saved.externalMedia } : {}
 	};
 	const unstable = motion === "outside_ignore" || motion === "geometry_changed" || motion === "unavailable";
 	const { path, sidecar } = await writeCapture(outDir, diskName, bytes, {
@@ -3383,6 +3482,9 @@ function formatAnimatedImagesMeta(images) {
 }
 function locate(page, target) {
 	return typeof target === "string" ? page.locator(target) : target;
+}
+function externalMediaInCapture(page, crop, fullPage) {
+	return page.evaluate(externalMediaSource(crop, fullPage, 8));
 }
 /** Where Playwright takes the PNG and, for a locator, where its crop lies in the viewport. */
 function captureSurface(page, name, fullPage, selector) {
