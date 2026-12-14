@@ -224,6 +224,25 @@ const CaptureEvidenceSchema = z.object({
 /** Rerun from the original working directory. Paths and titles stay local by default. */
 const text = z.string().min(1).max(1024).regex(/^[^\p{Cc}]+$/u);
 const relativeFile = text.refine((value) => !/^(?:\/|[a-z]:)|\\|(?:^|\/)\.\.(?:\/|$)/i.test(value));
+const resourceReference = /(?:\/\/\S|(?:data|blob):|[a-z][a-z\d+.-]*:\S|[?&][^\s=]+=)/i;
+/** Ladle source locations are relative to the project that built meta.json. */
+const localPath = relativeFile.refine((path) => !/[:?#&]|\/\//.test(path));
+const LadleLocationSchema = z.object({
+	file: localPath,
+	line: z.number().int().positive()
+});
+const LadleReplaySchema = z.object({
+	/** A checkout-relative build directory or a local development server origin. */
+	source: z.union([localPath, z.string().regex(/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/)]),
+	viewports: z.array(z.string().regex(/^[\w.-]+=\d+x\d+(?:@\d+(?:\.\d+)?)?$/)).max(128).optional(),
+	timeout: z.number().min(1).optional(),
+	single_frame: z.literal(true).optional()
+});
+const LadleCaptureSchema = z.object({
+	story: relativeFile.regex(/^[^*:?"<>|]+$/).refine((id) => !resourceReference.test(id)),
+	location: LadleLocationSchema.optional(),
+	replay: LadleReplaySchema.optional()
+});
 const CaptureRerunSchema = z.object({
 	config: relativeFile.nullable(),
 	file: relativeFile,
@@ -240,8 +259,12 @@ const ReportableCaptureRerunSchema = CaptureRerunSchema.refine((rerun) => {
 		...paths,
 		rerun.project,
 		...rerun.title_path
-	].every((value) => !/(?:\/\/\S|(?:data|blob):|[a-z][a-z\d+.-]*:\S|[?&][^\s=]+=)/i.test(value));
+	].every((value) => !resourceReference.test(value));
 }, "a replay selector must not contain URLs or signed resource parameters");
+/** Keep each metadata-derived label or diagnostic on one terminal line. JSON keeps the raw value. */
+function displayLine(value) {
+	return value.replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/gu, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
 const MOTION_NOTE = {
 	unchecked: "The capture sampled one frame. Motion was not checked.",
 	none: "The sampled frames match: no pixel differs by more than the default comparison threshold.",
@@ -2302,7 +2325,9 @@ const ScreenshotSidecarSchema = SidecarEntrySchema.extend({
 	sha256: Sha256Schema.optional(),
 	test: SidecarTestSchema.optional(),
 	capture_evidence: CaptureEvidenceSchema.optional(),
-	rerun: CaptureRerunSchema.optional()
+	rerun: CaptureRerunSchema.optional(),
+	/** Local Ladle story identity and capture settings. Never uploaded. */
+	ladle: LadleCaptureSchema.optional().catch(void 0)
 });
 /**
 * The shared sidecar earlier versions of `@visualtests/playwright` wrote, one per directory.
@@ -3610,6 +3635,7 @@ async function scanScreenshots(dir, options = {}) {
 		recursive: true,
 		withFileTypes: true
 	});
+	if (all.some((file) => file.name === ".visualtests-ladle-in-progress" && basename(file.parentPath) === ".vt" && file.isFile())) throw new Error(`Ladle capture in progress or interrupted under ${dir}; finish or recover the capture before uploading`);
 	const paths = new Set(all.filter((file) => file.isFile()).map((file) => join(file.parentPath, file.name)));
 	const pngs = [...paths].filter((path) => path.toLowerCase().endsWith(".png")).sort();
 	const captured = pngs.filter((path) => paths.has(`${path}${SIDECAR_SUFFIX}`));
@@ -3784,6 +3810,35 @@ async function localRunner(file) {
 		return null;
 	}
 }
+/** Use the CLI bundled with the project's installed capture SDK, in fresh output each time. */
+async function prepareLadleRerun(ladle) {
+	if (!ladle.replay || [ladle.story, ladle.replay.source].some((value) => displayLine(value) !== value)) return null;
+	let bin;
+	try {
+		const entry = createRequire(join(process.cwd(), "package.json")).resolve("@visualtests/playwright");
+		bin = createRequire(entry).resolve("../bin/visualtests-capture.js");
+	} catch {
+		return null;
+	}
+	const { source, viewports, timeout, single_frame } = ladle.replay;
+	const output = await mkdtemp(join(tmpdir(), "visualtests-ladle-"));
+	const args = [
+		process.execPath,
+		bin,
+		"ladle",
+		`--include=${ladle.story}`,
+		"--out",
+		output
+	];
+	for (const spec of viewports ?? []) args.push(`--viewport=${spec}`);
+	if (timeout !== void 0) args.push("--timeout", String(timeout));
+	if (single_frame) args.push("--no-stability-check");
+	return [
+		...args,
+		"--",
+		source
+	];
+}
 /** Only a local diagnosis prepares files for a replay. An archived record remains readable on any machine. */
 async function prepareRerun(rerun) {
 	if (!rerun?.untagged) return null;
@@ -3876,12 +3931,15 @@ async function diagnose(file, json, deps) {
 	try {
 		const capture = captureReport(sidecar, basename(png, ".png"));
 		let rerun_note;
-		const rerun_argv = await prepareRerun(capture.rerun ?? void 0).catch(() => {
-			rerun_note = "Could not prepare the temporary Playwright output. Check the temporary directory and available disk space.";
+		const ladle = capture.rerun ? void 0 : sidecar.ladle;
+		const rerun_argv = await (ladle ? prepareLadleRerun(ladle) : prepareRerun(capture.rerun ?? void 0)).catch(() => {
+			rerun_note = "Could not prepare the temporary rerun output. Check the temporary directory and available disk space.";
 			return null;
 		});
+		if (ladle && !rerun_note) rerun_note = rerun_argv ? "The sidecar supplies the story and source. Rerunning reads the current contents of that build or server." : "To rerun this story, use the original Ladle source and capture settings with --include and a fresh --out directory.";
 		const report = {
 			...capture,
+			...ladle && { ladle },
 			rerun_argv,
 			...rerun_note && { rerun_note }
 		};
@@ -3889,12 +3947,17 @@ async function diagnose(file, json, deps) {
 		else {
 			const evidence = report.capture_evidence;
 			const capture = evidence ? ` (${evidence.target}, ${evidence.width}×${evidence.height}, ${evidence.frames_sampled} sampled)` : "";
-			deps.out(`${report.name}${capture}\n${report.explanation}`);
+			deps.out(`${displayLine(report.name)}${capture}\n${report.explanation}`);
 			if (evidence?.geometry) deps.out(`Capture geometry (document CSS origin and device scale): ${JSON.stringify(evidence.geometry)}`);
 			if (evidence?.readiness.settings) deps.out(`Readiness settings: ${JSON.stringify(evidence.readiness.settings)}`);
 			deps.out(`Ignore rectangles in image pixels: ${JSON.stringify(report.ignore)}`);
 			deps.out(`Capture environment: ${JSON.stringify(report.environment)}`);
+			if (ladle) {
+				deps.out(`Ladle story: ${displayLine(ladle.story)}`);
+				if (ladle.location) deps.out(`Story source (relative to the Ladle project): ${displayLine(ladle.location.file)}:${ladle.location.line}`);
+			}
 			if (report.rerun_argv) {
+				if (rerun_note) deps.out(rerun_note);
 				const args = report.rerun_argv.map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(" ");
 				deps.out(`Rerun from the original working directory (POSIX shell): ${args}`);
 			} else deps.out(rerun_note ?? "Rerun command unavailable. An exact replay requires the original checkout and a recorded untagged test.");
