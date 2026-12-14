@@ -1,5 +1,6 @@
+import { relative, sep } from "node:path";
 import { expect, test as test$1 } from "@playwright/test";
-import { S as toIgnoreRects, _ as sanitizeUrl, a as selected, b as sidecarPath, c as watchStoryPage, d as formatAnimatedImagesMeta, f as screenshot, g as restore, h as geometry, i as listStories, l as serveStatic, m as freeze, n as StoryOptionsSchema, o as storyViewports, p as FROZEN_TIME, r as captureLadle, s as waitForStory, t as DEFAULT_VIEWPORTS, u as captureMeta, v as stabilize, x as writeScreenshot, y as readSidecarFile } from "./ladle-Bhykkbw7.mjs";
+import { C as documentOrigin, S as writeScreenshot, T as ReportableCaptureRerunSchema, _ as restore, a as selected, b as readSidecarFile, c as watchStoryPage, d as captureScreenshot, f as formatAnimatedImagesMeta, g as geometry, h as freeze, i as listStories, l as serveStatic, m as FROZEN_TIME, n as StoryOptionsSchema, o as storyViewports, p as screenshot, r as captureLadle, s as waitForStory, t as DEFAULT_VIEWPORTS, u as captureMeta, v as sanitizeUrl, w as toIgnoreRects, x as sidecarPath, y as stabilize } from "./ladle-DCpJ_CV6.mjs";
 // src/fixture.ts
 /**
 * The fixture's setup: freeze the page (unless `visualtestsFreeze` is false; the fixtures freeze it
@@ -7,13 +8,13 @@ import { S as toIgnoreRects, _ as sanitizeUrl, a as selected, b as sidecarPath, 
 * `outDir`: the fixture gives the test's own output folder (`testInfo.outputDir`), which
 * Playwright empties at the start of a run, so screenshots of removed tests never linger.
 */
-async function setupVisualtests(page, options) {
+async function setupVisualtests(page, options, report) {
 	if (options.visualtestsFreeze !== false) await freeze(page, options.visualtestsFreeze);
-	return { screenshot: (name, screenshotOptions) => screenshot(page, options.project ? `${options.project}/${name}` : name, {
+	return { screenshot: (name, screenshotOptions) => captureScreenshot(page, options.project ? `${options.project}/${name}` : name, {
 		...screenshotOptions,
 		outDir: options.outDir,
 		test: options.test
-	}) };
+	}, report) };
 }
 /**
 * The test taking screenshots, recorded in each sidecar. Its title (project, file, describes,
@@ -52,18 +53,32 @@ const test = test$1.extend(fixtures());
 function fixtures() {
 	return {
 		visualtestsFreeze: [{}, { option: true }],
+		visualtestsReportImages: [true, { option: true }],
 		page: async ({ page, visualtestsFreeze }, use) => {
 			if (visualtestsFreeze !== false) await freeze(page, visualtestsFreeze);
 			await use(page);
 		},
-		visualtests: async ({ page }, use, testInfo) => {
-			await use(await setupVisualtests(page, {
+		visualtests: async ({ page, visualtestsReportImages }, use, testInfo) => {
+			const options = {
 				outDir: testInfo.outputDir,
 				visualtestsFreeze: false,
 				project: projectFolder(testInfo),
 				test: testOf(testInfo)
+			};
+			const fromCwd = (file) => relative(process.cwd(), file).split(sep).join("/");
+			await use(await setupVisualtests(page, options, {
+				rerun: ReportableCaptureRerunSchema.safeParse({
+					config: testInfo.config.configFile ? fromCwd(testInfo.config.configFile) : null,
+					file: fromCwd(testInfo.file),
+					line: testInfo.line,
+					project: testInfo.project.name,
+					title_path: testInfo.titlePath,
+					untagged: testInfo.tags.length === 0 || void 0
+				}).data,
+				images: visualtestsReportImages,
+				attach: (name, attachment) => testInfo.attach(name, attachment)
 			}));
 		}
 	};
 }
-export { DEFAULT_VIEWPORTS, FROZEN_TIME, StoryOptionsSchema, captureLadle, captureMeta, expect, fixtures, formatAnimatedImagesMeta, freeze, geometry, listStories, projectFolder, readSidecarFile, restore, sanitizeUrl, screenshot, selected, serveStatic, setupVisualtests, sidecarPath, stabilize, storyViewports, test, testOf, toIgnoreRects, waitForStory, watchStoryPage, writeScreenshot };
+export { DEFAULT_VIEWPORTS, FROZEN_TIME, StoryOptionsSchema, captureLadle, captureMeta, documentOrigin, expect, fixtures, formatAnimatedImagesMeta, freeze, geometry, listStories, projectFolder, readSidecarFile, restore, sanitizeUrl, screenshot, selected, serveStatic, setupVisualtests, sidecarPath, stabilize, storyViewports, test, testOf, toIgnoreRects, waitForStory, watchStoryPage, writeScreenshot };

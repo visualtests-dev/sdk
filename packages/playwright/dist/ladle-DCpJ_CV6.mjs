@@ -1,10 +1,10 @@
+import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { chromium } from "@playwright/test";
-import { arch, platform, release } from "node:os";
 import { z } from "zod";
+import { arch, platform, release } from "node:os";
 import { inflateSync } from "node:zlib";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { createServer } from "node:http";
 // ../shared/src/billing.ts
 /**
@@ -176,6 +176,106 @@ const LIMITS = {
 	rerunSettleMinMs: 3e5,
 	rerunSettleMaxMs: 18e5
 };
+// ../shared/src/diagnostics.ts
+/** Bounded observations made by the capture SDK. Application-specific readiness is known by the test. */
+const CAPTURE_WAITS = [
+	"networkIdle",
+	"assets",
+	"media",
+	"layout",
+	"domSettle"
+];
+const waits = z.array(z.enum(CAPTURE_WAITS)).max(CAPTURE_WAITS.length).refine((stages) => new Set(stages).size === stages.length);
+/** Null represents a non-finite caller setting (for example, unlimited layout checks). */
+const CaptureWaitSettingsSchema = z.object({
+	networkIdleTimeout: z.number().nullable(),
+	assetTimeout: z.number().nullable(),
+	layoutChecks: z.number().nullable(),
+	layoutInterval: z.number().nullable(),
+	settleMs: z.number().nullable(),
+	settleTimeout: z.number().nullable()
+});
+const motion = z.enum([
+	"unchecked",
+	"none",
+	"ignored_only",
+	"outside_ignore",
+	"geometry_changed",
+	"unavailable"
+]);
+const CaptureEvidenceSchema = z.object({
+	version: z.literal(1),
+	target: z.enum([
+		"viewport",
+		"full_page",
+		"locator"
+	]),
+	width: z.number().int().positive(),
+	height: z.number().int().positive(),
+	geometry: z.object({
+		document_origin_css: z.tuple([z.number(), z.number()]).nullable(),
+		device_scale_factor: z.number().positive()
+	}).optional(),
+	frames_sampled: z.union([z.literal(1), z.literal(2)]),
+	readiness: z.object({
+		checked: waits,
+		settings: CaptureWaitSettingsSchema.optional(),
+		timed_out: waits,
+		/** Checks that returned without reaching their readiness condition or deadline. */
+		unmet: waits.optional(),
+		application: z.literal("unknown"),
+		unstabilized_frames: z.number().int().positive().optional(),
+		unfrozen_images: z.number().int().positive().optional()
+	}).refine((record) => [...record.timed_out, ...record.unmet ?? []].every((stage) => record.checked.includes(stage))),
+	motion
+}).refine((record) => record.frames_sampled === 1 ? record.motion === "unchecked" || record.motion === "geometry_changed" : record.motion !== "unchecked");
+/** Rerun from the original working directory. Paths and titles stay local by default. */
+const text = z.string().min(1).max(1024).regex(/^[^\p{Cc}]+$/u);
+const relativeFile = text.refine((value) => !/^(?:\/|[a-z]:)|\\|(?:^|\/)\.\.(?:\/|$)/i.test(value));
+const CaptureRerunSchema = z.object({
+	config: relativeFile.nullable(),
+	file: relativeFile,
+	line: z.number().int().positive(),
+	project: z.string().max(256).regex(/^[^\p{Cc}]*$/u),
+	title_path: z.array(text).min(1).max(40),
+	/** Known empty tag set, so an exact grep cannot also match title or tag text from another test. */
+	untagged: z.literal(true).optional()
+});
+/** Suppress all replay fields together when a private URL could be disclosed by the selector. */
+const ReportableCaptureRerunSchema = CaptureRerunSchema.refine((rerun) => {
+	const paths = [rerun.file, rerun.config ?? rerun.file];
+	return paths.every((path) => !/[:?#]/.test(path)) && [
+		...paths,
+		rerun.project,
+		...rerun.title_path
+	].every((value) => !/(?:\/\/\S|(?:data|blob):|[a-z][a-z\d+.-]*:\S|[?&][^\s=]+=)/i.test(value));
+}, "a replay selector must not contain URLs or signed resource parameters");
+const MOTION_NOTE = {
+	unchecked: "The capture sampled one frame. Motion was not checked.",
+	none: "The sampled frames have identical pixels.",
+	ignored_only: "Only pixels within the recorded ignore regions changed.",
+	outside_ignore: "Pixels changed outside the recorded ignore regions.",
+	geometry_changed: "The capture dimensions or ignore boundaries changed during sampling.",
+	unavailable: "The two frames could not be compared. The capture is marked unstable."
+};
+function describeCaptureEvidence(evidence) {
+	if (!evidence) return "Readiness checks and sampled motion are unavailable for this capture.";
+	const { checked, timed_out, unmet, unfrozen_images, unstabilized_frames } = evidence.readiness;
+	const lines = [];
+	if (checked.length) {
+		lines.push(`Checked ${checked.join(", ")}.`);
+		if (timed_out.length) lines.push(`Waits that timed out: ${timed_out.join(", ")}.`);
+		if (unmet?.length) lines.push(`Readiness conditions left unmet: ${unmet.join(", ")}.`);
+		if (!timed_out.length && !unmet?.length) lines.push("All recorded waits completed.");
+	} else lines.push("No readiness checks were recorded.");
+	if (unstabilized_frames) lines.push(`Child frames left unstabilized: ${unstabilized_frames}.`);
+	if (unfrozen_images) lines.push(`Animated images left unfrozen: ${unfrozen_images}.`);
+	return [
+		...lines,
+		"Application readiness is unknown.",
+		MOTION_NOTE[evidence.motion]
+	].join(" ");
+}
 // ../shared/src/schemas.ts
 const Sha256Schema = z.string().regex(/^[0-9a-f]{64}$/, "must be a lowercase hex SHA-256");
 const CommitShaSchema = z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/, "must be a full git commit SHA");
@@ -191,7 +291,20 @@ const RectSchema = z.tuple([
 	z.number().int().positive(),
 	z.number().int().positive()
 ]);
+/** Selectors containing URLs, non-portable paths or oversized titles are useful only in the local report. */
+const SharedCaptureRerunSchema = ReportableCaptureRerunSchema.refine((rerun) => JSON.stringify(rerun).length <= 2048, "selectors shared with reviewers must fit in 2048 characters");
+/** The public subset of a capture sidecar. Frame files stay local. The test selector is optional. */
+const captureFields = {
+	capture_evidence: CaptureEvidenceSchema.optional(),
+	rerun_selector: SharedCaptureRerunSchema.optional()
+};
+/** A diagnostic record describes the stored PNG, in the crop and device scale of that capture. */
+function captureSizeMatches(shot) {
+	const evidence = shot.capture_evidence;
+	return evidence === void 0 || evidence.width === shot.width && evidence.height === shot.height;
+}
 const ScreenshotEntrySchema = z.object({
+	...captureFields,
 	name: ScreenshotNameSchema,
 	sha256: Sha256Schema,
 	width: z.number().int().min(1).max(LIMITS.maxWidth),
@@ -202,7 +315,7 @@ const ScreenshotEntrySchema = z.object({
 		z.number(),
 		z.boolean()
 	])).optional()
-});
+}).refine(captureSizeMatches, "capture evidence dimensions must match the PNG");
 /**
 * Where a pull request build's result goes on GitHub. `head_sha` is the pull request's head commit
 * (`pull_request.head.sha` in the event), which the check run is posted on: on a `pull_request` run
@@ -246,7 +359,17 @@ z.object({
 	message: "rerun_of needs a nonce of this build's own, other than the one it names",
 	path: ["rerun_of"]
 });
-z.object({ screenshots: z.array(ScreenshotEntrySchema).max(LIMITS.screenshotsPerBuild).refine((entries) => new Set(entries.map((entry) => entry.name)).size === entries.length, "names must be unique") });
+/**
+* A screenshot as registered: within the pixel limit too, which is refused here rather than when
+* its bytes arrive. Only registration checks it: manifests stored before it still parse.
+*/
+const RegisteredEntrySchema = ScreenshotEntrySchema.superRefine(({ width, height }, ctx) => {
+	if (width * height > LIMITS.maxPixels) ctx.addIssue({
+		code: "custom",
+		message: `${width}x${height} is over the ${LIMITS.maxPixels} pixel limit`
+	});
+});
+z.object({ screenshots: z.array(RegisteredEntrySchema).max(LIMITS.screenshotsPerBuild).refine((entries) => new Set(entries.map((entry) => entry.name)).size === entries.length, "names must be unique") });
 z.object({
 	version: z.literal(1),
 	images: z.array(z.object({
@@ -299,7 +422,30 @@ const ENTRY_STATUSES = [
 	"added",
 	"removed"
 ];
+const comparisonAge = z.number().int().min(1).max(20);
+const historyCount = z.number().int().min(0).max(20);
+const RecentComparisonsSchema = z.object({
+	compared: historyCount,
+	changes: z.array(z.object({
+		age: comparisonAge,
+		fingerprint: z.string().optional()
+	})).max(20),
+	unstable: z.array(comparisonAge).max(20)
+});
+/** Current test names and their base-branch history, without image locations or diff data. */
+const TestSummarySchema = z.object({
+	name: z.string(),
+	compared: historyCount,
+	/** Ages of changes, newest first. Age 1 is the latest successful comparison. */
+	changes: z.array(comparisonAge).max(20),
+	/** Largest number of matching diffs, or zero if none repeated. */
+	repeated: historyCount,
+	unstable: historyCount
+});
+const TestListSchema = z.array(TestSummarySchema);
 const ResultEntrySchema = z.object({
+	...captureFields,
+	recent_comparisons: RecentComparisonsSchema.optional(),
 	name: z.string(),
 	status: z.enum(ENTRY_STATUSES),
 	head: LocationSchema.nullable(),
@@ -450,6 +596,8 @@ const BuildSchema = z.object({
 	/** A CI re-run's link to the previous attempt's build; null (or absent) for any other build. */
 	rerun: RerunSchema.nullable().optional(),
 	counts: CountsSchema,
+	/** Changes when any screenshot decision changes, including swaps with equal totals. Absent before the first edit or on older builds. */
+	review_revision: z.number().int().nonnegative().optional(),
 	/** Decisions on this build's changes, approved automatically or by a reviewer. */
 	review: z.object({
 		approved: z.number().int().nonnegative(),
@@ -484,6 +632,7 @@ const ImageViewSchema = z.object({
 });
 /** One results entry as the review UI sees it. */
 const ScreenshotViewSchema = DecisionViewSchema.extend({
+	...captureFields,
 	status: z.enum(ENTRY_STATUSES),
 	head: ImageViewSchema.nullable(),
 	base: ImageViewSchema.nullable(),
@@ -557,8 +706,7 @@ const BaselineViewSchema = z.object({
 	branch: z.string(),
 	/**
 	* The newest base-branch build a pull request can compare with (passed, accepted or with changes
-	* requested); null before the base branch has one. It may be older than `REFERENCE_MAX_AGE_WEEKS`,
-	* when new builds no longer compare with it.
+	* requested), or null if none is eligible. Only legacy builds backed by packs expire by age.
 	*/
 	baseline: BuildSchema.nullable(),
 	/** The newest `BASELINE_RECENT` base-branch builds, whatever their status, newest first. */
@@ -1098,6 +1246,13 @@ const buildsResults = {
 	status: [200],
 	errors: ["results_not_ready"]
 };
+const buildsTests = {
+	...buildsResults,
+	id: "builds.tests",
+	path: "/v1/builds/{id}/tests",
+	summary: "Active screenshots in a build and their recent comparison history on the base branch.",
+	response: TestListSchema
+};
 const MAX_SCREENSHOT_PAGE = 1e3;
 const buildsScreenshots = {
 	id: "builds.screenshots",
@@ -1309,7 +1464,7 @@ const annotations = {
 		"forbidden"
 	]
 };
-({ ...annotations }), { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put");
+({ ...annotations }), { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put");
 // ../shared/src/bytes.ts
 function concat(parts) {
 	const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
@@ -1319,6 +1474,41 @@ function concat(parts) {
 		offset += part.length;
 	}
 	return out;
+}
+// ../shared/src/capture-report.ts
+const CAPTURE_ENVIRONMENT_KEYS = [
+	"browser",
+	"browser_version",
+	"viewport",
+	"device_scale_factor",
+	"os",
+	"os_version",
+	"arch"
+];
+/** The same observations and replay identity in the local report and the repository's MCP response. */
+function captureDiagnostics(evidence, rerun) {
+	return {
+		capture_evidence: evidence ?? null,
+		explanation: describeCaptureEvidence(evidence),
+		rerun: ReportableCaptureRerunSchema.safeParse(rerun).data ?? null,
+		rerun_argv: null
+	};
+}
+/** The local CLI and Playwright attachment use the same view. User metadata may contain URLs or secrets. */
+function captureReport(sidecar, fallbackName) {
+	const environment = {};
+	for (const key of CAPTURE_ENVIRONMENT_KEYS) {
+		const value = sidecar.meta?.[key];
+		if (typeof value === "number" || typeof value === "string" && /^[\w.+-]{1,128}$/.test(value)) environment[key] = value;
+	}
+	return {
+		version: 1,
+		name: sidecar.name ?? fallbackName,
+		sha256: sidecar.sha256 ?? null,
+		ignore: sidecar.ignore,
+		environment,
+		...captureDiagnostics(sidecar.capture_evidence, sidecar.rerun)
+	};
 }
 const SIGNATURE = [
 	137,
@@ -1417,7 +1607,9 @@ const ScreenshotSidecarSchema = SidecarEntrySchema.extend({
 	name: ScreenshotNameSchema.optional(),
 	/** The PNG this describes; upload refuses a pair that doesn't match (an interrupted capture). */
 	sha256: Sha256Schema.optional(),
-	test: SidecarTestSchema.optional()
+	test: SidecarTestSchema.optional(),
+	capture_evidence: CaptureEvidenceSchema.optional(),
+	rerun: CaptureRerunSchema.optional()
 });
 z.object({
 	version: z.literal(1),
@@ -1452,14 +1644,15 @@ function decodePng(bytes) {
 		offset = end;
 		if (type === 0x49454e44) break;
 	}
+	const stride = width * bpp;
+	const scanlineBytes = height * (stride + 1);
 	let raw;
 	try {
-		raw = inflateSync(concat(idat));
+		raw = inflateSync(concat(idat), { maxOutputLength: scanlineBytes });
 	} catch {
 		return null;
 	}
-	const stride = width * bpp;
-	if (raw.byteLength !== height * (stride + 1)) return null;
+	if (raw.byteLength !== scanlineBytes) return null;
 	const rgba = new Uint8Array(width * height * 4);
 	let prev = new Uint8Array(stride);
 	let curr = new Uint8Array(stride);
@@ -1551,29 +1744,34 @@ function pixelsDifferOutside(a, b, ignore) {
 	}
 	return false;
 }
-/**
-* Whether two captured PNGs differ outside `ignore` rectangles.
-* Keeps byte equality as a fast path so identical captures never decode.
-*/
-function pngsDifferOutside(first, second, ignore) {
-	if (sameBytes(first, second)) return false;
-	if (ignore.length === 0) return true;
+/** Classify the two samples once. Identical PNG bytes never require a decode. */
+function frameMotion(first, second, ignore) {
+	if (sameBytes(first, second)) return "none";
 	const a = decodePng(first);
 	const b = decodePng(second);
-	if (!a || !b) return true;
-	return pixelsDifferOutside(a, b, ignore);
+	if (!a || !b) return "unavailable";
+	if (a.width !== b.width || a.height !== b.height) return "geometry_changed";
+	if (pixelsDifferOutside(a, b, ignore)) return "outside_ignore";
+	return sameBytes(a.rgba, b.rgba) ? "none" : "ignored_only";
 }
 // src/rects.ts
+/** Top-left corner of the PNG in document CSS pixels. Playwright snaps locator edges
+* within 0.001 CSS px of an integer and encloses the rest in whole CSS pixels. */
+function documentOrigin(frame) {
+	if (frame.crop) return [Math.floor(frame.crop.x + frame.scrollX + .001), Math.floor(frame.crop.y + frame.scrollY + .001)];
+	return frame.fullPage ? [0, 0] : [frame.scrollX, frame.scrollY];
+}
 /**
 * Turn element boxes into ignore rectangles in image pixels: offset by the scroll position for a
 * full-page capture, scaled by the device scale factor, rounded outwards so the whole element is
 * covered, and clipped to the image. Boxes entirely outside the image are dropped.
 */
 function toIgnoreRects(boxes, frame) {
+	const [originX, originY] = documentOrigin(frame);
+	const offsetX = frame.scrollX - originX;
+	const offsetY = frame.scrollY - originY;
 	const rects = [];
 	for (const box of boxes) {
-		const offsetX = frame.fullPage ? frame.scrollX : 0;
-		const offsetY = frame.fullPage ? frame.scrollY : 0;
 		const left = Math.max(0, Math.floor((box.x + offsetX) * frame.scale));
 		const top = Math.max(0, Math.floor((box.y + offsetY) * frame.scale));
 		const right = Math.min(frame.width, Math.ceil((box.x + offsetX + box.width) * frame.scale));
@@ -1605,6 +1803,9 @@ function sidecarPath(outDir, name) {
 * than apply the wrong ignore regions.
 */
 async function writeScreenshot(outDir, name, bytes, entry, test) {
+	return (await writeCapture(outDir, name, bytes, entry, test)).path;
+}
+async function writeCapture(outDir, name, bytes, entry, test) {
 	const png = join(outDir, `${name}.png`);
 	const sidecar = sidecarPath(outDir, name);
 	await mkdir(dirname(png), { recursive: true });
@@ -1628,7 +1829,10 @@ async function writeScreenshot(outDir, name, bytes, entry, test) {
 		await rm(sidecarTemp, { force: true });
 		await rm(pngTemp, { force: true });
 	}
-	return png;
+	return {
+		path: png,
+		sidecar: content
+	};
 }
 /**
 * A name differing only in case is one file on macOS and Windows, so this screenshot would land on
@@ -2543,19 +2747,27 @@ async function stabilize(page, options = {}) {
 }
 async function prepare(page, id, options) {
 	const failedFrames = /* @__PURE__ */ new Set();
-	const assetTimeout = options.assetTimeout ?? 1e4;
+	const settings = {
+		networkIdleTimeout: options.networkIdleTimeout ?? 5e3,
+		assetTimeout: options.assetTimeout ?? 1e4,
+		layoutChecks: options.layoutChecks ?? 20,
+		layoutInterval: options.layoutInterval ?? 50,
+		settleMs: options.settleMs ?? 0,
+		settleTimeout: options.settleTimeout ?? 5e3
+	};
+	const { assetTimeout, networkIdleTimeout, layoutChecks, layoutInterval, settleMs, settleTimeout } = settings;
 	const apply = () => runOnFrames(page, failedFrames, async (frame) => {
 		if (!await withinValue(frame.evaluate(applyCapture(id)), Math.max(CLEANUP_MS, assetTimeout))) throw new Error("Could not prepare the frame for capture");
 	});
 	const stop = async (script) => Promise.all(page.frames().map((frame) => withinValue(frame.evaluate(forCapture(id, script)), CLEANUP_MS).catch(ignoreError)));
 	await apply();
-	const networkIdle = await page.waitForLoadState("networkidle", { timeout: options.networkIdleTimeout ?? 5e3 }).then(() => true).catch(() => false);
+	const networkIdle = await page.waitForLoadState("networkidle", { timeout: networkIdleTimeout }).then(() => true).catch(() => false);
 	await apply();
 	const assetsLoaded = await within(runOnFrames(page, failedFrames, (frame) => frame.evaluate(forCapture(id, WAIT_FOR_ASSETS))), assetTimeout);
 	if (!assetsLoaded) await stop(STOP_ASSETS);
 	let previous = "";
 	let layoutSettled = false;
-	for (let check = 0; check < (options.layoutChecks ?? 20); check++) {
+	for (let check = 0; check < layoutChecks; check++) {
 		const [width, height] = await geometry(page);
 		const size = `${width}x${height}`;
 		if (size === previous) {
@@ -2563,10 +2775,9 @@ async function prepare(page, id, options) {
 			break;
 		}
 		previous = size;
-		await sleep(options.layoutInterval ?? 50);
+		await sleep(layoutInterval);
 	}
-	const settleMs = options.settleMs ?? 0;
-	const quiet = settleMs > 0 ? await waitForDomSettle(page, id, settleMs, options.settleTimeout ?? 5e3, options.settleTarget) : true;
+	const quiet = settleMs > 0 ? await waitForDomSettle(page, id, settleMs, settleTimeout, options.settleTarget) : true;
 	await apply();
 	const frames = page.frames();
 	const deadline = performance.now() + assetTimeout;
@@ -2594,6 +2805,7 @@ async function prepare(page, id, options) {
 	if (!layoutSettled) timedOut.push("layout");
 	if (quiet === void 0) timedOut.push("domSettle");
 	return {
+		settings,
 		networkIdle,
 		assetsLoaded,
 		mediaSettled,
@@ -2737,19 +2949,27 @@ const NOT_ON_WINDOWS = /[:*?<>|\\"]/;
 * declared ignore regions, restore temporary capture-only changes, and write `<outDir>/<name>.png`
 * plus its sidecar `<outDir>/<name>.png.visualtests.json`.
 */
-async function screenshot(page, name, options = {}) {
+function screenshot(page, name, options = {}) {
+	return captureScreenshot(page, name, options);
+}
+/** The fixture can also attach the already-masked samples to the runner's report on a warning. */
+async function captureScreenshot(page, name, options, report) {
 	if (!ScreenshotNameSchema.safeParse(name).success || name.split("/").some((part) => part === "." || part === "..")) throw new Error(`invalid screenshot name ${JSON.stringify(name)}: use printable path segments like "pages/home"`);
 	const bad = NOT_ON_WINDOWS.exec(name)?.[0];
 	if (bad !== void 0) throw new Error(`invalid screenshot name ${JSON.stringify(name)}: ${JSON.stringify(bad)} can't be in a file name on Windows (nor can : * ? < > | \\ or ")`);
 	const outDir = options.outDir ?? "visualtests";
 	const fullPage = options.fullPage ?? false;
+	const surface = captureSurface(page, name, fullPage, options.target);
 	const stabilized = await stabilize(page, options);
 	let saved;
-	let unstable;
+	let first;
+	let motion;
 	try {
 		const mask = (options.mask ?? []).map((target) => locate(page, target));
 		const ignored = (options.ignore ?? []).map((target) => locate(page, target));
-		const measure = async () => {
+		const hasRegions = mask.length + ignored.length > 0;
+		const measure = async (beforeScreenshot) => {
+			const crop = await surface.bounds(beforeScreenshot, hasRegions);
 			const masks = await boxesOf(mask);
 			const boxes = await boxesOf(ignored);
 			const [, , iw, ih, dpr, scrollX, scrollY] = await geometry(page);
@@ -2760,18 +2980,13 @@ async function screenshot(page, name, options = {}) {
 				ih,
 				dpr,
 				scrollX,
-				scrollY
+				scrollY,
+				crop
 			};
 		};
 		const sample = async () => {
-			const before = await measure();
-			const bytes = await page.screenshot({
-				fullPage,
-				animations: "disabled",
-				caret: "hide",
-				scale: "device",
-				mask
-			});
+			const before = await measure(true);
+			const bytes = await surface.screenshot(mask);
 			const [width, height] = pngDimensions(bytes);
 			const rects = (measurement) => {
 				const { masks, boxes, scrollX, scrollY, dpr } = measurement;
@@ -2779,6 +2994,7 @@ async function screenshot(page, name, options = {}) {
 					fullPage,
 					scrollX,
 					scrollY,
+					crop: measurement.crop,
 					scale: dpr,
 					width,
 					height
@@ -2792,11 +3008,18 @@ async function screenshot(page, name, options = {}) {
 				};
 			};
 			const { masks, ignore } = rects(before);
-			const after = mask.length + ignored.length > 0 ? rects(await measure()) : {
-				masks,
-				ignore
-			};
-			const moved = !sameRects(masks, after.masks) || !sameRects(ignore, after.ignore);
+			const after = fullPage && !hasRegions ? before : await measure(false);
+			const finalRects = rects(after);
+			const moved = !sameRects(masks, finalRects.masks) || !sameRects(ignore, finalRects.ignore);
+			const start = documentOrigin({
+				...before,
+				fullPage
+			}), end = documentOrigin({
+				...after,
+				fullPage
+			});
+			const origin = before.crop && !after.crop || start[0] !== end[0] || start[1] !== end[1] ? null : start;
+			if (moved && before.crop) throw new Error(`${name}: mask or ignore coordinates changed during element capture; wait for the layout to settle`);
 			return {
 				bytes,
 				width,
@@ -2804,37 +3027,90 @@ async function screenshot(page, name, options = {}) {
 				masks,
 				ignore: moved ? [] : ignore,
 				moved,
+				origin,
 				innerWidth: before.iw,
 				innerHeight: before.ih,
 				scale: before.dpr
 			};
 		};
-		const first = await sample();
+		first = await sample();
 		saved = options.checkStability === false ? first : await sample();
-		unstable = first.moved || saved.moved || !sameRects(first.masks, saved.masks) || !sameRects(first.ignore, saved.ignore) || first !== saved && pngsDifferOutside(first.bytes, saved.bytes, saved.ignore);
+		if (first.moved || saved.moved || !sameRects(first.masks, saved.masks) || !sameRects(first.ignore, saved.ignore)) motion = "geometry_changed";
+		else motion = first === saved ? "unchecked" : frameMotion(first.bytes, saved.bytes, saved.ignore);
 	} finally {
 		await restore(page);
 	}
-	const { bytes, width, height, ignore, innerWidth, innerHeight, scale } = saved;
+	const { bytes, width, height, ignore, innerWidth, innerHeight, scale, origin } = saved;
 	const animatedMeta = formatAnimatedImagesMeta(stabilized.animatedImages);
 	const meta = {
 		...await captureMeta(page, innerWidth, innerHeight, scale),
 		...animatedMeta ? { animated_images: animatedMeta } : {},
 		...options.meta
 	};
+	const settled = {
+		networkIdle: stabilized.networkIdle,
+		assets: stabilized.assetsLoaded,
+		media: stabilized.mediaSettled,
+		layout: stabilized.layoutSettled,
+		domSettle: stabilized.domSettled
+	};
+	const checkedWaits = CAPTURE_WAITS.filter((wait) => wait !== "domSettle" || stabilized.settings.settleMs > 0);
+	const unmet = checkedWaits.filter((wait) => !settled[wait] && !stabilized.timedOut.includes(wait));
+	const evidence = {
+		version: 1,
+		target: surface.kind,
+		width,
+		height,
+		geometry: {
+			document_origin_css: origin,
+			device_scale_factor: scale
+		},
+		frames_sampled: first === saved ? 1 : 2,
+		readiness: {
+			checked: checkedWaits,
+			unmet: unmet.length ? unmet : void 0,
+			settings: CaptureWaitSettingsSchema.parse(Object.fromEntries(Object.entries(stabilized.settings).map(([key, value]) => [key, Number.isFinite(value) ? value : null]))),
+			timed_out: stabilized.timedOut,
+			application: "unknown",
+			unstabilized_frames: stabilized.unstabilizedFrames.length || void 0,
+			unfrozen_images: stabilized.animatedImages.filter((image) => !image.frozen).length || void 0
+		},
+		motion
+	};
+	const unstable = motion === "outside_ignore" || motion === "geometry_changed" || motion === "unavailable";
+	const { path, sidecar } = await writeCapture(outDir, name, bytes, {
+		ignore,
+		meta,
+		capture_evidence: evidence,
+		rerun: report?.rerun,
+		...unstable ? { unstable } : {}
+	}, options.test);
+	if (report && (unstable || stabilized.timedOut.length || unmet.length || evidence.readiness.unstabilized_frames || evidence.readiness.unfrozen_images)) {
+		await report.attach(`${name} capture diagnostics`, {
+			body: JSON.stringify(captureReport(sidecar, name)),
+			contentType: "application/json"
+		});
+		if (report.images !== false) {
+			if (evidence.frames_sampled === 2) await report.attach(`${name} first frame`, {
+				body: Buffer.from(first.bytes.buffer, first.bytes.byteOffset, first.bytes.byteLength),
+				contentType: "image/png"
+			});
+			await report.attach(`${name} captured frame`, {
+				body: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+				contentType: "image/png"
+			});
+		}
+	}
 	return {
 		name,
-		path: await writeScreenshot(outDir, name, bytes, {
-			ignore,
-			meta,
-			...unstable ? { unstable } : {}
-		}, options.test),
+		path,
 		width,
 		height,
 		ignore,
 		meta,
 		unstable,
-		stabilized
+		stabilized,
+		evidence
 	};
 }
 function checkIgnoreLimit(name, ignore) {
@@ -2853,6 +3129,45 @@ function formatAnimatedImagesMeta(images) {
 }
 function locate(page, target) {
 	return typeof target === "string" ? page.locator(target) : target;
+}
+/** Where Playwright takes the PNG and, for a locator, where its crop lies in the viewport. */
+function captureSurface(page, name, fullPage, selector) {
+	const target = selector === void 0 ? void 0 : locate(page, selector);
+	if (target && fullPage) throw new Error(`${name}: target and fullPage cannot be used together`);
+	if (target && target.page() !== page) throw new Error(`${name}: capture target belongs to another page`);
+	return {
+		kind: target ? "locator" : fullPage ? "full_page" : "viewport",
+		async bounds(beforeScreenshot, hasRegions) {
+			if (!target) return void 0;
+			if (beforeScreenshot) await target.scrollIntoViewIfNeeded();
+			const required = beforeScreenshot || hasRegions;
+			const box = required ? await target.boundingBox() : await observedBox(target);
+			if (!box && required) throw new Error(`${name}: capture target is no longer visible`);
+			return box ?? void 0;
+		},
+		screenshot(mask) {
+			const options = {
+				animations: "disabled",
+				caret: "hide",
+				scale: "device",
+				mask
+			};
+			return target ? target.screenshot(options) : page.screenshot({
+				...options,
+				fullPage
+			});
+		}
+	};
+}
+/** The shutter already succeeded. Read the current match without waiting for a vanished locator to reappear. */
+async function observedBox(locator) {
+	const elements = await locator.elementHandles();
+	try {
+		const [only] = elements;
+		return only && elements.length === 1 ? await only.boundingBox() : null;
+	} finally {
+		await Promise.all(elements.map((element) => element.dispose()));
+	}
 }
 /** The boxes of every visible element the locators match, in viewport CSS pixels. */
 async function boxesOf(locators) {
@@ -3171,4 +3486,4 @@ async function pool(items, limit, work) {
 	};
 	await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
 }
-export { toIgnoreRects as S, sanitizeUrl as _, selected as a, sidecarPath as b, watchStoryPage as c, formatAnimatedImagesMeta as d, screenshot as f, restore as g, geometry as h, listStories as i, serveStatic as l, freeze as m, StoryOptionsSchema as n, storyViewports as o, FROZEN_TIME as p, captureLadle as r, waitForStory as s, DEFAULT_VIEWPORTS as t, captureMeta as u, stabilize as v, writeScreenshot as x, readSidecarFile as y };
+export { documentOrigin as C, writeScreenshot as S, ReportableCaptureRerunSchema as T, restore as _, selected as a, readSidecarFile as b, watchStoryPage as c, captureScreenshot as d, formatAnimatedImagesMeta as f, geometry as g, freeze as h, listStories as i, serveStatic as l, FROZEN_TIME as m, StoryOptionsSchema as n, storyViewports as o, screenshot as p, captureLadle as r, waitForStory as s, DEFAULT_VIEWPORTS as t, captureMeta as u, sanitizeUrl as v, toIgnoreRects as w, sidecarPath as x, stabilize as y };

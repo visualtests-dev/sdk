@@ -2,9 +2,83 @@ import { Browser, Fixtures, Locator, Page, PlaywrightTestArgs, PlaywrightTestOpt
 import { z } from "zod";
 /** Bytes on an ordinary ArrayBuffer, which is what Web Crypto, Blob and R2 accept. */
 type Bytes = Uint8Array<ArrayBuffer>;
-/** `[x, y, width, height]` in pixels. */
-declare const RectSchema: z.ZodTuple<[z.ZodNumber, z.ZodNumber, z.ZodNumber, z.ZodNumber], null>;
-type Rect = z.infer<typeof RectSchema>;
+/** Null represents a non-finite caller setting (for example, unlimited layout checks). */
+declare const CaptureWaitSettingsSchema: z.ZodObject<{
+  networkIdleTimeout: z.ZodNullable<z.ZodNumber>;
+  assetTimeout: z.ZodNullable<z.ZodNumber>;
+  layoutChecks: z.ZodNullable<z.ZodNumber>;
+  layoutInterval: z.ZodNullable<z.ZodNumber>;
+  settleMs: z.ZodNullable<z.ZodNumber>;
+  settleTimeout: z.ZodNullable<z.ZodNumber>;
+}, z.core.$strip>;
+type CaptureWaitSettings = Record<keyof z.infer<typeof CaptureWaitSettingsSchema>, number>;
+declare const CaptureEvidenceSchema: z.ZodObject<{
+  version: z.ZodLiteral<1>;
+  target: z.ZodEnum<{
+    full_page: "full_page";
+    locator: "locator";
+    viewport: "viewport";
+  }>;
+  width: z.ZodNumber;
+  height: z.ZodNumber;
+  geometry: z.ZodOptional<z.ZodObject<{
+    document_origin_css: z.ZodNullable<z.ZodTuple<[z.ZodNumber, z.ZodNumber], null>>;
+    device_scale_factor: z.ZodNumber;
+  }, z.core.$strip>>;
+  frames_sampled: z.ZodUnion<readonly [z.ZodLiteral<1>, z.ZodLiteral<2>]>;
+  readiness: z.ZodObject<{
+    checked: z.ZodArray<z.ZodEnum<{
+      assets: "assets";
+      domSettle: "domSettle";
+      layout: "layout";
+      media: "media";
+      networkIdle: "networkIdle";
+    }>>;
+    settings: z.ZodOptional<z.ZodObject<{
+      networkIdleTimeout: z.ZodNullable<z.ZodNumber>;
+      assetTimeout: z.ZodNullable<z.ZodNumber>;
+      layoutChecks: z.ZodNullable<z.ZodNumber>;
+      layoutInterval: z.ZodNullable<z.ZodNumber>;
+      settleMs: z.ZodNullable<z.ZodNumber>;
+      settleTimeout: z.ZodNullable<z.ZodNumber>;
+    }, z.core.$strip>>;
+    timed_out: z.ZodArray<z.ZodEnum<{
+      assets: "assets";
+      domSettle: "domSettle";
+      layout: "layout";
+      media: "media";
+      networkIdle: "networkIdle";
+    }>>;
+    unmet: z.ZodOptional<z.ZodArray<z.ZodEnum<{
+      assets: "assets";
+      domSettle: "domSettle";
+      layout: "layout";
+      media: "media";
+      networkIdle: "networkIdle";
+    }>>>;
+    application: z.ZodLiteral<"unknown">;
+    unstabilized_frames: z.ZodOptional<z.ZodNumber>;
+    unfrozen_images: z.ZodOptional<z.ZodNumber>;
+  }, z.core.$strip>;
+  motion: z.ZodEnum<{
+    geometry_changed: "geometry_changed";
+    ignored_only: "ignored_only";
+    none: "none";
+    outside_ignore: "outside_ignore";
+    unavailable: "unavailable";
+    unchecked: "unchecked";
+  }>;
+}, z.core.$strip>;
+type CaptureEvidence = z.infer<typeof CaptureEvidenceSchema>;
+declare const CaptureRerunSchema: z.ZodObject<{
+  config: z.ZodNullable<z.ZodString>;
+  file: z.ZodString;
+  line: z.ZodNumber;
+  project: z.ZodString;
+  title_path: z.ZodArray<z.ZodString>;
+  untagged: z.ZodOptional<z.ZodLiteral<true>>;
+}, z.core.$strip>;
+type CaptureRerun = z.infer<typeof CaptureRerunSchema>;
 /** What a capture records about one screenshot besides its pixels. */
 declare const SidecarEntrySchema: z.ZodObject<{
   ignore: z.ZodDefault<z.ZodArray<z.ZodTuple<[z.ZodNumber, z.ZodNumber, z.ZodNumber, z.ZodNumber], null>>>;
@@ -33,8 +107,76 @@ declare const ScreenshotSidecarSchema: z.ZodObject<{
     retry: z.ZodNumber;
     repeat: z.ZodNumber;
   }, z.core.$strip>>;
+  capture_evidence: z.ZodOptional<z.ZodObject<{
+    version: z.ZodLiteral<1>;
+    target: z.ZodEnum<{
+      full_page: "full_page";
+      locator: "locator";
+      viewport: "viewport";
+    }>;
+    width: z.ZodNumber;
+    height: z.ZodNumber;
+    geometry: z.ZodOptional<z.ZodObject<{
+      document_origin_css: z.ZodNullable<z.ZodTuple<[z.ZodNumber, z.ZodNumber], null>>;
+      device_scale_factor: z.ZodNumber;
+    }, z.core.$strip>>;
+    frames_sampled: z.ZodUnion<readonly [z.ZodLiteral<1>, z.ZodLiteral<2>]>;
+    readiness: z.ZodObject<{
+      checked: z.ZodArray<z.ZodEnum<{
+        assets: "assets";
+        domSettle: "domSettle";
+        layout: "layout";
+        media: "media";
+        networkIdle: "networkIdle";
+      }>>;
+      settings: z.ZodOptional<z.ZodObject<{
+        networkIdleTimeout: z.ZodNullable<z.ZodNumber>;
+        assetTimeout: z.ZodNullable<z.ZodNumber>;
+        layoutChecks: z.ZodNullable<z.ZodNumber>;
+        layoutInterval: z.ZodNullable<z.ZodNumber>;
+        settleMs: z.ZodNullable<z.ZodNumber>;
+        settleTimeout: z.ZodNullable<z.ZodNumber>;
+      }, z.core.$strip>>;
+      timed_out: z.ZodArray<z.ZodEnum<{
+        assets: "assets";
+        domSettle: "domSettle";
+        layout: "layout";
+        media: "media";
+        networkIdle: "networkIdle";
+      }>>;
+      unmet: z.ZodOptional<z.ZodArray<z.ZodEnum<{
+        assets: "assets";
+        domSettle: "domSettle";
+        layout: "layout";
+        media: "media";
+        networkIdle: "networkIdle";
+      }>>>;
+      application: z.ZodLiteral<"unknown">;
+      unstabilized_frames: z.ZodOptional<z.ZodNumber>;
+      unfrozen_images: z.ZodOptional<z.ZodNumber>;
+    }, z.core.$strip>;
+    motion: z.ZodEnum<{
+      geometry_changed: "geometry_changed";
+      ignored_only: "ignored_only";
+      none: "none";
+      outside_ignore: "outside_ignore";
+      unavailable: "unavailable";
+      unchecked: "unchecked";
+    }>;
+  }, z.core.$strip>>;
+  rerun: z.ZodOptional<z.ZodObject<{
+    config: z.ZodNullable<z.ZodString>;
+    file: z.ZodString;
+    line: z.ZodNumber;
+    project: z.ZodString;
+    title_path: z.ZodArray<z.ZodString>;
+    untagged: z.ZodOptional<z.ZodLiteral<true>>;
+  }, z.core.$strip>>;
 }, z.core.$strip>;
 type ScreenshotSidecar = z.infer<typeof ScreenshotSidecarSchema>;
+/** `[x, y, width, height]` in pixels. */
+declare const RectSchema: z.ZodTuple<[z.ZodNumber, z.ZodNumber, z.ZodNumber, z.ZodNumber], null>;
+type Rect = z.infer<typeof RectSchema>;
 /** A CSS selector (or any Playwright selector), or a locator. */
 export type Target = string | Locator;
 /** Wait stages that can hit their deadline during stabilisation. */
@@ -66,6 +208,8 @@ export interface StabilizeOptions {
   settleTarget?: Target;
 }
 export interface Stabilized {
+  /** Effective options for the checks recorded below. */
+  settings: CaptureWaitSettings;
   /** The network went idle within the timeout. */
   networkIdle: boolean;
   /** Web fonts and images (including in open shadow roots and child frames) loaded within the timeout. */
@@ -120,12 +264,14 @@ export declare const FROZEN_TIME = "2026-01-01T00:00:00Z";
  * `page.goto`: scripts that already ran have already read the clock.
  */
 export declare function freeze(page: Page, options?: FreezeOptions): Promise<void>;
-export type Meta = NonNullable<SidecarEntry["meta"]>;
-export interface ScreenshotOptions extends StabilizeOptions {
+type Meta = NonNullable<SidecarEntry["meta"]>;
+interface ScreenshotOptions extends StabilizeOptions {
   /** Where PNGs and their `.png.visualtests.json` sidecars go (default `visualtests`). */
   outDir?: string;
   /** Capture the whole scrollable page rather than the viewport (default false). */
   fullPage?: boolean;
+  /** Capture this single element with Playwright, scrolling it into view. */
+  target?: Target;
   /** Elements painted over before capture and ignored by the comparison: clocks, avatars, ads. */
   mask?: readonly Target[];
   /** Elements ignored by the comparison but left visible. */
@@ -140,7 +286,7 @@ export interface ScreenshotOptions extends StabilizeOptions {
    */
   test?: SidecarTest;
 }
-export interface CaptureResult {
+interface CaptureResult {
   name: string;
   /** The PNG's path. */
   path: string;
@@ -150,6 +296,7 @@ export interface CaptureResult {
   meta: Meta;
   unstable: boolean;
   stabilized: Stabilized;
+  evidence: CaptureEvidence;
 }
 /**
  * Take a deterministic screenshot: establish capture state before reading geometry, turn `mask`
@@ -158,6 +305,12 @@ export interface CaptureResult {
  * plus its sidecar `<outDir>/<name>.png.visualtests.json`.
  */
 export declare function screenshot(page: Page, name: string, options?: ScreenshotOptions): Promise<CaptureResult>;
+/** The fixture can also attach the already-masked samples to the runner's report on a warning. */
+declare function captureScreenshot(page: Page, name: string, options: ScreenshotOptions, report?: {
+  rerun?: CaptureRerun;
+  images?: boolean;
+  attach: TestInfo["attach"];
+}): Promise<CaptureResult>;
 /** Format unfrozen animated images for sidecar metadata, advising the caller to mask them. */
 export declare function formatAnimatedImagesMeta(images: readonly AnimatedImageReport[]): string | undefined;
 /**
@@ -170,6 +323,8 @@ export interface Visualtests {
   screenshot(name: string, options?: Omit<ScreenshotOptions, "outDir" | "test">): Promise<CaptureResult>;
 }
 export interface VisualtestsOptions {
+  /** Attach warning frames to the Playwright report. False keeps the diagnostic record only. */
+  visualtestsReportImages?: boolean;
   /**
    * Freeze `Date` and `Math.random` (and timers, if asked) on every test's page as it's made, so
    * before any hook or test navigates it; `false` to not.
@@ -189,7 +344,7 @@ export declare function setupVisualtests(page: Page, options: VisualtestsOptions
   outDir: string;
   project?: string;
   test?: SidecarTest;
-}): Promise<Visualtests>;
+}, report?: Parameters<typeof captureScreenshot>[3]): Promise<Visualtests>;
 /**
  * The test taking screenshots, recorded in each sidecar. Its title (project, file, describes,
  * test) names the test across retries and `--repeat-each` repeats, whose `testId`s differ, and
@@ -335,6 +490,8 @@ export interface Box {
 export interface Frame {
   /** The page was captured whole, from its top-left corner, rather than the visible viewport. */
   fullPage: boolean;
+  /** Element bounds relative to the main viewport, when capturing a locator. */
+  crop?: Pick<Box, "x" | "y">;
   scrollX: number;
   scrollY: number;
   /** Image pixels per CSS pixel: the device scale factor. */
@@ -343,6 +500,9 @@ export interface Frame {
   width: number;
   height: number;
 }
+/** Top-left corner of the PNG in document CSS pixels. Playwright snaps locator edges
+ * within 0.001 CSS px of an integer and encloses the rest in whole CSS pixels. */
+export declare function documentOrigin(frame: Pick<Frame, "fullPage" | "scrollX" | "scrollY" | "crop">): [number, number];
 /**
  * Turn element boxes into ignore rectangles in image pixels: offset by the scroll position for a
  * full-page capture, scaled by the device scale factor, rounded outwards so the whole element is
@@ -375,4 +535,4 @@ export declare function sidecarPath(outDir: string, name: string): string;
 export declare function writeScreenshot(outDir: string, name: string, bytes: Bytes, entry: SidecarEntry, test?: SidecarTest): Promise<string>;
 /** A sidecar's contents, or undefined when it's missing or isn't one. */
 export declare function readSidecarFile(path: string): Promise<ScreenshotSidecar | undefined>;
-export { expect };
+export { type CaptureResult, type Meta, type ScreenshotOptions, expect };

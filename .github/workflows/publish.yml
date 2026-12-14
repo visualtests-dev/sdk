@@ -13,9 +13,10 @@ name: Publish
 # already on npm is skipped, so re-running is safe.
 
 on:
+  # Every push: SDK Mirror only pushes a build whose files changed, so each newer build (even of
+  # an unpublished release with the same version) gets a run of its own.
   push:
     branches: [main]
-    paths: ["packages/*/package.json"]
   workflow_dispatch:
 
 permissions:
@@ -42,7 +43,18 @@ jobs:
         with:
           persist-credentials: false
       - id: check
+        # bash with pipefail: a failed lookup of main fails the run rather than read as superseded.
+        shell: bash
         run: |
+          # Only main's newest build is published: a run for a build that a newer one has replaced
+          # (both can carry the same unpublished version) publishes nothing.
+          tip="$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)"
+          if [ "$tip" != "$GITHUB_SHA" ]; then
+            echo "Superseded by ${tip:0:12} on main: nothing published." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "packages=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Build of visualtests-dev/visualtests@$(cut -c1-12 SOURCE) (${GITHUB_SHA:0:12} here)." | tee -a "$GITHUB_STEP_SUMMARY"
           new=()
           for dir in packages/*/; do
             dir="${dir%/}"
@@ -87,9 +99,24 @@ jobs:
       # Trusted publishing needs npm 11.5.1 or later; npm 12 needs Node 22.22.2 or 24.15.0 or later.
       - run: npm install --global npm@12.2.3
       - name: Publish new versions
+        # bash with pipefail: a failed lookup of main fails the run rather than read as superseded.
+        shell: bash
         env:
           PACKAGES: ${{ needs.check.outputs.packages }}
         run: |
+          # Checked again after approval, right before each publish: a newer build may have reached
+          # main while the run waited, and then this one publishes nothing.
+          current() {
+            local tip
+            # `exit`, not -e: errexit is off inside a condition like `elif ! current`.
+            if ! tip="$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" refs/heads/main | cut -f1)"; then
+              echo "::error::Couldn't read main's tip."
+              exit 1
+            fi
+            [ "$tip" = "$GITHUB_SHA" ] && return
+            echo "::warning::Superseded by ${tip:0:12} on main: nothing more published. Approve that build's run."
+            return 1
+          }
           failed=0
           for dir in $PACKAGES; do
             name="$(jq -r .name "$dir/package.json")"
@@ -97,6 +124,8 @@ jobs:
             # Checked again: an earlier attempt of this run may have published it.
             if npm view "$name" versions --json | jq -e --arg v "$version" '[.] | flatten | index($v) != null' >/dev/null; then
               echo "$name@$version is already on npm."
+            elif ! current; then
+              break
             elif (cd "$dir" && npm publish --access public --provenance); then
               echo "Published $name@$version." | tee -a "$GITHUB_STEP_SUMMARY"
             else
