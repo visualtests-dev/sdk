@@ -1,10 +1,12 @@
-import { dirname, extname, join, normalize, resolve, sep } from "node:path";
+import { dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
 import { chromium } from "@playwright/test";
 import { z } from "zod";
 import { arch, platform, release } from "node:os";
 import { decode } from "@jimp/pngjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { toUSVString } from "node:util";
+import { caseFold } from "unicode-case-folding";
 import { createServer } from "node:http";
 // ../shared/src/billing.ts
 /**
@@ -1797,11 +1799,12 @@ async function writeScreenshot(outDir, name, bytes, entry, test) {
 async function writeCapture(outDir, name, bytes, entry, test) {
 	const png = join(outDir, `${name}.png`);
 	const sidecar = sidecarPath(outDir, name);
-	await mkdir(dirname(png), { recursive: true });
+	const directory = dirname(png);
+	await mkdir(directory, { recursive: true });
 	await clearCaseVariants(outDir, name, test);
-	const tag = `${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-	const pngTemp = `${png}.${tag}`;
-	const sidecarTemp = `${sidecar}.${tag}`;
+	const token = randomBytes(12).toString("base64url");
+	const pngTemp = join(directory, `.p${token}.tmp`);
+	const sidecarTemp = join(directory, `.s${token}.tmp`);
 	const content = {
 		version: 2,
 		name,
@@ -2957,6 +2960,11 @@ async function freeze(page, options = {}) {
 // src/screenshot.ts
 /** Characters Windows doesn't allow in a file name; `/` separates folders everywhere. */
 const NOT_ON_WINDOWS = /[:*?<>|\\"]/;
+function screenshotNameError(name) {
+	if (!ScreenshotNameSchema.safeParse(name).success || name.split("/").some((part) => part === "." || part === "..")) return `invalid screenshot name ${JSON.stringify(name)}: use printable path segments like "pages/home"`;
+	const bad = NOT_ON_WINDOWS.exec(name)?.[0];
+	if (bad !== void 0) return `invalid screenshot name ${JSON.stringify(name)}: ${JSON.stringify(bad)} can't be in a file name on Windows (nor can : * ? < > | \\ or ")`;
+}
 /**
 * Take a deterministic screenshot: establish capture state before reading geometry, turn `mask`
 * and `ignore` elements into ignore rectangles, capture twice to detect instability outside
@@ -2968,9 +2976,8 @@ function screenshot(page, name, options = {}) {
 }
 /** The fixture can also attach the already-masked samples to the runner's report on a warning. */
 async function captureScreenshot(page, name, options, report) {
-	if (!ScreenshotNameSchema.safeParse(name).success || name.split("/").some((part) => part === "." || part === "..")) throw new Error(`invalid screenshot name ${JSON.stringify(name)}: use printable path segments like "pages/home"`);
-	const bad = NOT_ON_WINDOWS.exec(name)?.[0];
-	if (bad !== void 0) throw new Error(`invalid screenshot name ${JSON.stringify(name)}: ${JSON.stringify(bad)} can't be in a file name on Windows (nor can : * ? < > | \\ or ")`);
+	const nameError = screenshotNameError(name);
+	if (nameError) throw new Error(nameError);
 	const outDir = options.outDir ?? "visualtests";
 	const fullPage = options.fullPage ?? false;
 	const surface = captureSurface(page, name, fullPage, options.target);
@@ -3323,56 +3330,28 @@ const MetaJsonSchema = z.object({ stories: z.record(z.string(), z.object({ meta:
 * `failed` with the reason; the other stories are still captured.
 */
 async function captureLadle(options) {
-	if (!options.url === !options.buildDir) throw new Error("give exactly one of `url` and `buildDir`");
 	const log = options.log ?? (() => {});
+	checkSource(options);
 	const browser = options.browser ?? await chromium.launch();
-	let server = null;
+	let server;
 	try {
-		server = options.buildDir ? await serveStatic(options.buildDir) : null;
+		server = options.buildDir ? await serveStatic(options.buildDir) : void 0;
 		const base = server?.url ?? options.url;
-		const stories = await listStories(base);
-		const viewports = options.viewports ?? DEFAULT_VIEWPORTS;
+		const { tasks, skipped, failed, storyCount } = planStories(await listStories(base), options);
 		const result = {
 			captured: [],
-			skipped: [],
-			failed: []
+			skipped,
+			failed
 		};
-		const tasks = [];
-		for (const story of stories) {
-			if (!selected(story.id, options.include, options.exclude)) continue;
-			const parsed = StoryOptionsSchema.safeParse(story.options);
-			if (!parsed.success) {
-				result.failed.push({
-					name: `stories/${story.id}`,
-					error: `invalid meta.visualtests: ${z.prettifyError(parsed.error)}`
-				});
-				continue;
-			}
-			if (parsed.data.skip) {
-				result.skipped.push(story.id);
-				continue;
-			}
-			const chosen = storyViewports(parsed.data, viewports);
-			if (typeof chosen === "string") {
-				result.failed.push({
-					name: `stories/${story.id}`,
-					error: chosen
-				});
-				continue;
-			}
-			for (const viewport of chosen) tasks.push({
-				id: story.id,
-				options: parsed.data,
-				viewport
-			});
-		}
-		log(`Capturing ${tasks.length} screenshot(s) of ${stories.length} stories`);
+		if (!tasks.length && failed.length) return result;
+		log(`Capturing ${tasks.length} screenshot(s) of ${storyCount} stories`);
+		await checkDestinationLengths(options.outDir, tasks);
 		await rm(join(options.outDir, "stories"), {
 			recursive: true,
 			force: true
 		});
 		await pool(tasks, options.concurrency ?? 4, async (task) => {
-			const name = `stories/${task.id}/${task.viewport.name}`;
+			const { name } = task;
 			try {
 				const shot = await captureStory(browser, base, name, task.id, task.options, task.viewport, options);
 				result.captured.push(shot);
@@ -3390,17 +3369,156 @@ async function captureLadle(options) {
 		result.failed.sort(byName);
 		return result;
 	} finally {
-		if (!options.browser) await browser.close();
 		await server?.close();
+		if (!options.browser) await browser.close();
 	}
+}
+function checkSource(options) {
+	if (!options.url === !options.buildDir) throw new Error("give exactly one of `url` and `buildDir`");
+}
+async function previewStories(options) {
+	if (options.buildDir) {
+		const file = join(options.buildDir, "meta.json");
+		return parseStories(new TextDecoder().decode(await readFile(file)), file);
+	}
+	return listStories(options.url);
+}
+/** Preview the screenshot names using the same discovery and selection as capture, without opening a browser. */
+async function listLadleCaptures(options) {
+	checkSource(options);
+	const { tasks, skipped, failed } = planStories(await previewStories(options), options);
+	return {
+		screenshots: tasks.map(({ name }) => name).sort(),
+		skipped,
+		failed
+	};
+}
+function planStories(stories, options) {
+	const viewports = options.viewports ?? DEFAULT_VIEWPORTS;
+	const skipped = [];
+	const failed = [];
+	const tasks = [];
+	const matching = stories.filter(({ id }) => selected(id, options.include, options.exclude));
+	if (!matching.length && (options.include?.length || options.exclude?.length)) throw new Error("no stories match the include/exclude filters");
+	for (const story of matching) {
+		const parsed = StoryOptionsSchema.safeParse(story.options);
+		if (!parsed.success) {
+			failed.push({
+				name: `stories/${story.id}`,
+				error: `invalid meta.visualtests: ${z.prettifyError(parsed.error)}`
+			});
+			continue;
+		}
+		if (parsed.data.skip) {
+			skipped.push(story.id);
+			continue;
+		}
+		const chosen = storyViewports(parsed.data, viewports);
+		if (typeof chosen === "string") {
+			failed.push({
+				name: `stories/${story.id}`,
+				error: chosen
+			});
+			continue;
+		}
+		for (const viewport of chosen) {
+			const name = `stories/${story.id}/${viewport.name}`;
+			const tooLong = `${name}.png${SIDECAR_SUFFIX}`.split("/").some((part) => Buffer.byteLength(part) > 255);
+			const error = screenshotNameError(name) ?? (tooLong ? "PNG and sidecar path components must each fit in 255 UTF-8 bytes" : void 0);
+			if (error) {
+				failed.push({
+					name,
+					error
+				});
+				continue;
+			}
+			tasks.push({
+				name,
+				id: story.id,
+				options: parsed.data,
+				viewport
+			});
+		}
+	}
+	checkOutputPaths(tasks);
+	return {
+		tasks,
+		skipped,
+		failed,
+		storyCount: matching.length
+	};
+}
+/** Check every planned file before capture can replace the previous output. */
+function checkOutputPaths(tasks) {
+	const files = /* @__PURE__ */ new Map();
+	for (const { name } of tasks) {
+		const png = `${name}.png`;
+		const key = outputPathKey(png);
+		const previous = files.get(key);
+		if (previous !== void 0) throw new Error(`duplicate screenshot path "${png}" conflicts with "${previous}"`);
+		files.set(key, png);
+		files.set(key + SIDECAR_SUFFIX, png + SIDECAR_SUFFIX);
+	}
+	for (const path of files.values()) for (let parent = dirname(normalize(path)); parent !== "."; parent = dirname(parent)) {
+		const file = files.get(outputPathKey(parent));
+		if (file !== void 0) throw new Error(`planned file "${file}" is also required as a directory for "${path}"`);
+	}
+}
+/** Probe the longest final paths on the capture host. POSIX counts bytes and Windows counts UTF-16 units.
+* The temporary files share the sidecar's directory and fit within its path length. */
+async function checkDestinationLengths(outDir, tasks) {
+	let longestByBytes = "";
+	let longestByUnits = "";
+	let maxBytes = 0;
+	for (const { name } of tasks) {
+		const path = sidecarPath(outDir, name);
+		const bytes = Buffer.byteLength(path);
+		if (bytes > maxBytes) {
+			maxBytes = bytes;
+			longestByBytes = path;
+		}
+		if (path.length > longestByUnits.length) longestByUnits = path;
+	}
+	if (!longestByUnits) return;
+	const stories = join(outDir, "stories");
+	const root = dirname(stories);
+	await mkdir(root, { recursive: true });
+	const probe = await mkdtemp(join(root, "v"));
+	try {
+		for (const target of /* @__PURE__ */ new Set([longestByBytes, longestByUnits])) {
+			const path = join(probe, relative(stories, target));
+			await mkdir(dirname(path), { recursive: true });
+			try {
+				await lstat(path);
+			} catch (error) {
+				if (error.code !== "ENOENT") throw error;
+			}
+		}
+	} finally {
+		await rm(probe, {
+			recursive: true,
+			force: true
+		});
+	}
+}
+function outputPathKey(destination) {
+	const path = toUSVString(normalize(destination));
+	return caseFold(path.normalize("NFD")).replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize("NFD");
 }
 /** The stories in a Ladle's `meta.json`, with their `meta.visualtests` options. */
 async function listStories(url) {
 	const metaUrl = new URL("meta.json", url);
 	const response = await fetch(metaUrl);
 	if (!response.ok) throw new Error(`${metaUrl}: ${response.status}; is this a Ladle?`);
-	const parsed = MetaJsonSchema.safeParse(await response.json().catch(() => null));
-	if (!parsed.success) throw new Error(`${metaUrl}: not a Ladle meta.json`);
+	return parseStories(await response.text(), metaUrl.toString());
+}
+function parseStories(text, source) {
+	let meta;
+	try {
+		meta = JSON.parse(text);
+	} catch {}
+	const parsed = MetaJsonSchema.safeParse(meta);
+	if (!parsed.success) throw new Error(`${source}: not a Ladle meta.json`);
 	return Object.entries(parsed.data.stories).map(([id, story]) => ({
 		id,
 		options: story.meta?.visualtests ?? {}
@@ -3511,4 +3629,4 @@ async function pool(items, limit, work) {
 	};
 	await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
 }
-export { documentOrigin as C, writeScreenshot as S, ReportableCaptureRerunSchema as T, restore as _, selected as a, readSidecarFile as b, watchStoryPage as c, captureScreenshot as d, formatAnimatedImagesMeta as f, geometry as g, freeze as h, listStories as i, serveStatic as l, FROZEN_TIME as m, StoryOptionsSchema as n, storyViewports as o, screenshot as p, captureLadle as r, waitForStory as s, DEFAULT_VIEWPORTS as t, captureMeta as u, sanitizeUrl as v, toIgnoreRects as w, sidecarPath as x, stabilize as y };
+export { writeScreenshot as C, ReportableCaptureRerunSchema as E, sidecarPath as S, toIgnoreRects as T, geometry as _, listStories as a, stabilize as b, waitForStory as c, captureMeta as d, captureScreenshot as f, freeze as g, FROZEN_TIME as h, listLadleCaptures as i, watchStoryPage as l, screenshot as m, StoryOptionsSchema as n, selected as o, formatAnimatedImagesMeta as p, captureLadle as r, storyViewports as s, DEFAULT_VIEWPORTS as t, serveStatic as u, restore as v, documentOrigin as w, readSidecarFile as x, sanitizeUrl as y };

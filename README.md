@@ -185,6 +185,20 @@ name=WIDTHxHEIGHT[@SCALE]` (repeatable), `--include` and `--exclude` (story id p
 `--concurrency`, `--timeout`, `--no-stability-check`. From code: `captureLadle({ buildDir | url,
 outDir, viewports, include, exclude, concurrency })`.
 
+Add `--list` to preview screenshot names from a build directory or running Ladle. For a local build, listing reads `meta.json` directly without starting a server.
+It needs neither Chromium nor an output directory. With `--list --json`, a valid selection returns
+`screenshots`, `skipped` story IDs and `failed` entries. An individual invalid capture appears
+in `failed` and sets exit code 1. Other valid captures can still run.
+
+A filter matching no stories or conflicting PNG and sidecar paths makes the whole plan invalid.
+In this case `--list --json` returns a top-level `error` and exits 2. Capture preserves the
+previous output. Each directory name and final filename, including the sidecar suffix, must fit in 255 UTF-8 bytes.
+Paths must remain distinct after normalization and Unicode case folding. Capture checks the longest
+destination paths in a temporary sibling directory before replacing the previous suite.
+A listing describes the metadata at the time it is read. Capture reads it again from the
+server that renders the stories. Use a completed, version-specific build directory and keep
+it unchanged throughout capture so that the assets match the story settings, including masks.
+
 A story is captured once it has rendered: Ladle has set `data-storyloaded` **and** removed its
 Suspense spinner (the attribute comes first, when the story module loads), React has no work
 queued (the story renders a commit after the spinner goes), and the story's `waitFor` selector,

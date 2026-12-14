@@ -1,8 +1,9 @@
 import { parseArgs } from "node:util";
-import { r as captureLadle } from "./ladle-Cc7gCD8g.mjs";
+import { i as listLadleCaptures, r as captureLadle } from "./ladle-CumOCco7.mjs";
 // src/cli.ts
 const CAPTURE_USAGE = `Usage:
   visualtests-capture ladle <url|build dir> --out <dir> [options]
+  visualtests-capture ladle <url|build dir> --list [--json] [options]
 
 Captures every Ladle story at every viewport into <dir>/stories/<story id>/<viewport>.png, each
 with a <viewport>.png.visualtests.json sidecar. Upload the directory with
@@ -12,7 +13,9 @@ with a <viewport>.png.visualtests.json sidecar. Upload the directory with
   <build dir>            the output of \`ladle build\`, served locally for the capture
 
 Options:
-  --out <dir>            output directory (required); its stories/ folder is replaced
+  --out <dir>            capture output directory; its stories/ folder is replaced
+  --list                 preview selected screenshot names without capturing or writing files
+  --json                 print the list as JSON (with --list)
   --viewport <spec>      name=WIDTHxHEIGHT[@SCALE], repeatable
                          (default desktop=1280x800 and mobile=390x844)
   --include <pattern>    story ids to capture, * matches anything; repeatable
@@ -35,14 +38,22 @@ function parseViewport(spec) {
 		...scale ? { deviceScaleFactor: Number(scale) } : {}
 	};
 }
+/** Keep each metadata-derived label or diagnostic on one terminal line. JSON keeps the raw value. */
+function displayLine(value) {
+	return value.replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/gu, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
 async function runCaptureCli(argv, deps) {
 	let options;
+	let outDir;
+	let json = false;
 	try {
 		const { values, positionals } = parseArgs({
 			args: [...argv],
 			allowPositionals: true,
 			options: {
 				out: { type: "string" },
+				list: { type: "boolean" },
+				json: { type: "boolean" },
 				viewport: {
 					type: "string",
 					multiple: true
@@ -75,13 +86,15 @@ async function runCaptureCli(argv, deps) {
 			return 0;
 		}
 		const [command, source] = positionals;
-		if (command !== "ladle" || !source || !values.out) throw new Error("expected `ladle <url|build dir> --out <dir>`");
+		if (command !== "ladle" || !source || !values.out && !values.list) throw new Error("expected `ladle <url|build dir>` with --out or --list");
+		if (values.json && !values.list) throw new Error("--json requires --list");
+		json = values.json === true;
+		outDir = values.list ? void 0 : values.out;
 		const concurrency = Number(values.concurrency);
 		const timeout = Number(values.timeout);
 		if (!(concurrency >= 1) || !(timeout >= 1)) throw new Error("--concurrency and --timeout must be positive numbers");
 		options = {
 			.../^https?:\/\//.test(source) ? { url: source } : { buildDir: source },
-			outDir: values.out,
 			...values.viewport ? { viewports: values.viewport.map(parseViewport) } : {},
 			include: values.include,
 			exclude: values.exclude,
@@ -96,14 +109,29 @@ async function runCaptureCli(argv, deps) {
 	}
 	let result;
 	try {
-		result = await deps.captureLadle(options);
+		if (outDir === void 0) {
+			const plan = await listLadleCaptures(options);
+			if (json) deps.out(JSON.stringify(plan));
+			else {
+				for (const name of plan.screenshots) deps.out(displayLine(name));
+				for (const id of plan.skipped) deps.err(`skipped ${displayLine(id)}`);
+				for (const failure of plan.failed) deps.err(displayLine(`failed ${failure.name}: ${failure.error}`));
+			}
+			return plan.failed.length ? 1 : 0;
+		}
+		result = await deps.captureLadle({
+			...options,
+			outDir
+		});
 	} catch (error) {
-		deps.err(`error: ${error.message}`);
+		const message = error.message;
+		if (json) deps.out(JSON.stringify({ error: message }));
+		else deps.err(displayLine(`error: ${message}`));
 		return 2;
 	}
 	const unstable = result.captured.filter((shot) => shot.unstable).length;
-	deps.out(`Captured ${result.captured.length} screenshot(s) into ${options.outDir} (${unstable} unstable, ${result.skipped.length} stories skipped, ${result.failed.length} failed)`);
-	for (const failure of result.failed) deps.err(`failed ${failure.name}: ${failure.error}`);
+	deps.out(`Captured ${result.captured.length} screenshot(s) into ${outDir} (${unstable} unstable, ${result.skipped.length} stories skipped, ${result.failed.length} failed)`);
+	for (const failure of result.failed) deps.err(displayLine(`failed ${failure.name}: ${failure.error}`));
 	return result.failed.length ? 1 : 0;
 }
 // src/main.ts
