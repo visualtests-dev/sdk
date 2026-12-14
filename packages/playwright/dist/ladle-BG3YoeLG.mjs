@@ -5,6 +5,7 @@ import { arch, platform, release } from "node:os";
 import { decode } from "@jimp/pngjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { clearTimeout, setTimeout } from "node:timers";
 import { toUSVString } from "node:util";
 import { caseFold } from "unicode-case-folding";
 import { lstatSync } from "node:fs";
@@ -1700,7 +1701,7 @@ const SidecarTestSchema = z.object({
 	retry: z.number().int().nonnegative(),
 	repeat: z.number().int().nonnegative()
 });
-const ScreenshotSidecarSchema = SidecarEntrySchema.extend({
+SidecarEntrySchema.extend({
 	version: z.literal(2),
 	/**
 	* The screenshot's name. The Playwright fixture writes into Playwright's per-test output
@@ -1837,6 +1838,7 @@ const getState = () => {
 			roots: [],
 			webAnimations: new Map(),
 			loading: new Map(),
+			checkedImages: new WeakSet(),
 			assets: new AbortController(),
 			media: new AbortController(),
 			svgs: new Map(),
@@ -1844,10 +1846,6 @@ const getState = () => {
 			images: new Map(),
 			bgs: new Map(),
 			animated: new Map(),
-			observer: null,
-			readMutations: null,
-			arm: null,
-			mutations: 0,
 		};
 	}
 	return window.__visualtestsCapture;
@@ -2023,6 +2021,13 @@ const pauseVideo = (video, state) => {
 	return saved;
 };
 `;
+const INTERSECTS_CROP = `
+const overlaps = (start, end, min, max) =>
+	start === end ? start >= min && start <= max : start < max && end > min;
+const intersectsCrop = (el) => !crop || Array.from(el.getClientRects()).some(r =>
+	overlaps(r.left, r.right, crop.x, crop.x + crop.width) &&
+	overlaps(r.top, r.bottom, crop.y, crop.y + crop.height));
+`;
 const RESTORE_ANIMATIONS = `
 for (const saved of state.webAnimations.values()) {
 	if (saved.base) saved.base.effect = null;
@@ -2038,7 +2043,6 @@ state.webAnimations.clear();
 *   Leave sizing animations on pseudo-elements to the browser because CSS Typed OM cannot read them.
 * - Pause SVG SMIL animations: reproducible frame 0 for indefinite animations, intended end state
 *   for finite animations, recording each SVG's original time and paused state for restoration.
-* - Pause `<video>` elements and disable autoplay, recording their original state for restoration.
 *
 * Safe to call repeatedly. Each pass sees newly attached shadow roots, animations, SVGs and videos.
 */
@@ -2046,6 +2050,7 @@ const APPLY_CAPTURE_STATE = `(async () => {
 	${WALK_ROOTS}
 	${CAPTURE_STATE}
 	${VIDEO_STATE}
+	${INTERSECTS_CROP}
 	const smilTargetTime = ${SMIL_TARGET_TIME};
 	const state = getState();
 	// Rebuild synchronously in the browser's composite order. A listener may have
@@ -2184,8 +2189,6 @@ const APPLY_CAPTURE_STATE = `(async () => {
 				el.pauseAnimations();
 				if (targetTime !== null) el.setCurrentTime(targetTime);
 			}
-		} else if (el.tagName === "VIDEO") {
-			pauseVideo(el,state);
 		}
 	}
 	// Chromium can report endpoint styles while the compositor still shows
@@ -2193,9 +2196,9 @@ const APPLY_CAPTURE_STATE = `(async () => {
 	if (mode === "sample") {
 		if (state.webAnimations.size && !(await ${AFTER_RENDER})) return false;
 		// A resize callback can move a prepared video as the sampled frame paints.
-		for (const el of walkRoots(document).elements) {
-			if (el.tagName === "VIDEO" && !videoIsReady(el, state.videos.get(el))) return "media-unsettled";
-		}
+		const videos = walkRoots(document).elements.filter(el => checkMedia && el.tagName === "VIDEO");
+		if (videos.some(el => !state.videos.has(el) && intersectsCrop(el))) return "media-unprepared";
+		if (videos.some(el => state.videos.has(el) && !videoIsReady(el, state.videos.get(el)))) return "media-unsettled";
 	}
 	return true;
 })()`;
@@ -2212,7 +2215,7 @@ const restoreImage = (img, saved) => {
 };
 `;
 /**
-* Restore everything `APPLY_CAPTURE_STATE`, `FREEZE_ANIMATED_IMAGES`, and the quiet observer
+* Restore everything `APPLY_CAPTURE_STATE` and `FREEZE_ANIMATED_IMAGES`
 * changed in this frame. Safe to call when nothing was applied or after partial failures.
 */
 const restoreCapture = (id) => `(() => {
@@ -2223,15 +2226,6 @@ const restoreCapture = (id) => `(() => {
 	state.assets.abort();
 	state.media.abort();
 	state.cancelRenderWait?.();
-	if (state.arm) {
-		document.removeEventListener("__visualtests_settle_target", state.arm, { capture: true });
-		state.arm = null;
-	}
-	if (state.observer) {
-		state.observer.disconnect();
-		state.observer = null;
-		state.readMutations = null;
-	}
 	if (state.sheet) {
 		for (const root of state.roots) {
 			try {
@@ -2273,20 +2267,23 @@ const restoreCapture = (id) => `(() => {
 	}
 	return true;
 })()`;
+const WAIT_FOR_FONTS = "(async () => { await document.fonts.ready; })()";
 /**
-* Resolves once web fonts are loaded and every image (including inside open shadow roots) has
-* loaded (or failed). Lazy images are made eager first, or a full-page capture would wait for
-* images that never load off-screen.
+* Resolves once every image (including inside open shadow roots) has
+* loaded (or failed) within the capture. Full-page captures also load offscreen lazy images.
 */
-const WAIT_FOR_ASSETS = `(async () => {
+function waitForAssets(crop) {
+	return `(async () => {
+	const crop = ${JSON.stringify(crop)};
+	${INTERSECTS_CROP}
 	${WALK_ROOTS}
 	const state = window.__visualtestsCapture;
 	if (!state) return;
 	const { signal } = state.assets;
-	await document.fonts.ready;
 	if (signal.aborted) return;
-	const images = walkRoots(document).elements.filter((el) => el.tagName === "IMG");
+	const images = walkRoots(document).elements.filter((el) => el.tagName === "IMG" && intersectsCrop(el));
 	for (const image of images) {
+		state.checkedImages.add(image);
 		if (image.loading !== "lazy") continue;
 		state.loading.set(image, image.getAttribute("loading"));
 		image.loading = "eager";
@@ -2302,14 +2299,17 @@ const WAIT_FOR_ASSETS = `(async () => {
 	await Promise.all(images.map((image) => image.decode ? image.decode().catch(() => {}) : undefined));
 	return true;
 })()`;
+}
 /**
-* Pause every `<video>` (including in open shadow roots), seek to frame 0 (unless it is a paused,
+* Pause relevant `<video>` elements (including in open shadow roots), seek to frame 0 (unless it is a paused,
 * non-autoplaying video that hasn't loaded because of `preload="none"` or `poster`), and wait for
 * `seeked` and `readyState >= 2` (HAVE_CURRENT_DATA) so frame 0 is decoded.
 */
 const WAIT_FOR_MEDIA = `(async () => {
 	const { signal } = state.media;
-	const videos = walkRoots(document).elements.filter((el) => el.tagName === "VIDEO");
+	const videos = walkRoots(document).elements.filter((el) => el.tagName === "VIDEO" &&
+		(newOnly ? !state.videos.has(el) && intersectsCrop(el) :
+			el.readyState >= (metadataOnly ? 1 : 2) || (!metadataOnly && intersectsCrop(el))));
 	const waitEvent = (el, events) => new Promise((resolve) => {
 		const done = () => {
 			signal.removeEventListener("abort", done);
@@ -2331,7 +2331,7 @@ const WAIT_FOR_MEDIA = `(async () => {
 			await waitEvent(video, ["loadedmetadata", "loadeddata", "canplay", "error", "emptied"]);
 		}
 		if (signal.aborted || !sameVideo(video,saved) || video.error || video.readyState === 0) return false;
-		// The application can move the playhead while the DOM settles. Recheck
+		// The application can move the playhead while positioning the capture. Recheck
 		// on each pass without seeking again when the video is already at zero.
 		if (video.currentTime !== 0) {
 			const seeked = waitEvent(video, ["seeked", "error", "emptied"]);
@@ -2461,9 +2461,7 @@ const FREEZE_ANIMATED_IMAGES = `(async () => {
 	const tasks = [];
 	for (const el of elements) {
 		// Include backgrounds on ancestors and overlapping siblings as well as descendants.
-		if (crop && el !== canvas && !Array.from(el.getClientRects()).some(r =>
-			r.right > crop.x && r.left < crop.x + crop.width &&
-			r.bottom > crop.y && r.top < crop.y + crop.height)) continue;
+		if (el !== canvas && !intersectsCrop(el)) continue;
 		if (el.tagName === "IMG" && el.complete && el.naturalWidth > 0 && el.currentSrc && !state.images.has(el)) {
 			tasks.push((async () => {
 				const current = el.currentSrc;
@@ -2542,29 +2540,48 @@ function forCapture(id, script) {
 		return ${script};
 	})()`;
 }
-function applyCapture(id, mode) {
+function applyCapture(id, mode, crop, checkMedia) {
 	return `(() => {
 		const captureId = ${JSON.stringify(id)};
 		const mode = ${JSON.stringify(mode)};
+		const checkMedia = ${JSON.stringify(checkMedia)};
+		const crop = ${JSON.stringify(crop)};
 		if (window.__visualtestsCapture && window.__visualtestsCapture.id !== captureId) return false;
 		return ${APPLY_CAPTURE_STATE};
 	})()`;
 }
-const PREPARE_VIDEO = `(async () => {
+function prepareVideos(crop, mode) {
+	return `(async () => {
+	const crop = ${JSON.stringify(crop)};
+	const metadataOnly = ${mode === "metadata"};
+	const newOnly = ${mode === "new"};
+	${INTERSECTS_CROP}
 	${WALK_ROOTS}
 	${VIDEO_STATE}
 	const state = window.__visualtestsCapture;
 	return ${WAIT_FOR_MEDIA};
 })()`;
+}
 function prepareImages(requests, bytes, crop) {
 	return `(async () => {
 		${WALK_ROOTS}
 		const state = window.__visualtestsCapture;
 		const crop = ${JSON.stringify(crop)};
+		${INTERSECTS_CROP}
 		let requestsLeft = ${requests};
 		let bytesLeft = ${bytes};
 		return ${FREEZE_ANIMATED_IMAGES};
 	})()`;
+}
+function assetsCovered(crop) {
+	return `(() => {
+	const crop = ${JSON.stringify(crop)};
+	${INTERSECTS_CROP}
+	${WALK_ROOTS}
+	const { checkedImages } = window.__visualtestsCapture;
+	return !walkRoots(document).elements.some(el =>
+		el.tagName === "IMG" && !el.complete && !checkedImages.has(el) && intersectsCrop(el));
+})()`;
 }
 const STOP_ASSETS = "window.__visualtestsCapture.assets.abort()";
 const STOP_MEDIA = `(() => {
@@ -2572,72 +2589,6 @@ const STOP_MEDIA = `(() => {
 	state.media.abort();
 	return Array.from(state.animated.values());
 })()`;
-/**
-* Start a DOM mutation counter for the bounded quiet wait (`settleMs`).
-* When `waitForEvent` is true, arms a one-time capture listener on `document` so Playwright's
-* `locator.dispatchEvent("__visualtests_settle_target", { bubbles: true, composed: true })`
-* can hand us any target element (even inside nested open shadow roots) without evaluating a function.
-*/
-function startQuietObserver(waitForEvent) {
-	return `(() => {
-	${WALK_ROOTS}
-	const state = window.__visualtestsCapture;
-	if (!state) return;
-	if (state.arm) {
-		document.removeEventListener("__visualtests_settle_target", state.arm, { capture: true });
-		state.arm = null;
-	}
-	if (state.observer) {
-		state.observer.disconnect();
-		state.observer = null;
-		state.readMutations = null;
-	}
-	state.mutations = 0;
-	const attach = (root) => {
-		const observed = new WeakSet();
-		const config = { attributes: true, childList: true, subtree: true, characterData: true };
-		const observer = new MutationObserver(() => { state.mutations++; });
-		// attachShadow() on an existing host emits no childList mutation. Each poll discovers
-		// new open roots and restarts the quiet window when the observed tree expands.
-		state.readMutations = () => {
-			if (!root.isConnected) return null;
-			for (const node of walkRoots(root).roots) {
-				if (observed.has(node)) continue;
-				observed.add(node);
-				observer.observe(node, config);
-				state.mutations++;
-			}
-			return state.mutations;
-		};
-		state.observer = observer;
-		state.readMutations();
-	};
-	${waitForEvent ? `state.arm = (e) => {
-		state.arm = null;
-		const target = (e.composedPath && e.composedPath()[0]) || e.target;
-		attach(target);
-	};
-	document.addEventListener("__visualtests_settle_target", state.arm, { once: true, capture: true });` : `attach(document.documentElement || document);`}
-	return state.mutations;
-})()`;
-}
-/** A detached target can no longer tell us whether its replacement is quiet. */
-const READ_QUIET_MUTATIONS = `window.__visualtestsCapture?.readMutations?.() ?? null`;
-/** Stop the quiet observer and remove any pending target-arm listener. */
-const STOP_QUIET_OBSERVER = `(() => {
-	const state = window.__visualtestsCapture;
-	if (!state) return;
-	if (state.arm) {
-		document.removeEventListener("__visualtests_settle_target", state.arm, { capture: true });
-		state.arm = null;
-	}
-	if (state.observer) {
-		state.observer.disconnect();
-		state.observer = null;
-		state.readMutations = null;
-	}
-})()`;
-/** `[scrollWidth, scrollHeight, innerWidth, innerHeight, devicePixelRatio, scrollX, scrollY]`. */
 const PAGE_GEOMETRY = `(() => {
 	const root = document.documentElement;
 	return [root.scrollWidth, root.scrollHeight, window.innerWidth, window.innerHeight,
@@ -2880,21 +2831,6 @@ function toIgnoreRects(boxes, frame) {
 function sidecarPath(outDir, name) {
 	return join(outDir, `${name}.png${SIDECAR_SUFFIX}`);
 }
-/**
-* Write `<outDir>/<name>.png` and its sidecar `<name>.png.visualtests.json`, which names it and,
-* from the Playwright fixture, the test that took it. Nothing is shared between screenshots, so
-* parallel writers need no lock; which test took a name is checked by `visualtests upload`,
-* which sees every test's output (the fixture writes into each test's own output folder).
-*
-* Both files are written in full to temporary files in the same directory, then renamed into
-* place, so neither is ever seen half-written. The sidecar goes first: one whose PNG never arrived
-* describes nothing, and upload ignores it; and because it records the PNG's SHA-256, upload
-* refuses a new sidecar beside an older PNG (a capture stopped between the two renames) rather
-* than apply the wrong ignore regions.
-*/
-async function writeScreenshot(outDir, name, bytes, entry, test) {
-	return (await writeCapture(outDir, name, bytes, entry, test)).path;
-}
 async function writeCapture(outDir, name, bytes, entry, test, logicalName = name) {
 	const png = join(outDir, `${name}.png`);
 	const sidecar = sidecarPath(outDir, name);
@@ -2960,16 +2896,7 @@ async function namesLike(outDir, name) {
 function screenshotStem(file) {
 	return /^(.+)\.png(\.visualtests\.json)?$/.exec(file)?.[1];
 }
-/** A sidecar's contents, or undefined when it's missing or isn't one. */
-async function readSidecarFile(path) {
-	try {
-		return ScreenshotSidecarSchema.parse(JSON.parse(await readFile(path, "utf8")));
-	} catch {
-		return;
-	}
-}
 // src/stabilize.ts
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const ignoreError = () => {};
 /** Strip credentials, query strings, fragments and data payloads from a URL before reporting it. */
 function sanitizeUrl(raw) {
@@ -2984,26 +2911,12 @@ function sanitizeUrl(raw) {
 const active = /* @__PURE__ */ new WeakMap();
 const CLEANUP_MS = 250;
 const RESTORE_MS = 1e3;
-/**
-* Get a page ready for a deterministic screenshot: animations, transitions and the caret off
-* (in the document, open shadow roots and reachable child frames); SVG SMIL paused (frame 0 for
-* indefinite loaders, end state for finite animations); videos paused at frame 0; animated images
-* frozen to frame 0 or reported; network idle; fonts and images loaded; layout settled; and an
-* optional target-scoped DOM quiet wait.
-*
-* Waits that time out don't fail the capture: the result says which (`timedOut`), and the double
-* capture catches what they missed. Call `restore(page)` afterwards (`screenshot` does this automatically)
-* to remove temporary styles and resume paused media/timelines.
-*/
-async function stabilize(page, options = {}) {
-	return (await stabilizeCapture(page, options)).stabilized;
-}
-async function stabilizeCapture(page, options, target, crop) {
-	if (active.has(page)) throw new Error("This page already has an active capture. Finish it or restore the page first.");
+async function stabilizeCapture(page, options, target, crop, fullPage = true) {
+	if (active.has(page)) throw new Error("This page already has an active capture. Finish the active capture or use a new page.");
 	const id = randomUUID();
 	active.set(page, id);
 	try {
-		return await prepare(page, id, options, target, crop);
+		return await prepare(page, id, options, target, crop, fullPage);
 	} catch (error) {
 		return restoreAfterFailure(page, error);
 	}
@@ -3017,98 +2930,102 @@ async function restoreAfterFailure(page, error) {
 	}
 	throw error;
 }
-async function prepare(page, id, options, target, readCrop) {
+async function prepare(page, id, options, target, readCrop, fullPage) {
 	const failedFrames = /* @__PURE__ */ new Set();
-	const settings = {
-		networkIdleTimeout: options.networkIdleTimeout ?? 5e3,
-		assetTimeout: options.assetTimeout ?? 1e4,
-		layoutChecks: options.layoutChecks ?? 20,
-		layoutInterval: options.layoutInterval ?? 50,
-		settleMs: options.settleMs ?? 0,
-		settleTimeout: options.settleTimeout ?? 5e3
-	};
-	const { assetTimeout, networkIdleTimeout, layoutChecks, layoutInterval, settleMs, settleTimeout } = settings;
-	const apply = (mode) => runOnFrames(page, failedFrames, async (frame) => {
-		const applied = await withinValue(frame.evaluate(applyCapture(id, mode)), Math.max(CLEANUP_MS, assetTimeout));
+	const assetTimeout = options.assetTimeout ?? 1e4;
+	if (!Number.isFinite(assetTimeout) || assetTimeout <= 0 || assetTimeout > 0x7fffffff) throw new Error("assetTimeout must be a positive duration no greater than 2147483647 ms");
+	const main = page.mainFrame();
+	const captureCrop = async () => await readCrop?.() ?? (fullPage ? void 0 : await viewportBox(page));
+	const apply = (mode, crop) => runOnFrames(page, failedFrames, async (frame) => {
+		const checkMedia = !crop || await frameIntersects(frame, page, crop);
+		const applied = await withinValue(frame.evaluate(applyCapture(id, mode, frame === main ? crop : void 0, checkMedia)), Math.max(CLEANUP_MS, assetTimeout));
 		if (!applied) throw new Error("Could not prepare the frame for capture");
-		return applied === true;
+		return applied;
 	});
 	const stop = async (script) => Promise.all(page.frames().map((frame) => withinValue(frame.evaluate(forCapture(id, script)), CLEANUP_MS).catch(ignoreError)));
 	await apply("prepare");
-	const networkIdle = await page.waitForLoadState("networkidle", { timeout: networkIdleTimeout }).then(() => true).catch(() => false);
-	await apply("prepare");
-	const assetsLoaded = await within(runOnFrames(page, failedFrames, (frame) => frame.evaluate(forCapture(id, WAIT_FOR_ASSETS))), assetTimeout);
-	if (!assetsLoaded) await stop(STOP_ASSETS);
-	const position = async (initial) => {
+	const position = async () => {
 		if (!target) return;
 		await apply("preview");
 		if (!await target.isVisible()) {
 			await target.waitFor({ state: "attached" });
 			await apply("preview");
-			if (!await target.isVisible()) {
-				if (!initial) return;
-				await target.waitFor({ state: "visible" });
-			}
+			await target.waitFor({ state: "visible" });
 		}
 		await target.scrollIntoViewIfNeeded();
 		if (!await withinValue(target.evaluate(forCapture(id, "new Promise(resolve => {\n	const state = window.__visualtestsCapture;\n	state.cancelRenderWait?.();\n	const finish = (rendered) => {\n		observer.disconnect();\n		if (state.cancelRenderWait === cancel) state.cancelRenderWait = null;\n		resolve(rendered);\n	};\n	const cancel = () => finish(false);\n	const observer = new IntersectionObserver(() => finish(true));\n	state.cancelRenderWait = cancel;\n	observer.observe(document.documentElement);\n})")), Math.max(CLEANUP_MS, assetTimeout))) throw new Error("Timed out waiting for the capture target's scroll to settle");
 	};
 	let mediaBudget = assetTimeout;
-	const prepareVideos = async () => {
-		await apply("prepare");
+	const withinMedia = async (work) => {
 		const started = performance.now();
-		const ready = await withinValue(runOnFrames(page, failedFrames, (frame) => frame.evaluate(forCapture(id, PREPARE_VIDEO))), mediaBudget);
+		const result = await withinValue(work, mediaBudget);
 		mediaBudget = Math.max(0, mediaBudget - (performance.now() - started));
-		return ready?.every(Boolean);
+		return result;
 	};
-	const initialVideo = target ? await prepareVideos() : true;
+	const seekVideos = async (crop, mode) => {
+		if (mode !== "new") await apply("prepare");
+		return (await withinMedia(runOnFrames(page, failedFrames, async (frame) => {
+			if (crop && !await frameIntersects(frame, page, crop)) return true;
+			const scope = frame === main ? crop : void 0;
+			return frame.evaluate(forCapture(id, prepareVideos(scope, mode)));
+		})))?.every(Boolean);
+	};
+	const initialVideo = target ? await seekVideos(void 0, "metadata") : true;
 	const cancelled = initialVideo === void 0 ? await stop(STOP_MEDIA) : void 0;
-	await position(true);
-	let previous = "";
-	let layoutSettled = false;
-	for (let check = 0; check < layoutChecks; check++) {
-		const [width, height] = await geometry(page);
-		const size = `${width}x${height}`;
-		if (size === previous) {
-			layoutSettled = true;
-			break;
-		}
-		previous = size;
-		await sleep(layoutInterval);
-	}
-	const quiet = settleMs > 0 ? await waitForDomSettle(page, id, settleMs, settleTimeout, options.settleTarget) : true;
-	const video = cancelled ? void 0 : await prepareVideos();
+	const fontStarted = performance.now();
+	const fontsReady = await within(main.evaluate(forCapture(id, WAIT_FOR_FONTS)), assetTimeout);
+	const assetBudget = Math.max(0, assetTimeout - (performance.now() - fontStarted));
+	await position();
+	const video = cancelled ? void 0 : await seekVideos(await captureCrop(), "crop");
 	let mediaSettled = initialVideo === true && video === true;
+	let mediaTimedOut = video === void 0;
 	const sample = async () => {
-		await position(false);
-		return (await apply("sample")).every(Boolean);
+		await position();
+		let ready = await apply("sample", await captureCrop());
+		if (!mediaTimedOut && ready.includes("media-unprepared")) {
+			const prepared = await seekVideos(await captureCrop(), "new");
+			mediaTimedOut = prepared === void 0;
+			ready = await apply("sample", await captureCrop());
+			return prepared === true && ready.every((result) => result === true);
+		}
+		return ready.every((result) => result === true);
 	};
-	let crop;
-	if (video !== void 0) {
-		mediaSettled = await sample() && mediaSettled;
-		crop = await readCrop?.();
-	}
+	mediaSettled = await sample() && mediaSettled;
+	const assetCrop = await captureCrop();
+	const checkedAssets = await documentCrop(page, assetCrop);
+	const assetsLoaded = fontsReady && await within(runOnFrames(page, failedFrames, async (frame) => {
+		if (assetCrop && !await frameIntersects(frame, page, assetCrop)) return;
+		if (frame !== main) await frame.evaluate(forCapture(id, "(async () => { await document.fonts.ready; })()"));
+		await frame.evaluate(forCapture(id, waitForAssets(frame === main ? assetCrop : void 0)));
+	}), assetBudget);
+	if (!assetsLoaded) await stop(STOP_ASSETS);
+	const crop = await captureCrop();
+	const inspected = await documentCrop(page, crop);
 	const frames = page.frames();
 	const inspect = async (frame) => {
-		if (crop && frame !== page.mainFrame()) {
-			const element = await frame.frameElement();
-			try {
-				const box = await element.boundingBox();
-				if (!box || box.x >= crop.x + crop.width || box.y >= crop.y + crop.height || box.x + box.width <= crop.x || box.y + box.height <= crop.y) return [];
-			} finally {
-				await element.dispose();
-			}
-		}
-		const images = prepareImages(Math.floor(64 / frames.length), Math.floor(33554432 / frames.length), frame === page.mainFrame() ? crop : void 0);
+		if (crop && !await frameIntersects(frame, page, crop)) return [];
+		const images = prepareImages(Math.floor(64 / frames.length), Math.floor(33554432 / frames.length), frame === main ? crop : void 0);
 		return frame.evaluate(forCapture(id, images));
 	};
-	const mediaReports = video === void 0 ? void 0 : await withinValue(runOnFrames(page, failedFrames, inspect, frames), mediaBudget);
+	const mediaReports = mediaTimedOut ? void 0 : await withinMedia(runOnFrames(page, failedFrames, inspect, frames));
 	const reports = mediaReports ?? cancelled ?? await stop("(() => {\n	const state = window.__visualtestsCapture;\n	state.media.abort();\n	return Array.from(state.animated.values());\n})()");
-	const beforeSample = async () => {
+	mediaTimedOut = !mediaReports;
+	const refreshSample = async () => {
 		stabilized.mediaSettled = await sample() && stabilized.mediaSettled;
 		stabilized.unstabilizedFrames = [...failedFrames].sort();
+		if (mediaTimedOut && !stabilized.timedOut.includes("media")) {
+			stabilized.timedOut.push("media");
+			await stop(STOP_MEDIA);
+		}
 	};
-	if (!readCrop) mediaSettled = (await apply("sample")).every(Boolean) && mediaSettled;
+	const beforeSample = async () => {
+		await refreshSample();
+		const area = await captureCrop();
+		return (await runOnFrames(page, failedFrames, async (frame) => {
+			if (area && !await frameIntersects(frame, page, area)) return true;
+			return frame.evaluate(forCapture(id, assetsCovered(frame === main ? area : void 0)));
+		})).every(Boolean);
+	};
 	const animatedByKey = /* @__PURE__ */ new Map();
 	for (const list of reports) {
 		if (!list) continue;
@@ -3122,31 +3039,56 @@ async function prepare(page, id, options, target, readCrop) {
 	}
 	const animatedImages = [...animatedByKey.values()].sort((a, b) => a.src.localeCompare(b.src));
 	const timedOut = [];
-	if (!networkIdle) timedOut.push("networkIdle");
 	if (!assetsLoaded) timedOut.push("assets");
 	if (!mediaReports) timedOut.push("media");
-	if (!layoutSettled) timedOut.push("layout");
-	if (quiet === void 0) timedOut.push("domSettle");
 	const stabilized = {
-		settings,
-		networkIdle,
+		assetTimeout,
 		assetsLoaded,
 		mediaSettled,
-		layoutSettled,
-		domSettled: quiet === true,
 		animatedImages,
 		unstabilizedFrames: [...failedFrames].sort(),
 		timedOut
 	};
+	if (!readCrop) await refreshSample();
 	return {
 		stabilized,
-		beforeSample
+		beforeSample,
+		inspected,
+		assetCrop: checkedAssets
 	};
+}
+async function documentCrop(page, crop) {
+	if (!crop) return void 0;
+	const [, , , , , scrollX, scrollY] = await geometry(page);
+	return {
+		...crop,
+		x: crop.x + scrollX,
+		y: crop.y + scrollY
+	};
+}
+async function viewportBox(page) {
+	const [, , width, height] = await geometry(page);
+	return {
+		x: 0,
+		y: 0,
+		width,
+		height
+	};
+}
+async function frameIntersects(frame, page, crop) {
+	if (frame === page.mainFrame()) return true;
+	const element = await frame.frameElement();
+	try {
+		const box = await element.boundingBox();
+		return !!box && box.x < crop.x + crop.width && box.x + box.width > crop.x && box.y < crop.y + crop.height && box.y + box.height > crop.y;
+	} finally {
+		await element.dispose();
+	}
 }
 /**
 * Restore temporary capture-only changes applied by `stabilize`: adopted stylesheets in the
 * document, open shadow roots and child frames; SVG SMIL timelines and paused state; videos;
-* frozen animated images; and any active quiet-wait observer.
+* and frozen animated images.
 */
 async function restore(page) {
 	const id = active.get(page);
@@ -3160,7 +3102,7 @@ async function restore(page) {
 			return frame.isDetached();
 		}
 	});
-	if (!(await withinValue(Promise.all(cleanup), RESTORE_MS))?.every(Boolean)) throw new Error("Could not confirm capture cleanup. Retry restore(page) or use a new page.");
+	if (!(await withinValue(Promise.all(cleanup), RESTORE_MS))?.every(Boolean)) throw new Error("Could not confirm capture cleanup. Use a new page before capturing again.");
 	if (active.get(page) === id) active.delete(page);
 }
 function geometry(page) {
@@ -3182,57 +3124,6 @@ async function runOnFrames(page, failed, run, frames = page.frames()) {
 	}));
 	return results;
 }
-/**
-* Wait until the target (or document) and its open shadow roots have no DOM mutations for
-* `settleMs`, bounded by `settleTimeout`. Timed from Node so it still works when page timers are
-* frozen (`freeze(page, { timers: true })`).
-*/
-async function waitForDomSettle(page, id, settleMs, settleTimeout, settleTarget) {
-	if (settleTimeout <= 0) return void 0;
-	const deadline = performance.now() + settleTimeout;
-	let stopped = false;
-	let frame = page.mainFrame();
-	const expired = () => stopped || performance.now() >= deadline;
-	const observe = async () => {
-		if (settleTarget === void 0) await frame.evaluate(forCapture(id, startQuietObserver(false)));
-		else {
-			const element = await (typeof settleTarget === "string" ? page.locator(settleTarget) : settleTarget).first().elementHandle({ timeout: settleTimeout });
-			try {
-				const owner = await element.ownerFrame();
-				if (!owner || owner.page() !== page || expired()) return false;
-				frame = owner;
-				await frame.evaluate(forCapture(id, startQuietObserver(true)));
-				if (expired()) return false;
-				await element.dispatchEvent("__visualtests_settle_target", {
-					bubbles: true,
-					composed: true
-				});
-			} finally {
-				await element.dispose();
-			}
-		}
-		let lastCount = null;
-		let lastChange = 0;
-		const pollMs = Math.max(10, Math.min(25, Math.floor(settleMs / 2)));
-		while (!expired()) {
-			const count = await frame.evaluate(forCapture(id, READ_QUIET_MUTATIONS));
-			const now = performance.now();
-			if (count == null || expired()) return false;
-			if (count !== lastCount) {
-				lastCount = count;
-				lastChange = now;
-			}
-			if (now - lastChange >= settleMs) return true;
-			await sleep(Math.min(pollMs, settleMs - (now - lastChange)));
-		}
-		return false;
-	};
-	const result = await withinValue(observe().catch((error) => error.name === "TimeoutError" ? void 0 : false), settleTimeout);
-	stopped = true;
-	const cleanup = frame.evaluate(forCapture(id, STOP_QUIET_OBSERVER)).catch(ignoreError);
-	if (result === false && performance.now() < deadline) return false;
-	if (result && await within(cleanup, Math.max(0, deadline - performance.now())) && performance.now() <= deadline) return true;
-}
 /** Whether `promise` resolves within `ms`; it rejecting (the page closed, say) still throws. */
 async function within(promise, ms) {
 	return await withinValue(promise.then(() => true), ms) === true;
@@ -3244,21 +3135,15 @@ async function within(promise, ms) {
 */
 async function withinValue(promise, ms) {
 	let timer;
-	let timedOut = false;
 	const timeout = new Promise((resolve) => {
-		timer = setTimeout(() => {
-			timedOut = true;
-			resolve(void 0);
-		}, ms);
+		timer = setTimeout(() => resolve(void 0), ms);
 	});
 	try {
 		return await Promise.race([promise, timeout]);
 	} finally {
 		clearTimeout(timer);
-		if (timedOut) promise.catch(ignoreError);
 	}
 }
-const FROZEN_TIME = "2026-01-01T00:00:00Z";
 /**
 * Freeze the sources of nondeterminism a page reads: `Date` (and, with `timers`, the timers too)
 * through Playwright's clock, and `Math.random` with a seeded generator. Call it before
@@ -3280,15 +3165,6 @@ function screenshotNameError(name) {
 	const bad = NOT_ON_WINDOWS.exec(name)?.[0];
 	if (bad !== void 0) return `invalid screenshot name ${JSON.stringify(name)}: ${JSON.stringify(bad)} can't be in a file name on Windows (nor can : * ? < > | \\ or ")`;
 }
-/**
-* Take a deterministic screenshot: establish capture state before reading geometry, turn `mask`
-* and `ignore` elements into ignore rectangles, capture twice to detect instability outside
-* declared ignore regions, restore temporary capture-only changes, and write `<outDir>/<name>.png`
-* plus its sidecar `<outDir>/<name>.png.visualtests.json`.
-*/
-function screenshot(page, name, options = {}) {
-	return captureScreenshot(page, name, options);
-}
 /** The fixture can also attach the already-masked samples to the runner's report on a warning. */
 async function captureScreenshot(page, name, options, report, diskName = name) {
 	const nameError = screenshotNameError(name);
@@ -3296,30 +3172,33 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 	const outDir = options.outDir ?? "visualtests";
 	const fullPage = options.fullPage ?? false;
 	const surface = captureSurface(page, name, fullPage, options.target);
-	let inspected;
-	const { stabilized, beforeSample } = await stabilizeCapture(page, options, surface.target, async () => {
-		inspected = await surface.bounds("images", false);
-		return inspected;
-	});
+	const { stabilized, beforeSample, inspected, assetCrop } = await stabilizeCapture(page, options, surface.target, surface.bounds, fullPage);
 	let saved;
 	let first;
 	let motion;
+	let assetsChecked = true;
 	try {
 		const mask = (options.mask ?? []).map((target) => locate(page, target));
 		const ignored = (options.ignore ?? []).map((target) => locate(page, target));
 		const hasRegions = mask.length + ignored.length > 0;
 		const measure = async (beforeScreenshot) => {
-			const crop = await surface.bounds(beforeScreenshot ? "before" : "after", hasRegions);
-			const prepared = inspected;
-			if (prepared && (!crop || [
-				"x",
-				"y",
-				"width",
-				"height"
-			].some((key) => crop[key] !== prepared[key]))) stabilized.mediaSettled = false;
+			const crop = await surface.bounds(beforeScreenshot || hasRegions);
 			const masks = await boxesOf(mask);
 			const boxes = await boxesOf(ignored);
 			const [, , iw, ih, dpr, scrollX, scrollY] = await geometry(page);
+			const observed = surface.target ? crop : {
+				x: 0,
+				y: 0,
+				width: iw,
+				height: ih
+			};
+			const documentBox = observed && {
+				...observed,
+				x: observed.x + scrollX,
+				y: observed.y + scrollY
+			};
+			if (!sameCrop(inspected, documentBox)) stabilized.mediaSettled = false;
+			assetsChecked &&= sameCrop(assetCrop, documentBox);
 			return {
 				masks,
 				boxes,
@@ -3332,7 +3211,7 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 			};
 		};
 		const sample = async () => {
-			await beforeSample();
+			assetsChecked = await beforeSample() && assetsChecked;
 			const before = await measure(true);
 			const externalMedia = await externalMediaInCapture(page, before.crop ?? null, fullPage);
 			const bytes = await surface.screenshot(mask);
@@ -3398,15 +3277,9 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 		...animatedMeta ? { animated_images: animatedMeta } : {},
 		...options.meta
 	};
-	const settled = {
-		networkIdle: stabilized.networkIdle,
-		assets: stabilized.assetsLoaded,
-		media: stabilized.mediaSettled,
-		layout: stabilized.layoutSettled,
-		domSettle: stabilized.domSettled
-	};
-	const checkedWaits = CAPTURE_WAITS.filter((wait) => wait !== "domSettle" || stabilized.settings.settleMs > 0);
-	const unmet = checkedWaits.filter((wait) => !settled[wait] && !stabilized.timedOut.includes(wait));
+	const unmet = [];
+	if (!assetsChecked && stabilized.assetsLoaded) unmet.push("assets");
+	if (!stabilized.mediaSettled && !stabilized.timedOut.includes("media")) unmet.push("media");
 	const evidence = {
 		version: 1,
 		target: surface.kind,
@@ -3418,9 +3291,16 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 		},
 		frames_sampled: first === saved ? 1 : 2,
 		readiness: {
-			checked: checkedWaits,
+			checked: ["assets", "media"],
 			unmet: unmet.length ? unmet : void 0,
-			settings: CaptureWaitSettingsSchema.parse(Object.fromEntries(Object.entries(stabilized.settings).map(([key, value]) => [key, Number.isFinite(value) ? value : null]))),
+			settings: {
+				assetTimeout: stabilized.assetTimeout,
+				networkIdleTimeout: null,
+				layoutChecks: null,
+				layoutInterval: null,
+				settleMs: null,
+				settleTimeout: null
+			},
 			timed_out: stabilized.timedOut,
 			application: "unknown",
 			unstabilized_frames: stabilized.unstabilizedFrames.length || void 0,
@@ -3483,6 +3363,10 @@ function formatAnimatedImagesMeta(images) {
 function locate(page, target) {
 	return typeof target === "string" ? page.locator(target) : target;
 }
+/** An unbounded inspection has no locator crop to compare. */
+function sameCrop(before, after) {
+	return !before || !!after && before.x === after.x && before.y === after.y && before.width === after.width && before.height === after.height;
+}
 function externalMediaInCapture(page, crop, fullPage) {
 	return page.evaluate(externalMediaSource(crop, fullPage, 8));
 }
@@ -3494,9 +3378,8 @@ function captureSurface(page, name, fullPage, selector) {
 	return {
 		target,
 		kind: target ? "locator" : fullPage ? "full_page" : "viewport",
-		async bounds(phase, hasRegions) {
+		async bounds(required = true) {
 			if (!target) return void 0;
-			const required = phase !== "after" || hasRegions;
 			const box = required ? await target.boundingBox() : await observedBox(target);
 			if (!box && required) throw new Error(`${name}: capture target is no longer visible`);
 			return box ?? void 0;
@@ -3718,11 +3601,7 @@ const StoryOptionsSchema = z.object({
 	/** A selector that must be present before capture, for stories that load something themselves. */
 	waitFor: z.string().optional(),
 	/** Capture the viewport only, rather than the whole page. */
-	fullPage: z.boolean().optional(),
-	/** Fallback DOM-quiescence window in milliseconds for JS-driven animations (default 0: off). */
-	settleMs: z.number().int().nonnegative().optional(),
-	/** Maximum wait for `settleMs` in milliseconds (default 5000). */
-	settleTimeout: z.number().int().positive().optional()
+	fullPage: z.boolean().optional()
 }).strict();
 const MetaJsonSchema = z.object({ stories: z.record(z.string(), z.object({
 	meta: z.record(z.string(), z.unknown()).optional(),
@@ -4001,8 +3880,6 @@ async function captureStory(browser, base, task, options, replay) {
 			fullPage: story.fullPage ?? true,
 			mask: story.mask,
 			ignore: story.ignore,
-			settleMs: story.settleMs,
-			settleTimeout: story.settleTimeout,
 			checkStability: options.checkStability,
 			meta: {
 				story: id,
@@ -4066,4 +3943,4 @@ async function pool(items, limit, work) {
 	const results = await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
 	for (const result of results) if (result.status === "rejected") throw result.reason;
 }
-export { writeScreenshot as C, displayLine as D, ReportableCaptureRerunSchema as E, sidecarPath as S, toIgnoreRects as T, geometry as _, listStories as a, stabilize as b, waitForStory as c, captureMeta as d, captureScreenshot as f, freeze as g, FROZEN_TIME as h, listLadleCaptures as i, watchStoryPage as l, screenshot as m, StoryOptionsSchema as n, selected as o, formatAnimatedImagesMeta as p, captureLadle as r, storyViewports as s, DEFAULT_VIEWPORTS as t, serveStatic as u, restore as v, documentOrigin as w, readSidecarFile as x, sanitizeUrl as y };
+export { ReportableCaptureRerunSchema as a, freeze as i, listLadleCaptures as n, displayLine as o, captureScreenshot as r, captureLadle as t };

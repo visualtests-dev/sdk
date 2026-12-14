@@ -29,32 +29,19 @@ Every screenshot is:
   disable those animations in your test fixture.
   Application animations keep their playback rates. The SDK reads underlying styles
   synchronously and reattaches the original effects before layout callbacks run.
-  Callbacks can still finish or cancel an animation. If cleanup fails,
-  retry `await restore(page)` before reusing the page or start with a new page.
+  Callbacks can still finish or cancel an animation. Use a new page if cleanup fails.
   Before the readiness waits, SVG SMIL loaders pause at frame zero and finite SMIL animations
   pause at their end state.
   Seekable videos pause at frame zero. Paused videos without autoplay can keep their poster
   or stay unloaded with `preload="none"`. Load the video before capture if the frame matters.
-  Live streams need a decoded current frame. The network gets up to 5 s to go idle
-  (`networkIdleTimeout`).
-  Fonts and images get up to 10 s (`assetTimeout`, lazy images temporarily made eager).
-  Video and animated images share a separate `assetTimeout` of 10 s by default.
-  Scrolling to the target and sampling its endpoint take place outside that budget.
-  `mediaSettled` reports whether videos were ready and the locator kept the same bounds
-  from image inspection through capture. A slow image can still put `media`
-  in `timedOut` after the videos are ready. The layout check waits for two consecutive equal page sizes.
-  The SDK restores temporary changes even if capture fails. If both fail, the original error is
-  the `cause` of an `AggregateError` that also includes the cleanup error. If the app has no
-  readiness signal, you can opt into a bounded wait for DOM changes to stop in a specific
-  target (`settleMs`, `settleTimeout`, `settleTarget`). There is no default delay.
-  An invalid or detached target sets `domSettled` to false. Only expiry adds `domSettle` to
-  `timedOut`. When a readiness wait expires, capture continues. Standalone `screenshot()`
-  records the timeout in the returned `evidence.readiness.timed_out` and the sidecar’s
-  `capture_evidence.readiness.timed_out`. The Playwright fixture also attaches diagnostics
-  to the [test report](#diagnose-a-capture).
-- **frozen** when you ask (the fixture and `captureLadle` do by default): `Date` fixed through
-  `page.clock`, `Math.random` seeded, and optionally timers stopped. The fixture freezes every
-  test's `page` as it's made, so before a `beforeEach` hook or the test navigates;
+  Live streams need a decoded current frame. The SDK waits for fonts and for images in the capture.
+  It temporarily makes relevant lazy images eager, including offscreen images for a full-page
+  screenshot. Fonts and images get up to 10 s (`assetTimeout`), with a separate budget of the same
+  size for videos and animated images. Scrolling and sampling animation endpoints take place
+  outside that budget. Expired waits are recorded in the sidecar. If image load handlers reveal
+  other content, assert that the final content has loaded before capture. The SDK restores temporary changes
+  even when capture fails. If both fail, the capture error is the `cause` of an `AggregateError`
+  that also includes the cleanup error;
 - **masked:** `mask` elements are painted over and `ignore` elements left visible; both are
   measured in the capture state and become ignore rectangles in image pixels (scroll offset and
   device scale factor included) that the comparison skips;
@@ -74,12 +61,14 @@ the browser once with `pnpm exec playwright install chromium`.
 
 ```ts
 // tests/visual.spec.ts
-import { expect, test } from "@visualtests/playwright";
+import { expect, test } from "@playwright/test";
+import { screenshot } from "@visualtests/playwright";
 
-test("pricing page", async ({ page, visualtests }) => {
+test("pricing page", async ({ page }, testInfo) => {
 	await page.goto("/pricing");
 	await expect(page.getByRole("row", { name: /Pro plan/ })).toBeVisible();
-	await visualtests.screenshot("pages/pricing", {
+	await screenshot(page, "pages/pricing", {
+		testInfo,
 		fullPage: true,
 		mask: [".live-chat", page.getByTestId("avatar")], // painted over and ignored
 		ignore: [".carousel"], // ignored, left visible
@@ -93,7 +82,7 @@ content your own test needs to see. A loading screen can look identical in two s
 To capture one component, pass its Playwright locator or selector as `target`.
 
 ```ts
-await visualtests.screenshot("components/plan", { target: page.getByTestId("pro-plan") });
+await screenshot(page, "components/plan", { testInfo, target: page.getByTestId("pro-plan") });
 ```
 
 Playwright scrolls the element into view and captures its bounds. A missing target waits up to
@@ -106,17 +95,9 @@ If their measured coordinates change during an element capture, the capture fail
 to wait for the layout to settle. A portal outside the element's bounds falls outside the image.
 An overlay covering the element appears as it does on screen.
 
-```ts
-// playwright.config.ts: options for the fixture
-import { defineConfig } from "@playwright/test";
-import type { VisualtestsOptions } from "@visualtests/playwright";
-
-export default defineConfig<VisualtestsOptions>({
-	use: {
-		visualtestsFreeze: { time: "2026-01-01T00:00:00Z" }, // or false; { timers: true } stops timers too
-	},
-});
-```
+Use Playwright's clock when a test needs a fixed date. Set both the date and seeded randomness
+with `await freeze(page, { time: chosenDate })` before navigation. Ladle applies deterministic time and randomness
+when it creates its story pages.
 
 ```bash
 pnpm exec playwright test
@@ -144,7 +125,6 @@ If a mask or ignore region moves while Playwright takes the saved frame, the SDK
 that capture unstable and omits the uncertain rectangles from its sidecar.
 
 Run one capture at a time per page. Use separate pages for parallel captures.
-After calling `stabilize(page)` directly, call `restore(page)` in a `finally` block.
 
 For animated GIF, APNG and WebP images, the SDK tries to show frame zero during capture.
 It leaves a responsive image unfrozen if the replacement would change its intrinsic size.
@@ -155,21 +135,57 @@ go into `meta.animated_images`. When bytes are unavailable, only `.gif` and `.ap
 trigger that advice. Choose a mask explicitly for other moving images, including an unreadable
 animated `.webp` or an APNG served as `.png`.
 
-Without the fixture: `screenshot(page, name, options)`, `stabilize(page)` / `restore(page)` and
-`freeze(page)` (call `freeze` before `page.goto`). Compose the fixture into your own with
-`test.extend(fixtures())`.
+Pass `testInfo` in Playwright tests to keep project, retry and rerun metadata. In a standalone
+script, omit it and set `outDir` if you want a directory other than `visualtests`. The optional
+`visualtests` fixture passes the test metadata automatically. Compose it with your own test
+using `test.extend(fixtures())`.
+
+### Upgrading capture scripts
+
+Replace manual `stabilize(page)` and `restore(page)` calls with `screenshot(page, name, { testInfo })`
+in tests. In standalone scripts, pass `outDir`. Run setup and readiness assertions before capture.
+For direct Playwright screenshots, manage browser state with your own fixture. Replace
+`setupVisualtests` and `visualtestsFreeze` with an explicit `freeze(page, { time })` call when
+the test needs a fixed clock and seeded randomness.
+
+Remove the old network, layout and DOM quiet options. Remove `settleMs` and `settleTimeout`
+from Ladle story metadata and rebuild the bundle before capture or replay. Use the story's
+`waitFor` selector when it needs to signal that it has finished rendering.
 
 ### Diagnose a capture
 
-The fixture saves readiness and stability evidence beside the PNG. When a wait times out or
+Capture saves readiness and stability evidence beside the PNG. When a wait times out or
 motion falls outside an ignore region, the Playwright report includes the diagnostic record
-and the sampled, masked images. If your CI publishes reports, set Playwright’s
-`use: { visualtestsReportImages: false }` to keep warning frames out of those reports.
+and the sampled, masked images. Set `reportImages: false` on the capture call or
+`use: { visualtestsReportImages: false }` for the fixture to leave samples out of published reports.
 The diagnostic JSON and local PNG are still available. Ignore regions leave pixels
 visible. Use `mask` to cover sensitive elements before capture.
 Use the CLI's `diagnose` command on the PNG to inspect the same record offline, including the
-test identity. From the original checkout, the CLI prepares a rerun with isolated temporary output. A stable empty chart still
-needs the application's own readiness assertion.
+test identity. From the original checkout, the CLI prepares a rerun with isolated temporary output.
+A stable empty chart still needs the application's own readiness assertion.
+
+### Fix a noisy capture
+
+Run `diagnose` on the PNG and compare the two frames when the Playwright report has them.
+`geometry_changed` means the image dimensions or a mask or ignore boundary moved.
+`outside_ignore` means pixels changed visibly outside the recorded ignore regions.
+
+- For a view that renders in stages, assert the expected row, image or chart state before capture.
+  A loading screen can hold still in both frames.
+- For a timer-driven view, install the [Playwright clock](https://playwright.dev/docs/clock)
+  before navigation. If your test fixture configures the clock, have it pause timers or turn
+  off its clock setup before installing your own. Use `runFor` with the clock paused to reach
+  a known state, assert what the view shows and capture there. If a CSS transition still causes
+  motion, disable that transition in the test fixture.
+- When a remote response varies between runs, [route that request](https://playwright.dev/docs/mock)
+  to a fixture or use a versioned asset. Assert that it rendered and keep its pixels in the comparison.
+
+If moving content is outside the scope of the test, ignore its stable container. An ignore region
+that follows a moving element can itself trigger `geometry_changed`.
+
+The two-frame check covers one page load. Rerun from a fresh page with the same browser, viewport
+and inputs, then make a deliberate visual change and check that the comparison shows it.
+Run the full suite again before uploading after a filtered rerun.
 
 ### Sharded in CI
 
@@ -246,8 +262,6 @@ to `stories/`. Move the interrupted `.vt/` directory outside the output before r
 If the new suite was published but removing the backup failed, the CLI prints a cleanup warning.
 A complete capture still exits 0 and the SDK returns its screenshots and `cleanupWarning`.
 Keep the new `stories/` and move the remaining `.vt/` outside the output before uploading or retrying.
-If you roll back to a runner that predates `settleMs` and `settleTimeout`, remove those keys
-from story metadata before capturing again. Older runners reject unrecognized keys.
 
 Stories can set options under `meta.visualtests` (Ladle reads `meta` statically, so use literals):
 
