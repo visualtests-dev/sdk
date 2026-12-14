@@ -69,6 +69,19 @@ test("pricing page", async ({ page, visualtests }) => {
 Here the Pro plan row appears when pricing data has loaded. Use a Playwright assertion for the
 content your own test needs to see. A loading screen can look identical in two successive captures.
 
+To capture one component, pass its Playwright locator or selector as `target`.
+
+```ts
+await visualtests.screenshot("components/plan", { target: page.getByTestId("pro-plan") });
+```
+
+Playwright scrolls the element into view and captures its bounds. A missing target waits up to
+your Playwright timeout, and a target matching several elements raises a strictness error.
+Choose either `target` or `fullPage: true`. Mask and ignore rectangles are clipped to the crop.
+If their measured coordinates change during an element capture, the capture fails and asks you
+to wait for the layout to settle. A portal outside the element's bounds falls outside the image.
+An overlay covering the element appears as it does on screen.
+
 ```ts
 // playwright.config.ts: options for the fixture
 import { defineConfig } from "@playwright/test";
@@ -121,6 +134,18 @@ animated `.webp` or an APNG served as `.png`.
 Without the fixture: `screenshot(page, name, options)`, `stabilize(page)` / `restore(page)` and
 `freeze(page)` (call `freeze` before `page.goto`). Compose the fixture into your own with
 `test.extend(fixtures())`.
+
+### Diagnose a capture
+
+The fixture saves readiness and stability evidence beside the PNG. When a wait times out or
+motion falls outside an ignore region, the Playwright report includes the diagnostic record
+and the sampled, masked images. If your CI publishes reports, set Playwright’s
+`use: { visualtestsReportImages: false }` to keep warning frames out of those reports.
+The diagnostic JSON and local PNG are still available. Ignore regions leave pixels
+visible. Use `mask` to cover sensitive elements before capture.
+Use the CLI's `diagnose` command on the PNG to inspect the same record offline, including the
+test identity. From the original checkout, the CLI prepares a rerun with isolated temporary output. A stable empty chart still
+needs the application's own readiness assertion.
 
 ### Sharded in CI
 
