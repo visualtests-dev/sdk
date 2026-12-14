@@ -1858,7 +1858,8 @@ const endpoints = {
 			"pr_mismatch",
 			"ref_mismatch",
 			"credits_exhausted",
-			"organization_suspended"
+			"organization_suspended",
+			"too_many_pending_builds"
 		]
 	},
 	"builds.list": buildsList,
@@ -1902,7 +1903,8 @@ const endpoints = {
 			"shard_finalized",
 			"shard_inherited",
 			"too_many_screenshots",
-			"manifest_budget_exceeded"
+			"manifest_budget_exceeded",
+			"credits_exhausted"
 		]
 	},
 	"packs.upload": {
@@ -4746,6 +4748,10 @@ async function uploadCommand(dir, values, deps) {
 				build: buildInput
 			});
 		} catch (error) {
+			if (error instanceof ApiError && error.code === "credits_exhausted" && seen.build) {
+				const link = await lookupBuildLink(client, api, seen.build);
+				if (link) seen.reviewUrl = link;
+			}
 			if (!(error instanceof StillRunning)) throw error;
 			const link = await stillRunning(client, api, error.build, seen.reviewUrl, flags.timeoutMinutes, failOnChanges, deps);
 			return {
@@ -4765,8 +4771,10 @@ async function uploadCommand(dir, values, deps) {
 	} catch (error) {
 		const code = error instanceof ApiError ? error.code : null;
 		const hint = code === "shard_finalized" ? "; if several jobs upload the same suite (a matrix, say), use a distinct --suite per matrix job, or make them shards of one build with --shard and --shards" : "";
+		const lead = code === "credits_exhausted" && !seen.build ? "out of screenshots, so no build was started. " : "";
+		const link = code === "credits_exhausted" && seen.reviewUrl ? ` Review: ${seen.reviewUrl}` : "";
 		return {
-			...failed(`error: ${code === "credits_exhausted" ? "out of screenshots, so no build was started. " : ""}${error.message}${hint}`),
+			...failed(`error: ${lead}${error.message}${hint}${link}`),
 			...seen
 		};
 	}
@@ -4837,15 +4845,19 @@ function actionsNonce(env, runId, attempt, suite) {
 * the build's id. Returns that link, when there is one.
 */
 async function stillRunning(client, api, build, reviewUrl, minutes, failOnChanges, deps) {
-	let link = reviewUrl;
-	if (!link) try {
-		const { org, repo } = await client.call("session.get");
-		link = `${api.replace(/\/+$/, "")}/${org.slug}/${repo.slug}/builds/${build.id}`;
-	} catch {}
+	const link = reviewUrl ?? await lookupBuildLink(client, api, build);
 	const line = `Build #${build.number} is still ${build.status} after ${minutes} minute(s), and carries on without this job: ${link ?? `build ${build.id}`}`;
 	if (failOnChanges) deps.err(`${line}\nerror: its result isn't known yet, so --fail-on-changes can't pass it`);
 	else deps.out(line);
 	return link;
+}
+async function lookupBuildLink(client, api, build) {
+	try {
+		const { org, repo } = await client.call("session.get");
+		return `${api === "https://api.visualtests.dev" ? "https://app.visualtests.dev" : api.replace(/\/+$/, "")}/${org.slug}/${repo.slug}/builds/${build.id}`;
+	} catch {
+		return;
+	}
 }
 function summary(build) {
 	const { unchanged, changed, added, removed } = build.counts;
