@@ -30,8 +30,10 @@ HTTPS origin (HTTP works on loopback). Blank values fall back to the next settin
 upload and GitHub token requests retry up to seven times with jitter. A server's `Retry-After`
 takes precedence, up to 30 seconds per wait.
 
-If a build would remove at least 20 screenshots and more than 10% of its reference, the service
-fails it with `mass_removal` and keeps the reference. Check that the entire suite ran. A reviewer
+An empty first build always fails. An all-empty matrix passes against an already empty baseline.
+If it would remove even one screenshot, the service holds it for review by default. The service
+also holds partial runs that remove at least 20 screenshots and more
+than 10% of the reference. Both holds report `mass_removal`. Check that the entire suite ran. A reviewer
 can approve the changes, or you can upload a new build with `--allow-removals` on every shard.
 The suite setting `max_removed_ratio` changes the fraction.
 
@@ -120,8 +122,8 @@ Shards of one job join one build. `--shard` is counted from 0 and Playwright's `
 1, so a shard uploads with `--shard $((i - 1)) --shards n`. The last shard to upload waits for the
 result; the others say which shards the build still waits for. A re-run starts a new build;
 re-running only the failed jobs is fine, because shards whose jobs don't upload again are reused
-from the previous attempt's build a few minutes after the last one that does. Outside GitHub
-Actions, give every shard the
+from the previous attempt's build a few minutes after the last one that does. If you change
+`--allow-removals`, re-run all jobs. Outside GitHub Actions, give every shard the
 same `--nonce`; jobs of a matrix that upload the same suite without sharding it need a `--suite`
 each.
 
