@@ -1148,6 +1148,19 @@ const RenderSchema = z.object({
 		height: z.number().int().positive()
 	})
 });
+z.object({
+	images: z.array(RenderSchema).min(1).max(RENDER_LIMITS.imagesPerCall),
+	unavailable: z.array(z.object({
+		view: z.enum([
+			"base",
+			"head",
+			"mask"
+		]),
+		status: z.union([z.literal(404), z.literal(422)]),
+		code: z.enum(["image_not_found", "render_failed"]),
+		message: z.string()
+	})).max(RENDER_LIMITS.imagesPerCall)
+});
 /** `"x,y,w,h"`, four non-negative integers with a positive width and height. */
 function parseRect(raw) {
 	const parts = raw.split(",");
@@ -1588,7 +1601,7 @@ const annotations = {
 		"forbidden"
 	]
 };
-({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
+({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
 // ../shared/src/capture-report.ts
 const CAPTURE_ENVIRONMENT_KEYS = [
 	"browser",

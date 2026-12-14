@@ -1218,6 +1218,19 @@ const RenderSchema = z.object({
 		height: z.number().int().positive()
 	})
 });
+const RenderComparisonSchema = z.object({
+	images: z.array(RenderSchema).min(1).max(RENDER_LIMITS.imagesPerCall),
+	unavailable: z.array(z.object({
+		view: z.enum([
+			"base",
+			"head",
+			"mask"
+		]),
+		status: z.union([z.literal(404), z.literal(422)]),
+		code: z.enum(["image_not_found", "render_failed"]),
+		message: z.string()
+	})).max(RENDER_LIMITS.imagesPerCall)
+});
 /** `"x,y,w,h"`, four non-negative integers with a positive width and height. */
 function parseRect(raw) {
 	const parts = raw.split(",");
@@ -1904,6 +1917,26 @@ const endpoints = {
 	"repos.builds.review": inRepository(buildsReview, "repos.builds.review"),
 	"builds.render": buildsRender,
 	"repos.builds.render": inRepository(buildsRender, "repos.builds.render"),
+	"repos.builds.render-comparison": {
+		id: "repos.builds.render-comparison",
+		method: "GET",
+		path: "/v1/repos/{org}/{repo}/builds/{id}/render-comparison",
+		summary: "Render the available before, after and mask images of one screenshot. Missing layers are reported separately.",
+		access: "credential",
+		params: {
+			...repositoryParams,
+			id: buildId
+		},
+		query: { name: buildsRender.query.name },
+		response: RenderComparisonSchema,
+		status: [200],
+		errors: [
+			"results_not_ready",
+			"screenshot_not_found",
+			"image_not_found",
+			"render_failed"
+		]
+	},
 	"repos.session.get": inRepository(sessionGet, "repos.session.get"),
 	"repos.pulls.list": inRepository(pullsList, "repos.pulls.list"),
 	"repos.pulls.get": inRepository(pullsGet, "repos.pulls.get"),
