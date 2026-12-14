@@ -658,6 +658,8 @@ function referenceExplanation(suite, reason) {
 		case "ancestors_too_old": return `No reference for suite "${suite}". The matching ancestor builds were too old to use. Upload a fresh build of this suite on the base branch.`;
 	}
 }
+/** A caller-reported, versioned SDK identifier for diagnostics. */
+const SdkClientSchema = z.string().max(128).regex(/^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*@[0-9A-Za-z][0-9A-Za-z.+-]*$/);
 /** A build as the API returns it. */
 const BuildSchema = z.object({
 	id: z.string(),
@@ -669,6 +671,8 @@ const BuildSchema = z.object({
 	pr: z.number().int().positive().nullable(),
 	/** The pull request's head commit, where its check run is; null without `github` at create. */
 	head_sha: z.string().nullable(),
+	/** The SDK that created the build, when it identified itself. */
+	client: SdkClientSchema.optional(),
 	status: z.enum(BUILD_STATUSES),
 	/** Why a build failed, when it did. */
 	error: z.string().nullable(),
@@ -2442,6 +2446,246 @@ const LegacySidecarSchema = z.object({
 	version: z.literal(1),
 	screenshots: z.record(ScreenshotNameSchema, SidecarEntrySchema)
 });
+// package.json
+var name$1 = "@visualtests/client";
+var version$1 = "0.1.1";
+// src/retry.ts
+function backoff(attempt, retryAfter, random = Math.random, now = Date.now) {
+	const delay = retryAfterMs(retryAfter, now);
+	if (delay !== void 0) return Math.min(3e4, delay);
+	const ceiling = Math.min(500 * 2 ** (attempt - 1), 1e4);
+	return Math.round(ceiling * (1 + random()) / 2);
+}
+const RATE_LIMIT_WAIT_BUDGET_MS = TRAFFIC_LIMITS.period * 1e3;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Prepare each attempt before catching transport errors, so a credential refusal isn't retried. */
+async function retryFetch(fetch, url, init, options, networkError, prepare) {
+	const attempts = options.attempts ?? 7;
+	if (!Number.isSafeInteger(attempts) || attempts < 1) throw new RangeError("attempts must be a positive finite integer");
+	let rateLimitWaitLeft = RATE_LIMIT_WAIT_BUDGET_MS;
+	for (let attempt = 1;; attempt++) {
+		await prepare?.();
+		let delay;
+		try {
+			const response = await fetch(url, init);
+			if (response.ok) return {
+				response,
+				attempt,
+				text: await response.text()
+			};
+			const transient = response.status >= 500 || response.status === 429 || response.status === 408 && options.retryRequestTimeout !== false;
+			if (attempt >= attempts || !transient) return {
+				response,
+				attempt,
+				text: ""
+			};
+			const retryAfter = response.headers.get("retry-after");
+			if (response.status === 429) {
+				delay = retryAfterMs(retryAfter, options.now) ?? backoff(attempt, null, options.random, options.now);
+				if (delay > rateLimitWaitLeft) return {
+					response,
+					attempt,
+					text: ""
+				};
+				rateLimitWaitLeft -= delay;
+			}
+			response.body?.cancel().catch(() => void 0);
+			delay ??= backoff(attempt, retryAfter, options.random, options.now);
+		} catch (error) {
+			if (attempt >= attempts) throw networkError(error, attempt);
+		}
+		await (options.sleep ?? sleep)(delay ?? backoff(attempt, null, options.random, options.now));
+	}
+}
+// src/api.ts
+function sdkHeaders(name = name$1, version = version$1, runtime = "") {
+	return {
+		"user-agent": `${name.replace("@visualtests/", "visualtests-")}/${version}${runtime}`,
+		"x-visualtests-sdk": `${name}@${version}`
+	};
+}
+/**
+* The Access service token from `VISUALTESTS_ACCESS_CLIENT_ID` and `VISUALTESTS_ACCESS_CLIENT_SECRET`,
+* or undefined when neither is set. One without the other is a mistake worth stopping for: every
+* request would be turned away at the edge with nothing to say why.
+*/
+function accessFromEnv(env) {
+	const clientId = env.VISUALTESTS_ACCESS_CLIENT_ID || void 0;
+	const clientSecret = env.VISUALTESTS_ACCESS_CLIENT_SECRET || void 0;
+	if (clientId === void 0 && clientSecret === void 0) return void 0;
+	if (clientId === void 0 || clientSecret === void 0) throw new Error("set both VISUALTESTS_ACCESS_CLIENT_ID and VISUALTESTS_ACCESS_CLIENT_SECRET, or neither");
+	return {
+		clientId,
+		clientSecret
+	};
+}
+/** The request headers that carry an Access service token (none without one). */
+function accessHeaders(access) {
+	return access ? {
+		"cf-access-client-id": access.clientId,
+		"cf-access-client-secret": access.clientSecret
+	} : {};
+}
+/** An error response from the service, with its code and details. */
+var ApiError = class extends Error {
+	status;
+	code;
+	details;
+	requestId;
+	retryAfterSeconds;
+	rayId;
+	constructor(status, code, message, details, requestId, throttle) {
+		super(requestId ? `${message} (request ${requestId})` : message);
+		this.name = "ApiError";
+		this.status = status;
+		this.code = code;
+		this.details = details;
+		this.requestId = requestId;
+		this.retryAfterSeconds = throttle?.retryAfterSeconds;
+		this.rayId = throttle?.rayId;
+	}
+};
+/**
+* Retry reads and repeatable writes after transient failures. Builds use a nonce for retry
+* identity, packs are content addressed, and shard registration and finalization are idempotent.
+*/
+var ApiClient = class {
+	baseUrl;
+	token;
+	fetch;
+	retry;
+	access;
+	sdk;
+	constructor(options) {
+		this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+		this.token = options.token;
+		this.fetch = options.fetch ?? fetch;
+		this.retry = options;
+		this.access = options.access;
+		this.sdk = options.sdk ?? sdkHeaders();
+	}
+	/**
+	* Call any endpoint by its id in `@visualtests/shared`'s `endpoints`, typed by its definition:
+	* `client.call("builds.get", { params: { id } })`. The named methods below are shorthands.
+	*/
+	call(id, ...[input]) {
+		const endpoint = endpoints[id];
+		const { params, query, body, headers } = input ?? {};
+		const search = new URLSearchParams();
+		for (const [name, value] of Object.entries(query ?? {})) if (value !== void 0) search.set(name, String(value));
+		const path = endpointPath(endpoint, params) + (search.size ? `?${search}` : "");
+		if ("upload" in endpoint) return this.request(endpoint.method, path, {
+			body,
+			headers: {
+				...headers,
+				"content-type": endpoint.upload.contentType
+			}
+		});
+		const repeatable = endpoint.method === "GET" || endpoint.method === "PUT" || id === "shards.register" || id === "shards.finalize" || id === "builds.create" && body.nonce !== void 0;
+		return this.request(endpoint.method, path, "body" in endpoint ? { json: body } : {}, repeatable);
+	}
+	createBuild(body) {
+		return this.call("builds.create", { body });
+	}
+	register(buildId, shard, screenshots) {
+		return this.call("shards.register", {
+			params: {
+				id: buildId,
+				shard
+			},
+			body: { screenshots: [...screenshots] }
+		});
+	}
+	uploadPack(buildId, pack) {
+		return this.call("packs.upload", {
+			params: {
+				id: buildId,
+				sha256: pack.sha256
+			},
+			body: pack.body,
+			headers: { "x-pack-index": formatPackIndex(pack.lengths) }
+		});
+	}
+	finalize(buildId, shard) {
+		return this.call("shards.finalize", { params: {
+			id: buildId,
+			shard
+		} });
+	}
+	getBuild(buildId) {
+		return this.call("builds.get", { params: { id: buildId } });
+	}
+	results(buildId) {
+		return this.call("builds.results", { params: { id: buildId } });
+	}
+	/** One page of a build's screenshots, with decisions and signed image URLs (review scope). */
+	screenshots(buildId, query = {}) {
+		return this.call("builds.screenshots", {
+			params: { id: buildId },
+			query
+		});
+	}
+	/** Approve, reject or clear (null) decisions on a build's changes (review scope). */
+	review(buildId, decisions) {
+		return this.call("builds.review", {
+			params: { id: buildId },
+			body: { decisions: [...decisions] }
+		});
+	}
+	/** A pull request's latest build per suite and its review progress (review scope). */
+	pull(pr) {
+		return this.call("pulls.get", { params: { pr } });
+	}
+	async request(method, path, options, repeatable = true) {
+		const headers = {
+			...options.headers,
+			...accessHeaders(this.access),
+			...this.sdk
+		};
+		const token = this.token;
+		if (typeof token === "string" && token) headers.authorization = `Bearer ${token}`;
+		let body = options.body;
+		if (options.json !== void 0) {
+			headers["content-type"] = "application/json";
+			body = JSON.stringify(options.json);
+		}
+		const target = URL.parse(`${this.baseUrl}${path}`);
+		const origin = target?.origin ?? "the configured API";
+		const operation = `${method} ${path.split("?")[0]}`;
+		const { response, text } = await retryFetch(this.fetch, `${this.baseUrl}${path}`, {
+			method,
+			headers,
+			body,
+			redirect: "manual"
+		}, repeatable ? this.retry : { attempts: 1 }, (error, attempts) => {
+			const cause = error?.cause?.code;
+			const detail = typeof cause === "string" && /^[A-Z0-9_]+$/.test(cause) ? cause : "network error";
+			return new ApiError(0, "unreachable", `could not reach ${origin} (${operation}): ${detail} after ${attempts} attempt${attempts === 1 ? "" : "s"}. Check --api / VISUALTESTS_API includes https:// and is reachable from this runner.`);
+		}, typeof token === "function" ? async () => {
+			headers.authorization = `Bearer ${await token()}`;
+		} : void 0);
+		if (response.type === "opaqueredirect" || response.status >= 300 && response.status < 400) {
+			await response.body?.cancel();
+			const location = response.headers.get("location");
+			const destination = location && URL.parse(location, target?.href)?.origin;
+			throw new ApiError(response.status, "redirected", `${operation} was redirected${destination ? ` to ${destination}` : ""} instead of answered: check --api is the visualtests API, and, behind Cloudflare Access, set VISUALTESTS_ACCESS_CLIENT_ID and VISUALTESTS_ACCESS_CLIENT_SECRET`);
+		}
+		if (response.ok) try {
+			return JSON.parse(text);
+		} catch {
+			const type = response.headers.get("content-type") ?? "no content type";
+			throw new ApiError(response.status, "not_json", `${operation} answered ${response.status} with ${type}, not JSON: is ${origin} the visualtests API?`);
+		}
+		if (response.status === 429) {
+			const throttle = describeThrottle(response.headers, this.retry.now);
+			response.body?.cancel().catch(() => void 0);
+			throw new ApiError(429, throttle.code, throttle.message, void 0, throttle.requestId, throttle);
+		}
+		const requestId = response.headers.get("x-request-id") ?? void 0;
+		const error = await response.json().catch(() => null);
+		throw new ApiError(response.status, error?.error?.code ?? "http_error", error?.error?.message ?? `${operation} failed with ${response.status}`, error?.error?.details, requestId);
+	}
+};
 // ../fixtures/src/random.ts
 /**
 * Seeded randomness. Every fixture is a pure function of its seed string, so the same name
@@ -3490,234 +3734,6 @@ async function encode(spec) {
 		height: spec.height
 	};
 }
-// src/retry.ts
-function backoff(attempt, retryAfter, random = Math.random, now = Date.now) {
-	const delay = retryAfterMs(retryAfter, now);
-	if (delay !== void 0) return Math.min(3e4, delay);
-	const ceiling = Math.min(500 * 2 ** (attempt - 1), 1e4);
-	return Math.round(ceiling * (1 + random()) / 2);
-}
-const RATE_LIMIT_WAIT_BUDGET_MS = TRAFFIC_LIMITS.period * 1e3;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-/** Prepare each attempt before catching transport errors, so a credential refusal isn't retried. */
-async function retryFetch(fetch, url, init, options, networkError, prepare) {
-	const attempts = options.attempts ?? 7;
-	if (!Number.isSafeInteger(attempts) || attempts < 1) throw new RangeError("attempts must be a positive finite integer");
-	let rateLimitWaitLeft = RATE_LIMIT_WAIT_BUDGET_MS;
-	for (let attempt = 1;; attempt++) {
-		await prepare?.();
-		let delay;
-		try {
-			const response = await fetch(url, init);
-			if (response.ok) return {
-				response,
-				attempt,
-				text: await response.text()
-			};
-			const transient = response.status >= 500 || response.status === 429 || response.status === 408 && options.retryRequestTimeout !== false;
-			if (attempt >= attempts || !transient) return {
-				response,
-				attempt,
-				text: ""
-			};
-			const retryAfter = response.headers.get("retry-after");
-			if (response.status === 429) {
-				delay = retryAfterMs(retryAfter, options.now) ?? backoff(attempt, null, options.random, options.now);
-				if (delay > rateLimitWaitLeft) return {
-					response,
-					attempt,
-					text: ""
-				};
-				rateLimitWaitLeft -= delay;
-			}
-			response.body?.cancel().catch(() => void 0);
-			delay ??= backoff(attempt, retryAfter, options.random, options.now);
-		} catch (error) {
-			if (attempt >= attempts) throw networkError(error, attempt);
-		}
-		await (options.sleep ?? sleep)(delay ?? backoff(attempt, null, options.random, options.now));
-	}
-}
-// src/api.ts
-/**
-* The Access service token from `VISUALTESTS_ACCESS_CLIENT_ID` and `VISUALTESTS_ACCESS_CLIENT_SECRET`,
-* or undefined when neither is set. One without the other is a mistake worth stopping for: every
-* request would be turned away at the edge with nothing to say why.
-*/
-function accessFromEnv(env) {
-	const clientId = env.VISUALTESTS_ACCESS_CLIENT_ID || void 0;
-	const clientSecret = env.VISUALTESTS_ACCESS_CLIENT_SECRET || void 0;
-	if (clientId === void 0 && clientSecret === void 0) return void 0;
-	if (clientId === void 0 || clientSecret === void 0) throw new Error("set both VISUALTESTS_ACCESS_CLIENT_ID and VISUALTESTS_ACCESS_CLIENT_SECRET, or neither");
-	return {
-		clientId,
-		clientSecret
-	};
-}
-/** The request headers that carry an Access service token (none without one). */
-function accessHeaders(access) {
-	return access ? {
-		"cf-access-client-id": access.clientId,
-		"cf-access-client-secret": access.clientSecret
-	} : {};
-}
-/** An error response from the service, with its code and details. */
-var ApiError = class extends Error {
-	status;
-	code;
-	details;
-	requestId;
-	retryAfterSeconds;
-	rayId;
-	constructor(status, code, message, details, requestId, throttle) {
-		super(requestId ? `${message} (request ${requestId})` : message);
-		this.name = "ApiError";
-		this.status = status;
-		this.code = code;
-		this.details = details;
-		this.requestId = requestId;
-		this.retryAfterSeconds = throttle?.retryAfterSeconds;
-		this.rayId = throttle?.rayId;
-	}
-};
-/**
-* Retry reads and repeatable writes after transient failures. Builds use a nonce for retry
-* identity, packs are content addressed, and shard registration and finalization are idempotent.
-*/
-var ApiClient = class {
-	baseUrl;
-	token;
-	fetch;
-	retry;
-	access;
-	constructor(options) {
-		this.baseUrl = options.baseUrl.replace(/\/+$/, "");
-		this.token = options.token;
-		this.fetch = options.fetch ?? fetch;
-		this.retry = options;
-		this.access = options.access;
-	}
-	/**
-	* Call any endpoint by its id in `@visualtests/shared`'s `endpoints`, typed by its definition:
-	* `client.call("builds.get", { params: { id } })`. The named methods below are shorthands.
-	*/
-	call(id, ...[input]) {
-		const endpoint = endpoints[id];
-		const { params, query, body, headers } = input ?? {};
-		const search = new URLSearchParams();
-		for (const [name, value] of Object.entries(query ?? {})) if (value !== void 0) search.set(name, String(value));
-		const path = endpointPath(endpoint, params) + (search.size ? `?${search}` : "");
-		if ("upload" in endpoint) return this.request(endpoint.method, path, {
-			body,
-			headers: {
-				...headers,
-				"content-type": endpoint.upload.contentType
-			}
-		});
-		const repeatable = endpoint.method === "GET" || endpoint.method === "PUT" || id === "shards.register" || id === "shards.finalize" || id === "builds.create" && body.nonce !== void 0;
-		return this.request(endpoint.method, path, "body" in endpoint ? { json: body } : {}, repeatable);
-	}
-	createBuild(body) {
-		return this.call("builds.create", { body });
-	}
-	register(buildId, shard, screenshots) {
-		return this.call("shards.register", {
-			params: {
-				id: buildId,
-				shard
-			},
-			body: { screenshots: [...screenshots] }
-		});
-	}
-	uploadPack(buildId, pack) {
-		return this.call("packs.upload", {
-			params: {
-				id: buildId,
-				sha256: pack.sha256
-			},
-			body: pack.body,
-			headers: { "x-pack-index": formatPackIndex(pack.lengths) }
-		});
-	}
-	finalize(buildId, shard) {
-		return this.call("shards.finalize", { params: {
-			id: buildId,
-			shard
-		} });
-	}
-	getBuild(buildId) {
-		return this.call("builds.get", { params: { id: buildId } });
-	}
-	results(buildId) {
-		return this.call("builds.results", { params: { id: buildId } });
-	}
-	/** One page of a build's screenshots, with decisions and signed image URLs (review scope). */
-	screenshots(buildId, query = {}) {
-		return this.call("builds.screenshots", {
-			params: { id: buildId },
-			query
-		});
-	}
-	/** Approve, reject or clear (null) decisions on a build's changes (review scope). */
-	review(buildId, decisions) {
-		return this.call("builds.review", {
-			params: { id: buildId },
-			body: { decisions: [...decisions] }
-		});
-	}
-	/** A pull request's latest build per suite and its review progress (review scope). */
-	pull(pr) {
-		return this.call("pulls.get", { params: { pr } });
-	}
-	async request(method, path, options, repeatable = true) {
-		const headers = {
-			...options.headers,
-			...accessHeaders(this.access)
-		};
-		const token = this.token;
-		if (typeof token === "string" && token) headers.authorization = `Bearer ${token}`;
-		let body = options.body;
-		if (options.json !== void 0) {
-			headers["content-type"] = "application/json";
-			body = JSON.stringify(options.json);
-		}
-		const target = URL.parse(`${this.baseUrl}${path}`);
-		const origin = target?.origin ?? "the configured API";
-		const operation = `${method} ${path.split("?")[0]}`;
-		const { response, text } = await retryFetch(this.fetch, `${this.baseUrl}${path}`, {
-			method,
-			headers,
-			body,
-			redirect: "manual"
-		}, repeatable ? this.retry : { attempts: 1 }, (error, attempts) => {
-			const cause = error?.cause?.code;
-			const detail = typeof cause === "string" && /^[A-Z0-9_]+$/.test(cause) ? cause : "network error";
-			return new ApiError(0, "unreachable", `could not reach ${origin} (${operation}): ${detail} after ${attempts} attempt${attempts === 1 ? "" : "s"}. Check --api / VISUALTESTS_API includes https:// and is reachable from this runner.`);
-		}, typeof token === "function" ? async () => {
-			headers.authorization = `Bearer ${await token()}`;
-		} : void 0);
-		if (response.type === "opaqueredirect" || response.status >= 300 && response.status < 400) {
-			await response.body?.cancel();
-			const location = response.headers.get("location");
-			const destination = location && URL.parse(location, target?.href)?.origin;
-			throw new ApiError(response.status, "redirected", `${operation} was redirected${destination ? ` to ${destination}` : ""} instead of answered: check --api is the visualtests API, and, behind Cloudflare Access, set VISUALTESTS_ACCESS_CLIENT_ID and VISUALTESTS_ACCESS_CLIENT_SECRET`);
-		}
-		if (response.ok) try {
-			return JSON.parse(text);
-		} catch {
-			const type = response.headers.get("content-type") ?? "no content type";
-			throw new ApiError(response.status, "not_json", `${operation} answered ${response.status} with ${type}, not JSON: is ${origin} the visualtests API?`);
-		}
-		if (response.status === 429) {
-			const throttle = describeThrottle(response.headers, this.retry.now);
-			response.body?.cancel().catch(() => void 0);
-			throw new ApiError(429, throttle.code, throttle.message, void 0, throttle.requestId, throttle);
-		}
-		const requestId = response.headers.get("x-request-id") ?? void 0;
-		const error = await response.json().catch(() => null);
-		throw new ApiError(response.status, error?.error?.code ?? "http_error", error?.error?.message ?? `${operation} failed with ${response.status}`, error?.error?.details, requestId);
-	}
-};
 // src/files.ts
 /**
 * The screenshots in a directory.
@@ -4403,21 +4419,21 @@ async function seedDataset(options) {
 	};
 }
 async function seedRepository(fixture, options) {
-	const created = await new ApiClient({
+	const optionsForClient = {
 		baseUrl: options.api,
 		fetch: options.fetch,
-		sleep: options.sleep
-	}).call("dev.repositories.create", { body: {
+		sleep: options.sleep,
+		sdk: options.sdk
+	};
+	const created = await new ApiClient(optionsForClient).call("dev.repositories.create", { body: {
 		org: fixture.org,
 		repo: fixture.repo,
 		installation: fixture.installation,
 		credits: fixture.credits
 	} });
 	const client = new ApiClient({
-		baseUrl: options.api,
-		token: created.token,
-		fetch: options.fetch,
-		sleep: options.sleep
+		...optionsForClient,
+		token: created.token
 	});
 	const done = /* @__PURE__ */ new Map();
 	for (const build of fixture.builds) {
@@ -4704,7 +4720,8 @@ async function uploadCommand(dir, values, deps) {
 			token,
 			fetch: deps.fetch,
 			sleep: deps.sleep,
-			access
+			access,
+			sdk: deps.sdk
 		});
 		const failOnChanges = values["fail-on-changes"] === true;
 		let build;
@@ -5029,7 +5046,8 @@ async function runCli(argv, deps) {
 		token,
 		fetch: deps.fetch,
 		sleep: deps.sleep,
-		access
+		access,
+		sdk: deps.sdk
 	});
 	try {
 		return await demo(client, deps);
@@ -5219,6 +5237,7 @@ async function devCommand(subcommand, target, api, values, deps) {
 			}),
 			shots: new ShotFactory(),
 			fetch: deps.fetch,
+			sdk: deps.sdk,
 			sleep: deps.sleep,
 			log: values.json ? void 0 : deps.out
 		});
@@ -5234,7 +5253,8 @@ async function githubLog(api, json, deps) {
 	const log = await new ApiClient({
 		baseUrl: api,
 		fetch: deps.fetch,
-		sleep: deps.sleep
+		sleep: deps.sleep,
+		sdk: deps.sdk
 	}).call("dev.github.log");
 	deps.out(json ? JSON.stringify(log, null, 2) : formatGitHubLog(log, api, deps.color === true));
 	return 0;
@@ -5271,6 +5291,7 @@ async function webhook(api, target, values, deps) {
 	const response = await deps.fetch(`${api.replace(/\/+$/, "")}/v1/github/webhooks`, {
 		method: "POST",
 		headers: {
+			...deps.sdk,
 			"content-type": "application/json",
 			"x-github-event": event,
 			"x-github-delivery": delivery,
@@ -5284,9 +5305,11 @@ async function webhook(api, target, values, deps) {
 }
 // src/main.ts
 const exec = promisify(execFile);
+const { name, version } = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
 process.exitCode = await runCli(process.argv.slice(2), {
 	env: process.env,
 	fetch,
+	sdk: sdkHeaders(name, version, ` (node ${process.versions.node}; ${process.platform})`),
 	run: async (command, args) => (await exec(command, [...args])).stdout.trim(),
 	out: (line) => console.log(line),
 	err: (line) => console.error(line),
