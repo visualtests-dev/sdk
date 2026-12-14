@@ -23,7 +23,8 @@ Every screenshot is:
   (`networkIdleTimeout`).
   Fonts and images get up to 10 s (`assetTimeout`, lazy images temporarily made eager).
   Video and animated images get a separate `assetTimeout` of up to 10 s by default.
-  `mediaSettled` reports whether videos were ready. A slow image can still put `media`
+  `mediaSettled` reports whether videos were ready and the locator kept the same bounds
+  from image inspection through capture. A slow image can still put `media`
   in `timedOut` after the videos are ready. The layout check waits for two consecutive equal page sizes.
   Temporary capture-only changes are restored in `finally`, even if capture fails. For delayed
   JavaScript-driven animations (such as charts), prefer an explicit Playwright readiness assertion

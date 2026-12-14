@@ -2,7 +2,7 @@ import { dirname, extname, join, normalize, resolve, sep } from "node:path";
 import { chromium } from "@playwright/test";
 import { z } from "zod";
 import { arch, platform, release } from "node:os";
-import { inflateSync } from "node:zlib";
+import { decode } from "@jimp/pngjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -112,24 +112,6 @@ z.object({
 });
 z.object({ pack: z.string().min(1).max(100) });
 z.object({ url: z.url() });
-z.object({
-	credits: z.number().int().positive().max(1e8),
-	/** Why, for the ledger: a partner, a pilot, a goodwill credit. */
-	reason: z.string().trim().min(3).max(500),
-	/**
-	* When the grant's credits expire: this many months from now (12 unless said, as a purchase's
-	* do), or `"never"`, which has to be asked for.
-	*/
-	expires_after_months: z.union([z.number().int().min(1).max(120), z.literal("never")]).default(12)
-});
-z.object({
-	org: z.object({
-		id: z.string(),
-		slug: z.string()
-	}),
-	entry: CreditEntrySchema,
-	balance: z.number().int()
-});
 z.object({
 	id: z.string().min(1),
 	type: z.string().min(1),
@@ -323,7 +305,15 @@ const ScreenshotEntrySchema = z.object({
 */
 const GitHubContextSchema = z.object({
 	head_sha: CommitShaSchema,
-	pr: z.number().int().positive()
+	pr: z.number().int().positive(),
+	/** The pull request's title (`pull_request.title` in the event), shown in the review UI's lists. */
+	title: z.string().trim().min(1).max(256).optional(),
+	/**
+	* When GitHub last updated the pull request as the event saw it (`pull_request.updated_at`, ms):
+	* the newest title wins, whether it came with an upload or the `pull_request` webhook. Without it,
+	* the title is kept only while none is recorded.
+	*/
+	title_at: z.number().int().nonnegative().optional()
 });
 z.object({
 	suite: SuiteSchema,
@@ -653,6 +643,26 @@ const ScreenshotViewSchema = DecisionViewSchema.extend({
 	size_changed: z.boolean().optional(),
 	error: z.string().optional()
 });
+const summaryImage = ImageViewSchema.omit({ url: true }).nullable();
+const ScreenshotSummarySchema = ScreenshotViewSchema.pick({
+	name: true,
+	status: true,
+	decision: true,
+	fingerprint: true,
+	error: true,
+	changed_pixels: true,
+	changed_ratio: true,
+	size_changed: true
+}).extend({
+	head: summaryImage,
+	base: summaryImage,
+	regions: z.array(RegionSchema).max(5).optional(),
+	region_count: z.number().int().nonnegative().optional()
+});
+z.object({
+	build: BuildSchema,
+	entries: z.array(ScreenshotSummarySchema).max(2 * LIMITS.screenshotsPerBuild)
+});
 const ScreenshotPageSchema = z.object({
 	build: BuildSchema,
 	/** False until the build has results; poll the build and ask again. */
@@ -729,6 +739,22 @@ const UsageTotalsSchema = z.object({
 /** A UTC calendar day, `YYYY-MM-DD`. */
 const DaySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const UsageDaySchema = UsageTotalsSchema.extend({ day: DaySchema });
+/** A repository of the organization, as organization-wide reads name it. */
+const OrgRepoRefSchema = z.object({
+	id: z.string(),
+	slug: z.string(),
+	full_name: z.string()
+});
+/** A build, as the overview names it: where it ran and when. */
+const OrgBuildRefSchema = z.object({
+	repo: OrgRepoRefSchema,
+	id: z.string(),
+	suite: z.string(),
+	/** Its pull request; null for a branch build. */
+	pr: z.number().int().positive().nullable(),
+	branch: z.string(),
+	created_at: z.number().int()
+});
 z.object({
 	org: z.object({
 		id: z.string(),
@@ -736,8 +762,14 @@ z.object({
 		name: z.string()
 	}),
 	repositories: z.number().int().nonnegative(),
-	/** This UTC calendar month so far; `start` is its first day. */
-	month: UsageTotalsSchema.extend({ start: DaySchema }),
+	/**
+	* This UTC calendar month so far; `start` is its first day. `repositories`: how many of the
+	* organization's repositories built this month.
+	*/
+	month: UsageTotalsSchema.extend({
+		start: DaySchema,
+		repositories: z.number().int().nonnegative()
+	}),
 	all_time: UsageTotalsSchema,
 	/** This month's screenshots against the free monthly allowance. */
 	free: z.object({
@@ -751,16 +783,19 @@ z.object({
 	/** Slugs of repositories whose pull requests couldn't be read just now: not in `pulls_awaiting_review`. */
 	unavailable_repositories: z.array(z.string()),
 	/** The last `USAGE_SERIES_DAYS` UTC days, oldest first, today last; days without builds are zeros. */
-	daily: z.array(UsageDaySchema)
+	daily: z.array(UsageDaySchema),
+	/**
+	* The organization's newest build among the repositories that answered, of any branch or pull
+	* request; null before the first.
+	*/
+	last_build: OrgBuildRefSchema.nullable()
 });
 /** One pull request in the organization's inbox. */
 const OrgPullSchema = z.object({
-	repo: z.object({
-		id: z.string(),
-		slug: z.string(),
-		full_name: z.string()
-	}),
+	repo: OrgRepoRefSchema,
 	pr: z.number().int().positive(),
+	/** Its title on GitHub, when an upload or a webhook has said it; null until then. */
+	title: z.string().nullable(),
 	branch: z.string(),
 	commit: z.string(),
 	/** When its latest build was created. */
@@ -773,7 +808,14 @@ const OrgPullSchema = z.object({
 		number: z.number().int().positive(),
 		status: z.enum(BUILD_STATUSES)
 	})),
-	progress: ReviewProgressSchema
+	progress: ReviewProgressSchema,
+	/** Screenshots in its suites' latest builds, unchanged ones included. */
+	screenshots: z.number().int().nonnegative(),
+	/**
+	* When it was accepted: its latest builds are all accepted or passed, with at least one accepted,
+	* and this is when the last of them got there. Null otherwise.
+	*/
+	accepted_at: z.number().int().nullable()
 });
 z.object({
 	pulls: z.array(OrgPullSchema),
@@ -1122,27 +1164,6 @@ z.object({
 		last_build_day: z.string().nullable()
 	}))
 });
-z.object({
-	billing: BillingKindSchema,
-	/** The WorkOS organization holding this organization's SSO connections; null unlinks it. */
-	workos_org_id: z.string().regex(/^org_[0-9A-Za-z]{1,64}$/).nullable().optional()
-});
-z.object({
-	id: z.string(),
-	slug: z.string(),
-	billing: BillingKindSchema,
-	workos_org_id: z.string().nullable()
-});
-z.object({ 
-/** True approves the organization for early access; false withdraws it. */
-approved: z.boolean() });
-z.object({
-	id: z.string(),
-	slug: z.string(),
-	approved: z.boolean(),
-	/** When it was first approved (ISO 8601); null when it isn't. */
-	approved_at: z.string().nullable()
-});
 /** `/v1/repos/{org}/{repo}`: a repository a credential can't use is answered as if it didn't exist. */
 const SlugSchema = z.string().regex(/^[\w.-]{1,100}$/);
 const repositoryParams = {
@@ -1204,6 +1225,13 @@ z.object({
 	/** The only place the token's secret ever appears. */
 	token: z.string()
 });
+z.object({ days: z.array(UsageDaySchema.refine((row) => {
+	const at = Date.parse(`${row.day}T00:00:00Z`);
+	return !Number.isNaN(at) && new Date(at).toISOString().slice(0, 10) === row.day;
+}, {
+	message: "not a calendar day",
+	path: ["day"]
+})).max(60).refine((days) => new Set(days.map((row) => row.day)).size === days.length, "days must be unique") });
 z.object({
 	repositories: z.number().int().nonnegative(),
 	objects: z.number().int().nonnegative()
@@ -1428,7 +1456,7 @@ const suitesSettingsPut = {
 	status: [200],
 	errors: []
 };
-z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.string().regex(/^(\d{1,15}):([\w-]{1,64}):([1-9]\d{0,9})$/).optional(), lenientInteger("Pull requests per page, 1 to 50 (default 20).", (n) => n >= 1 && n <= 50);
+z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.string().regex(/^(\d{1,15}):([\w-]{1,64}):([1-9]\d{0,9})$/).optional(), lenientInteger("Pull requests per page, 1 to 50 (default 20).", (n) => n >= 1 && n <= 50);
 /** The same endpoint under `/v1/repos/{org}/{repo}`, which a person's session can call. */
 function inRepository(endpoint, id) {
 	return {
@@ -1464,17 +1492,7 @@ const annotations = {
 		"forbidden"
 	]
 };
-({ ...annotations }), { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put");
-// ../shared/src/bytes.ts
-function concat(parts) {
-	const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
-	let offset = 0;
-	for (const part of parts) {
-		out.set(part, offset);
-		offset += part.length;
-	}
-	return out;
-}
+({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
 // ../shared/src/capture-report.ts
 const CAPTURE_ENVIRONMENT_KEYS = [
 	"browser",
@@ -1616,107 +1634,26 @@ z.object({
 	screenshots: z.record(ScreenshotNameSchema, SidecarEntrySchema)
 });
 // src/png.ts
-const CHANNELS = {
-	0: 1,
-	2: 3,
-	4: 2,
-	6: 4
-};
-/**
-* Decode an 8-bit non-interlaced PNG (grayscale, RGB, grayscale+alpha, or RGBA) to RGBA pixels.
-* Returns `null` for malformed or unsupported PNGs so callers can fail safe.
-*/
+/** Restrict @jimp/pngjs to the bounded, non-interlaced 8-bit formats used for screenshots.
+* Its synchronous decoder caps inflation at the scanline size for non-interlaced images. */
 function decodePng(bytes) {
+	if (bytes.length > LIMITS.maxPngBytes) return null;
 	const header = readPngHeader(bytes);
-	if (!header.ok) return null;
-	const { width, height, bitDepth, colorType } = header.header;
-	const bpp = CHANNELS[colorType];
-	if (bitDepth !== 8 || bpp === void 0) return null;
-	const idat = [];
-	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-	let offset = 8;
-	while (offset + 12 <= bytes.byteLength) {
-		const length = view.getUint32(offset);
-		const end = offset + 12 + length;
-		if (end > bytes.byteLength) return null;
-		const type = view.getUint32(offset + 4);
-		if (type === 0x49444154) idat.push(bytes.subarray(offset + 8, offset + 8 + length));
-		offset = end;
-		if (type === 0x49454e44) break;
-	}
-	const stride = width * bpp;
-	const scanlineBytes = height * (stride + 1);
-	let raw;
+	if (!header.ok || header.header.bitDepth !== 8 || ![
+		0,
+		2,
+		4,
+		6
+	].includes(header.header.colorType)) return null;
 	try {
-		raw = inflateSync(concat(idat), { maxOutputLength: scanlineBytes });
+		const { width, height, data } = decode(bytes);
+		return {
+			width,
+			height,
+			rgba: data
+		};
 	} catch {
 		return null;
-	}
-	if (raw.byteLength !== scanlineBytes) return null;
-	const rgba = new Uint8Array(width * height * 4);
-	let prev = new Uint8Array(stride);
-	let curr = new Uint8Array(stride);
-	for (let y = 0; y < height; y++) {
-		const rowOffset = y * (stride + 1);
-		const filter = raw[rowOffset];
-		if (filter > 4) return null;
-		for (let i = 0; i < stride; i++) {
-			const x = raw[rowOffset + 1 + i];
-			const a = i >= bpp ? curr[i - bpp] : 0;
-			const b = prev[i];
-			const c = i >= bpp ? prev[i - bpp] : 0;
-			curr[i] = x + unfilter(filter, a, b, c) & 255;
-		}
-		writeRgbaRow(curr, rgba, y * width * 4, width, colorType);
-		const swap = prev;
-		prev = curr;
-		curr = swap;
-	}
-	return {
-		width,
-		height,
-		rgba
-	};
-}
-function unfilter(filter, a, b, c) {
-	if (filter === 0) return 0;
-	if (filter === 1) return a;
-	if (filter === 2) return b;
-	if (filter === 3) return a + b >>> 1;
-	const p = a + b - c;
-	const pa = Math.abs(p - a);
-	const pb = Math.abs(p - b);
-	const pc = Math.abs(p - c);
-	if (pa <= pb && pa <= pc) return a;
-	return pb <= pc ? b : c;
-}
-function writeRgbaRow(src, dst, offset, width, colorType) {
-	if (colorType === 6) {
-		dst.set(src, offset);
-		return;
-	}
-	for (let x = 0; x < width; x++) {
-		const out = offset + x * 4;
-		if (colorType === 2) {
-			const i = x * 3;
-			dst[out] = src[i];
-			dst[out + 1] = src[i + 1];
-			dst[out + 2] = src[i + 2];
-			dst[out + 3] = 255;
-		} else if (colorType === 0) {
-			const v = src[x];
-			dst[out] = v;
-			dst[out + 1] = v;
-			dst[out + 2] = v;
-			dst[out + 3] = 255;
-		} else {
-			const i = x * 2;
-			const v = src[i];
-			dst[out] = v;
-			dst[out + 1] = v;
-			dst[out + 2] = v;
-			dst[out + 3] = src[i + 1];
-		}
 	}
 }
 function sameBytes(a, b) {
@@ -2432,8 +2369,16 @@ const FREEZE_ANIMATED_IMAGES = `(async () => {
 	};
 	const report = (src, frozen) => state.animated.set(src + "|" + frozen, { src, frozen });
 
+	// The root paints the whole canvas. With a transparent root the body can paint it instead.
+	const root = getComputedStyle(document.documentElement);
+	const canvas = root.backgroundImage === "none" && root.backgroundColor === "rgba(0, 0, 0, 0)"
+		? document.body : document.documentElement;
 	const tasks = [];
 	for (const el of elements) {
+		// Include backgrounds on ancestors and overlapping siblings as well as descendants.
+		if (crop && el !== canvas && !Array.from(el.getClientRects()).some(r =>
+			r.right > crop.x && r.left < crop.x + crop.width &&
+			r.bottom > crop.y && r.top < crop.y + crop.height)) continue;
 		if (el.tagName === "IMG" && el.complete && el.naturalWidth > 0 && el.currentSrc && !state.images.has(el)) {
 			tasks.push((async () => {
 				const current = el.currentSrc;
@@ -2525,10 +2470,11 @@ const PREPARE_VIDEO = `(async () => {
 	const state = window.__visualtestsCapture;
 	return ${WAIT_FOR_MEDIA};
 })()`;
-function prepareImages(requests, bytes) {
+function prepareImages(requests, bytes, crop) {
 	return `(async () => {
 		${WALK_ROOTS}
 		const state = window.__visualtestsCapture;
+		const crop = ${JSON.stringify(crop)};
 		let requestsLeft = ${requests};
 		let bytesLeft = ${bytes};
 		return ${FREEZE_ANIMATED_IMAGES};
@@ -2734,18 +2680,21 @@ const CLEANUP_MS = 250;
 * capture catches what they missed. Call `restore(page)` afterwards (`screenshot` does in `finally`)
 * to remove temporary styles and resume paused media/timelines.
 */
-async function stabilize(page, options = {}) {
+function stabilize(page, options = {}) {
+	return stabilizeCapture(page, options);
+}
+async function stabilizeCapture(page, options, crop) {
 	if (active.has(page)) throw new Error("This page already has an active capture. Finish it or restore the page first.");
 	const id = randomUUID();
 	active.set(page, id);
 	try {
-		return await prepare(page, id, options);
+		return await prepare(page, id, options, crop);
 	} catch (error) {
 		await restore(page);
 		throw error;
 	}
 }
-async function prepare(page, id, options) {
+async function prepare(page, id, options, readCrop) {
 	const failedFrames = /* @__PURE__ */ new Set();
 	const settings = {
 		networkIdleTimeout: options.networkIdleTimeout ?? 5e3,
@@ -2783,8 +2732,21 @@ async function prepare(page, id, options) {
 	const deadline = performance.now() + assetTimeout;
 	const video = await withinValue(runOnFrames(page, failedFrames, (frame) => frame.evaluate(forCapture(id, PREPARE_VIDEO)), frames), assetTimeout);
 	const mediaSettled = video?.every(Boolean) ?? false;
-	const images = prepareImages(Math.floor(64 / frames.length), Math.floor(33554432 / frames.length));
-	const mediaReports = video && await withinValue(runOnFrames(page, failedFrames, (frame) => frame.evaluate(forCapture(id, images)), frames), Math.max(0, deadline - performance.now()));
+	const crop = await readCrop?.();
+	const inspect = async (frame) => {
+		if (crop && frame !== page.mainFrame()) {
+			const element = await frame.frameElement();
+			try {
+				const box = await element.boundingBox();
+				if (!box || box.x >= crop.x + crop.width || box.y >= crop.y + crop.height || box.x + box.width <= crop.x || box.y + box.height <= crop.y) return [];
+			} finally {
+				await element.dispose();
+			}
+		}
+		const images = prepareImages(Math.floor(64 / frames.length), Math.floor(33554432 / frames.length), frame === page.mainFrame() ? crop : void 0);
+		return frame.evaluate(forCapture(id, images));
+	};
+	const mediaReports = video && await withinValue(runOnFrames(page, failedFrames, inspect, frames), Math.max(0, deadline - performance.now()));
 	const reports = mediaReports ?? await stop("(() => {\n	const state = window.__visualtestsCapture;\n	state.media.abort();\n	return Array.from(state.animated.values());\n})()");
 	const animatedByKey = /* @__PURE__ */ new Map();
 	for (const list of reports) {
@@ -2960,7 +2922,11 @@ async function captureScreenshot(page, name, options, report) {
 	const outDir = options.outDir ?? "visualtests";
 	const fullPage = options.fullPage ?? false;
 	const surface = captureSurface(page, name, fullPage, options.target);
-	const stabilized = await stabilize(page, options);
+	let inspected;
+	const stabilized = await stabilizeCapture(page, options, async () => {
+		inspected = await surface.bounds("images", false);
+		return inspected;
+	});
 	let saved;
 	let first;
 	let motion;
@@ -2969,7 +2935,14 @@ async function captureScreenshot(page, name, options, report) {
 		const ignored = (options.ignore ?? []).map((target) => locate(page, target));
 		const hasRegions = mask.length + ignored.length > 0;
 		const measure = async (beforeScreenshot) => {
-			const crop = await surface.bounds(beforeScreenshot, hasRegions);
+			const crop = await surface.bounds(beforeScreenshot ? "before" : "after", hasRegions);
+			const prepared = inspected;
+			if (prepared && (!crop || [
+				"x",
+				"y",
+				"width",
+				"height"
+			].some((key) => crop[key] !== prepared[key]))) stabilized.mediaSettled = false;
 			const masks = await boxesOf(mask);
 			const boxes = await boxesOf(ignored);
 			const [, , iw, ih, dpr, scrollX, scrollY] = await geometry(page);
@@ -3137,11 +3110,11 @@ function captureSurface(page, name, fullPage, selector) {
 	if (target && target.page() !== page) throw new Error(`${name}: capture target belongs to another page`);
 	return {
 		kind: target ? "locator" : fullPage ? "full_page" : "viewport",
-		async bounds(beforeScreenshot, hasRegions) {
+		async bounds(phase, hasRegions) {
 			if (!target) return void 0;
-			if (beforeScreenshot) await target.scrollIntoViewIfNeeded();
-			const required = beforeScreenshot || hasRegions;
-			const box = required ? await target.boundingBox() : await observedBox(target);
+			if (phase !== "after") await target.scrollIntoViewIfNeeded();
+			const required = phase !== "after" || hasRegions;
+			const box = phase === "before" || hasRegions ? await target.boundingBox() : await observedBox(target);
 			if (!box && required) throw new Error(`${name}: capture target is no longer visible`);
 			return box ?? void 0;
 		},
@@ -3159,7 +3132,7 @@ function captureSurface(page, name, fullPage, selector) {
 		}
 	};
 }
-/** The shutter already succeeded. Read the current match without waiting for a vanished locator to reappear. */
+/** Read the current match without waiting for a vanished locator to reappear. */
 async function observedBox(locator) {
 	const elements = await locator.elementHandles();
 	try {
