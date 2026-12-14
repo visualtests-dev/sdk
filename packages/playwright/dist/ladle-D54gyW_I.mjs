@@ -110,7 +110,7 @@ z.object({
 	entries: z.array(CreditEntrySchema)
 });
 z.object({ pack: z.string().min(1).max(100) });
-z.object({ url: z.string().url() });
+z.object({ url: z.url() });
 z.object({
 	credits: z.number().int().positive().max(1e8),
 	/** Why, for the ledger: a partner, a pilot, a goodwill credit. */
@@ -874,7 +874,7 @@ z.object({
 	* The page the build is reviewed on: its pull request's, or the build's own. Optional because
 	* services from before it was added don't send it.
 	*/
-	review_url: z.string().url().optional()
+	review_url: z.url().optional()
 });
 z.object({ signed_out: z.literal(true) });
 const RoleSchema = z.enum([
@@ -1687,18 +1687,8 @@ const TYPES = {
 */
 async function serveStatic(dir) {
 	const root = resolve(dir);
-	const server = createServer(async (request, response) => {
-		try {
-			const pathname = decodeURIComponent(new URL(request.url, "http://localhost").pathname);
-			const path = normalize(join(root, pathname.endsWith("/") ? `${pathname}index.html` : pathname));
-			if (!path.startsWith(root + sep)) throw new Error("outside the build");
-			const body = await readFile(path);
-			response.writeHead(200, { "content-type": TYPES[extname(path)] ?? "application/octet-stream" });
-			response.end(body);
-		} catch {
-			response.writeHead(404, { "content-type": "text/plain" });
-			response.end("not found");
-		}
+	const server = createServer((request, response) => {
+		respond(root, request, response);
 	});
 	await new Promise((done) => server.listen(0, "127.0.0.1", done));
 	const { port } = server.address();
@@ -1709,6 +1699,20 @@ async function serveStatic(dir) {
 			server.close(() => done());
 		})
 	};
+}
+/** Answers one request; never rejects, so the server's listener can ignore its promise. */
+async function respond(root, request, response) {
+	try {
+		const pathname = decodeURIComponent(new URL(request.url, "http://localhost").pathname);
+		const path = normalize(join(root, pathname.endsWith("/") ? `${pathname}index.html` : pathname));
+		if (!path.startsWith(root + sep)) throw new Error("outside the build");
+		const body = await readFile(path);
+		response.writeHead(200, { "content-type": TYPES[extname(path)] ?? "application/octet-stream" });
+		response.end(body);
+	} catch {
+		response.writeHead(404, { "content-type": "text/plain" });
+		response.end("not found");
+	}
 }
 // src/ladle.ts
 const DEFAULT_VIEWPORTS = [{

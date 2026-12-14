@@ -119,7 +119,7 @@ const BillingSummarySchema = z.object({
 });
 const CheckoutRequestSchema = z.object({ pack: z.string().min(1).max(100) });
 /** A Stripe-hosted page to send the browser to: Checkout, or the customer portal. */
-const RedirectSchema = z.object({ url: z.string().url() });
+const RedirectSchema = z.object({ url: z.url() });
 const GrantCreditsSchema = z.object({
 	credits: z.number().int().positive().max(1e8),
 	/** Why, for the ledger: a partner, a pilot, a goodwill credit. */
@@ -949,7 +949,7 @@ const FinalizeResultSchema = z.object({
 	* The page the build is reviewed on: its pull request's, or the build's own. Optional because
 	* services from before it was added don't send it.
 	*/
-	review_url: z.string().url().optional()
+	review_url: z.url().optional()
 });
 const LogoutResultSchema = z.object({ signed_out: z.literal(true) });
 const RoleSchema = z.enum([
