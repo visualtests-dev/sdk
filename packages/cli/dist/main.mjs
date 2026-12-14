@@ -21,14 +21,24 @@ const AutoTopUpSetupSchema = z.object({
 	threshold: z.number().int().positive().max(1e7),
 	monthly_limit: AutoTopUpAmount
 });
-const AutoTopUpRequestSchema = z.discriminatedUnion("action", [AutoTopUpSetupSchema.extend({ action: z.literal("enable") }), z.object({ action: z.literal("disable") })]);
+const AutoTopUpRequestSchema = z.discriminatedUnion("action", [
+	AutoTopUpSetupSchema.extend({ action: z.literal("enable") }),
+	z.object({ action: z.literal("disable") }),
+	z.object({
+		action: z.literal("activate"),
+		consent_id: z.uuid()
+	})
+]);
 const AutoTopUpResponseSchema = z.object({ url: z.url().nullable() });
-const AutoTopUpStatusSchema = AutoTopUpSetupSchema.extend({ status: z.enum([
+const AutoTopUpStatusSchema = z.discriminatedUnion("status", [AutoTopUpSetupSchema.extend({ status: z.enum([
 	"setup",
 	"enabled",
 	"paused",
 	"off"
-]) });
+]) }), AutoTopUpSetupSchema.extend({
+	status: z.literal("ready"),
+	consent_id: z.uuid()
+})]);
 /**
 * Billing's API shapes (docs/billing.md): an organization's month against its free allowance, its
 * paid credits, the packs for sale, and the staff grant. Credits are screenshots: one pays for one
@@ -1744,7 +1754,7 @@ const orgsBillingAutoTopUp = {
 	id: "orgs.billing.auto-top-up",
 	method: "POST",
 	path: "/v1/orgs/{org}/billing/auto-top-up",
-	summary: "Enable automatic top-ups through Stripe card setup, or turn them off. Owners and admins only.",
+	summary: "Set up a Stripe card, activate automatic top-up, or turn it off. Owners and admins only.",
 	access: "session",
 	params: organizationParams,
 	body: AutoTopUpRequestSchema,
@@ -1756,7 +1766,8 @@ const orgsBillingAutoTopUp = {
 		"no_billing_customer",
 		"billing_unavailable",
 		"bad_request",
-		"top_up_enabled"
+		"top_up_enabled",
+		"top_up_setup_changed"
 	]
 };
 /** The inbox's position: the last pull request of the previous page. */
@@ -1923,6 +1934,7 @@ const endpoints = {
 			"ref_mismatch",
 			"credits_exhausted",
 			"organization_suspended",
+			"intake_paused",
 			"too_many_pending_builds",
 			"registration_unavailable"
 		]
@@ -2126,6 +2138,7 @@ const endpoints = {
 			"installation_not_yours",
 			"installation_inactive",
 			"installation_linked",
+			"intake_paused",
 			"forbidden",
 			"organization_not_found",
 			"org_slug_taken"
