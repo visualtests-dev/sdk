@@ -1,15 +1,16 @@
 name: Publish
 
-# Stages each package whose version is new on npm, for a maintainer to approve on npmjs.com.
+# Publishes each package whose version is new on npm, once the owner approves the run.
 # This repository receives builds from the visualtests monorepo; a build carries a plain version
 # (1.2.3) only when it's a release, and every other build a prerelease (1.2.4-dev.g<commit>),
-# which is never staged.
+# which is never published.
 #
-# Publishing uses npm trusted publishing: the job's GitHub OIDC token, from this workflow file and
-# the `npm` environment, stands in for a token, and npm adds provenance. The trusted publisher
-# allows staging only, so nothing reaches npm until a maintainer approves it with 2FA
-# (https://docs.npmjs.com/staged-publishing). Each package is staged on its own; a version already
-# published or already staged is skipped, so re-running is safe.
+# `check` finds those versions; only then does `publish` run, in the `npm` environment, whose
+# required reviewer must approve the run (its "Review deployments") before the job starts. It
+# publishes with npm trusted publishing: the job's GitHub OIDC token, from this workflow file and
+# that environment, stands in for a token, and npm adds provenance
+# (https://docs.npmjs.com/trusted-publishers). Each package is published on its own; a version
+# already on npm is skipped, so re-running is safe.
 
 on:
   push:
@@ -21,18 +22,56 @@ permissions:
   contents: read
 
 # One at a time, and every pending run kept: a later build's run must not replace a release's
-# pending run, or that release would never be staged.
+# pending run, or that release would never be published.
 concurrency:
   group: publish
   cancel-in-progress: false
   queue: max
 
 jobs:
-  stage:
+  # Which packages have a release version that isn't on npm yet. Its own job, outside the `npm`
+  # environment, so a build between releases finishes here without asking anyone to approve.
+  check:
     if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      packages: ${{ steps.check.outputs.packages }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: check
+        run: |
+          new=()
+          for dir in packages/*/; do
+            dir="${dir%/}"
+            name="$(jq -r .name "$dir/package.json")"
+            version="$(jq -r .version "$dir/package.json")"
+            if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "$name@$version is a build between releases: not published."
+              continue
+            fi
+            if ! versions="$(npm view "$name" versions --json)"; then
+              echo "::error::Couldn't ask npm which versions of $name are published."
+              exit 1
+            fi
+            if jq -e --arg v "$version" '[.] | flatten | index($v) != null' <<<"$versions" >/dev/null; then
+              echo "$name@$version is already on npm."
+            else
+              echo "$name@$version is new: it's published once the run is approved." | tee -a "$GITHUB_STEP_SUMMARY"
+              new+=("$dir")
+            fi
+          done
+          echo "packages=${new[*]}" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: check
+    if: needs.check.outputs.packages != ''
     # npm accepts OIDC tokens from GitHub-hosted runners only.
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # Its required reviewer approves the run (Review deployments) before the job starts.
     environment: npm
     permissions:
       contents: read
@@ -45,37 +84,23 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.15.0
-      # `npm stage` needs npm 11.15 or later; npm 12 needs Node 22.22.2 or 24.15.0 or later.
+      # Trusted publishing needs npm 11.5.1 or later; npm 12 needs Node 22.22.2 or 24.15.0 or later.
       - run: npm install --global npm@12.2.3
-      - name: Stage new versions
+      - name: Publish new versions
+        env:
+          PACKAGES: ${{ needs.check.outputs.packages }}
         run: |
           failed=0
-          for dir in packages/*/; do
+          for dir in $PACKAGES; do
             name="$(jq -r .name "$dir/package.json")"
             version="$(jq -r .version "$dir/package.json")"
-            if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-              echo "$name@$version is a build between releases: not staged."
-              continue
-            fi
-            if ! versions="$(npm view "$name" versions --json)"; then
-              echo "::error::Couldn't ask npm which versions of $name are published."
-              failed=1
-              continue
-            fi
-            if jq -e --arg v "$version" '[.] | flatten | index($v) != null' <<<"$versions" >/dev/null; then
+            # Checked again: an earlier attempt of this run may have published it.
+            if npm view "$name" versions --json | jq -e --arg v "$version" '[.] | flatten | index($v) != null' >/dev/null; then
               echo "$name@$version is already on npm."
-              continue
-            fi
-            if output="$(cd "$dir" && npm stage publish --access public --provenance 2>&1)"; then
-              echo "$output"
-              echo "Staged $name@$version: approve it on npmjs.com (account settings, Staged Packages)." | tee -a "$GITHUB_STEP_SUMMARY"
-            elif grep -qiE 'E409|already (exists|staged)' <<<"$output"; then
-              # Staged and versions share one index, so a version staged earlier is a conflict.
-              echo "$output"
-              echo "$name@$version is already staged, waiting for approval." | tee -a "$GITHUB_STEP_SUMMARY"
+            elif (cd "$dir" && npm publish --access public --provenance); then
+              echo "Published $name@$version." | tee -a "$GITHUB_STEP_SUMMARY"
             else
-              echo "$output"
-              echo "::error::Staging $name@$version failed."
+              echo "::error::Publishing $name@$version failed."
               failed=1
             fi
           done

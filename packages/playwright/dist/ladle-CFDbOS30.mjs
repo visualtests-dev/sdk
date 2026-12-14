@@ -379,6 +379,19 @@ const RerunSchema = z.object({
 	/** Why no shard can be taken from the previous attempt; the build then waits for every shard. */
 	refused: z.string().nullable()
 });
+const ReferenceReasonSchema = z.discriminatedUnion("code", [
+	z.object({
+		code: z.literal("first_build_of_suite"),
+		other_suites: z.array(SuiteSchema).max(5),
+		suggested_suite: SuiteSchema.optional()
+	}),
+	z.object({ code: z.literal("no_ancestors_sent") }),
+	z.object({
+		code: z.literal("no_ancestor_builds"),
+		ancestors_checked: z.number().int().positive()
+	}),
+	z.object({ code: z.literal("ancestors_too_old") })
+]);
 /** A build as the API returns it. */
 const BuildSchema = z.object({
 	id: z.string(),
@@ -395,6 +408,8 @@ const BuildSchema = z.object({
 	error: z.string().nullable(),
 	week: z.string(),
 	reference_build_id: z.string().nullable(),
+	/** Absent with a reference or when an older build recorded no reason. */
+	reference_reason: ReferenceReasonSchema.optional(),
 	shards: z.number().int().positive(),
 	shards_registered: z.array(z.number().int().nonnegative()),
 	shards_finalized: z.array(z.number().int().nonnegative()),

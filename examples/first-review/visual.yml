@@ -1,0 +1,35 @@
+name: First visual review
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  card:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      screenshots: ${{ steps.plan.outputs.screenshots }}
+      changed: ${{ steps.upload.outputs.changed }}
+      review_url: ${{ steps.upload.outputs.build-url }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 201
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test
+      - id: plan
+        run: |
+          npx visualtests upload test-results --suite cards --dry-run --json > plan.json
+          jq -cr '"screenshots=" + ([.screenshots[].name] | tojson)' plan.json >> "$GITHUB_OUTPUT"
+      - id: upload
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: visualtests-dev/action@8e143e8f10ba6c5b48717f43f5ddf568dc523d63
+        with:
+          suite: cards
