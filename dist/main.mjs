@@ -244,9 +244,9 @@ const ReportableCaptureRerunSchema = CaptureRerunSchema.refine((rerun) => {
 }, "a replay selector must not contain URLs or signed resource parameters");
 const MOTION_NOTE = {
 	unchecked: "The capture sampled one frame. Motion was not checked.",
-	none: "The sampled frames have identical pixels.",
-	ignored_only: "Only pixels within the recorded ignore regions changed.",
-	outside_ignore: "Pixels changed outside the recorded ignore regions.",
+	none: "The sampled frames match: no pixel differs by more than the default comparison threshold.",
+	ignored_only: "Only pixels within the recorded ignore regions changed visibly.",
+	outside_ignore: "Pixels changed visibly outside the recorded ignore regions.",
 	geometry_changed: "The capture dimensions or ignore boundaries changed during sampling.",
 	unavailable: "The two frames could not be compared. The capture is marked unstable."
 };
