@@ -50,8 +50,8 @@ Every screenshot is:
   comparison threshold. This tolerates small rendering differences without altering the saved PNG.
   An unreadable pair of different PNGs also counts as unstable. The SDK saves the last PNG
   even when it detects motion. With `checkStability: false`, it captures once and skips the comparison.
-- **described:** browser and version, viewport, device scale factor, OS and architecture are
-  recorded, so a comparison can show when the environment changed.
+- **described:** the sidecar records the browser, the page's viewport and device scale factor,
+  and the Node runner's operating system and architecture.
 
 Install it with the CLI that uploads its screenshots, `pnpm add -D @visualtests/playwright
 @visualtests/cli` (or `npm install -D`). `@playwright/test` (>= 1.50) is a peer dependency. Install
@@ -309,6 +309,13 @@ Each `<file>.png` has its own `<file>.png.visualtests.json` beside it:
 	"test": { "id": "4b1e…", "title": "pricing.spec.ts › pricing", "retry": 0, "repeat": 0 }
 }
 ```
+
+`browser` and `browser_version` default to Playwright's browser name and version. The
+`viewport` in CSS pixels and `device_scale_factor` default to the values measured on the page.
+`os`, `os_version`, and `arch` default to the Node runner's platform, OS release, and Node binary
+architecture. A macOS runner connected to Chromium on Linux therefore records `os: "darwin"`
+by default. The runner fields alone leave the remote browser's operating system unknown.
+Values you supply in `meta` can override any of these defaults.
 
 The schema is `ScreenshotSidecarSchema` in `@visualtests/shared`. `visualtests upload` uploads
 the PNG as `name` (its path under the directory when there is none), applies `ignore` and `meta`,
