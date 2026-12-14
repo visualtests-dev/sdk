@@ -15,7 +15,20 @@ function endpointPath(endpoint, params = {}) {
 		return encodeURIComponent(String(params[name]));
 	});
 }
-// ../shared/src/billing.ts
+const AutoTopUpAmount = z.number().int().min(2500).max(99999999);
+const AutoTopUpSetupSchema = z.object({
+	amount: AutoTopUpAmount,
+	threshold: z.number().int().positive().max(1e7),
+	monthly_limit: AutoTopUpAmount
+});
+const AutoTopUpRequestSchema = z.discriminatedUnion("action", [AutoTopUpSetupSchema.extend({ action: z.literal("enable") }), z.object({ action: z.literal("disable") })]);
+const AutoTopUpResponseSchema = z.object({ url: z.url().nullable() });
+const AutoTopUpStatusSchema = AutoTopUpSetupSchema.extend({ status: z.enum([
+	"setup",
+	"enabled",
+	"paused",
+	"off"
+]) });
 /**
 * Billing's API shapes (docs/billing.md): an organization's month against its free allowance, its
 * paid credits, the packs for sale, and the staff grant. Credits are screenshots: one pays for one
@@ -101,6 +114,7 @@ const BillingSummarySchema = z.object({
 	}),
 	/** Whether the Stripe customer portal (receipts, saved cards) can be opened: after the first purchase. */
 	portal: z.boolean(),
+	auto_top_up: AutoTopUpStatusSchema.nullable().optional(),
 	packs: z.array(CreditPackSchema),
 	/** The lots with credits left, the one used next first: the soonest to expire. */
 	lots: z.array(CreditLotSchema),
@@ -1695,6 +1709,25 @@ const orgsBillingPortal = {
 		"billing_unavailable"
 	]
 };
+const orgsBillingAutoTopUp = {
+	id: "orgs.billing.auto-top-up",
+	method: "POST",
+	path: "/v1/orgs/{org}/billing/auto-top-up",
+	summary: "Enable automatic top-ups through Stripe card setup, or turn them off. Owners and admins only.",
+	access: "session",
+	params: organizationParams,
+	body: AutoTopUpRequestSchema,
+	response: AutoTopUpResponseSchema,
+	status: [200],
+	errors: [
+		"organization_not_found",
+		"forbidden",
+		"no_billing_customer",
+		"billing_unavailable",
+		"bad_request",
+		"top_up_enabled"
+	]
+};
 /** The inbox's position: the last pull request of the previous page. */
 const INBOX_CURSOR_PATTERN = /^(\d{1,15}):([\w-]{1,64}):([1-9]\d{0,9})$/;
 const orgsSummary = {
@@ -1859,7 +1892,8 @@ const endpoints = {
 			"ref_mismatch",
 			"credits_exhausted",
 			"organization_suspended",
-			"too_many_pending_builds"
+			"too_many_pending_builds",
+			"registration_unavailable"
 		]
 	},
 	"builds.list": buildsList,
@@ -1904,7 +1938,8 @@ const endpoints = {
 			"shard_inherited",
 			"too_many_screenshots",
 			"manifest_budget_exceeded",
-			"credits_exhausted"
+			"credits_exhausted",
+			"registration_unavailable"
 		]
 	},
 	"packs.upload": {
@@ -2061,6 +2096,7 @@ const endpoints = {
 	"orgs.billing": orgsBilling,
 	"orgs.billing.checkout": orgsBillingCheckout,
 	"orgs.billing.portal": orgsBillingPortal,
+	"orgs.billing.auto-top-up": orgsBillingAutoTopUp,
 	"suites.settings.get": suitesSettingsGet,
 	"repos.suites.settings.get": inRepository(suitesSettingsGet, "repos.suites.settings.get"),
 	"suites.settings.put": suitesSettingsPut,
