@@ -1242,7 +1242,7 @@ z.object({ days: z.array(UsageDaySchema.refine((row) => {
 }, {
 	message: "not a calendar day",
 	path: ["day"]
-})).max(60).refine((days) => new Set(days.map((row) => row.day)).size === days.length, "days must be unique") });
+})).max(62).refine((days) => new Set(days.map((row) => row.day)).size === days.length, "days must be unique") });
 z.object({
 	repositories: z.number().int().nonnegative(),
 	objects: z.number().int().nonnegative()
