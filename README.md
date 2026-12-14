@@ -9,10 +9,11 @@ the differences on the pull request.
 | [`@visualtests/playwright`](packages/playwright) | Screenshots from Playwright tests and Ladle stories    |
 | [`@visualtests/cli`](packages/cli)               | The `visualtests` command: uploads screenshots from CI |
 
-Capturing never touches the network, so Playwright's sharding and retries work as usual; uploading
-`test-results` is a separate step. Upload the whole suite: after a run of only some tests
-(`--last-failed`, say) `test-results` holds only their screenshots, and the build reports the rest as
-removed. The service holds large removals for explicit review. In GitHub Actions, give the job `id-token: write` and
+Capturing never touches the network, so Playwright's sharding and retries work as usual. Uploading
+the capture output directory is a separate step. Start each full run with empty capture output.
+Keep focused reruns, such as `--last-failed`, in separate output to avoid including old screenshots
+or reporting omitted screenshots as removed. The service holds large removals for explicit review.
+In GitHub Actions, give the job `id-token: write` and
 `visualtests upload` authenticates with the job's OIDC token on its own; it uploads to
 `https://api.visualtests.dev` by default.
 
@@ -48,8 +49,10 @@ into a `visual/` folder in a fresh Git repository. The test opens the card, wait
 and captures it as `components/plan-card`. To use your own component, point the test at its page
 and assert that the content you want to compare is ready.
 
-Install the packages and their matching Chromium once. The package lock keeps CI on the same versions. If your npm release does not list
-`upload --dry-run` in its help yet, use the [latest SDK build](#install) for this walkthrough.
+Install the packages and their matching Chromium once. The package lock keeps CI on the same
+versions. This walkthrough expects `testInfo` to put captures in `test-results` and the CLI to
+offer `upload --dry-run`. If your npm versions lack either feature, install both
+[current builds from this repository](#install) before using the sample workflow.
 
 ```bash
 npm init -y
