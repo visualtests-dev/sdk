@@ -4,7 +4,9 @@ import { parseArgs, promisify } from "node:util";
 import { serveStdio } from "@modelcontextprotocol/server/stdio";
 import { CLIENT_CAPABILITIES_META_KEY, CLIENT_INFO_META_KEY, McpServer, createRequestStateCodec, inputRequired, inputResponse } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { createReadStream } from "node:fs";
 import { basename, join, relative, sep } from "node:path";
+import { arrayBuffer } from "node:stream/consumers";
 // ../shared/src/api/endpoint.ts
 /** The path with its parameters filled in, each URI-encoded. */
 function endpointPath(endpoint, params = {}) {
@@ -393,6 +395,32 @@ function shardList(shards) {
 	if (shards.length === 1) return `shard ${shards[0]}`;
 	return `shards ${shards.slice(0, -1).join(", ")} and ${shards.at(-1)}`;
 }
+const ReferenceReasonSchema = z.discriminatedUnion("code", [
+	z.object({
+		code: z.literal("first_build_of_suite"),
+		other_suites: z.array(SuiteSchema).max(5),
+		suggested_suite: SuiteSchema.optional()
+	}),
+	z.object({ code: z.literal("no_ancestors_sent") }),
+	z.object({
+		code: z.literal("no_ancestor_builds"),
+		ancestors_checked: z.number().int().positive()
+	}),
+	z.object({ code: z.literal("ancestors_too_old") })
+]);
+/** The same explanation in the CLI, the Action job summary and the GitHub check run. */
+function referenceExplanation(suite, reason) {
+	switch (reason.code) {
+		case "first_build_of_suite": {
+			const first = `First recorded build of suite "${suite}". Screenshots are counted as added.`;
+			if (!reason.other_suites.length) return first;
+			return `${first} Other suites in this repository include ${reason.other_suites.map((name) => `"${name}"`).join(", ")}. ${reason.suggested_suite ? `Did you mean --suite ${reason.suggested_suite}?` : "Check the suite name and repository if you expected a reference."}`;
+		}
+		case "no_ancestors_sent": return `No reference for suite "${suite}". The upload supplied no ancestor commits. Check the checkout depth or supply --ancestor.`;
+		case "no_ancestor_builds": return `No reference for suite "${suite}". Ancestor commits checked: ${reason.ancestors_checked}. None has a usable build of this suite. Check the checkout depth and the base branch's uploads.`;
+		case "ancestors_too_old": return `No reference for suite "${suite}". The matching ancestor builds were too old to use. Upload a fresh build of this suite on the base branch.`;
+	}
+}
 /** A build as the API returns it. */
 const BuildSchema = z.object({
 	id: z.string(),
@@ -409,6 +437,8 @@ const BuildSchema = z.object({
 	error: z.string().nullable(),
 	week: z.string(),
 	reference_build_id: z.string().nullable(),
+	/** Absent with a reference or when an older build recorded no reason. */
+	reference_reason: ReferenceReasonSchema.optional(),
 	shards: z.number().int().positive(),
 	shards_registered: z.array(z.number().int().nonnegative()),
 	shards_finalized: z.array(z.number().int().nonnegative()),
@@ -4450,6 +4480,9 @@ function planPacks(images, sizeOf) {
 	if (current.length) packs.push(current);
 	return packs;
 }
+function checkScreenshotCount(count) {
+	if (count > LIMITS.screenshotsPerBuild) throw new Error(`${count.toLocaleString("en-US")} screenshots; a build holds at most ${LIMITS.screenshotsPerBuild.toLocaleString("en-US")}: split them into suites`);
+}
 /**
 * Upload one shard of a build: create (or join, by nonce), register, upload what's missing,
 * finalize, and optionally wait for the result.
@@ -4459,14 +4492,15 @@ async function uploadShard(options) {
 	const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
 	const now = options.now ?? Date.now;
 	const entries = screenshots.map((screenshot) => screenshot.entry);
-	if (entries.length > LIMITS.screenshotsPerBuild) throw new Error(`${entries.length.toLocaleString("en-US")} screenshots; a build holds at most ${LIMITS.screenshotsPerBuild.toLocaleString("en-US")}: split them into suites`);
+	checkScreenshotCount(entries.length);
 	const created = await client.createBuild({
 		...options.build,
 		nonce: options.build.nonce ?? crypto.randomUUID(),
 		screenshots: entries.length || void 0
 	});
 	options.onBuild?.(created);
-	log(`Build #${created.number} (${created.id}), reference ${created.reference_build_id ?? "none"}`);
+	const reference = created.reference_reason ? referenceExplanation(created.suite, created.reference_reason) : `reference ${created.reference_build_id ?? "none"}`;
+	log(`Build #${created.number} (${created.id}), ${reference}`);
 	const { missing } = await client.register(created.id, shard, entries);
 	await uploadMissing(client, created.id, screenshots, missing, log);
 	let finalizedResult;
@@ -4502,15 +4536,17 @@ async function uploadShard(options) {
 }
 async function uploadMissing(client, buildId, screenshots, missing, log) {
 	const wanted = new Set(missing);
-	const sources = /* @__PURE__ */ new Map();
-	for (const screenshot of screenshots) if (wanted.has(screenshot.entry.sha256)) sources.set(screenshot.entry.sha256, screenshot);
-	const packs = planPacks([...sources.values()], sizeOf);
-	log(`Uploading ${sources.size} of ${screenshots.length} images in ${packs.length} pack(s)`);
+	const sources = uniqueImages(screenshots.filter((screenshot) => wanted.has(screenshot.entry.sha256)));
+	const packs = planPacks(sources, sizeOf);
+	log(`Uploading ${sources.length} of ${screenshots.length} images in ${packs.length} pack(s)`);
 	for (const pack of packs) {
 		const images = [];
 		for (const screenshot of pack) images.push(await imageOf(screenshot));
 		await client.uploadPack(buildId, await encodePack(images));
 	}
+}
+function uniqueImages(screenshots) {
+	return [...new Map(screenshots.map((shot) => [shot.entry.sha256, shot])).values()];
 }
 function sizeOf(screenshot) {
 	return "image" in screenshot ? screenshot.image.bytes.length : screenshot.size;
@@ -4681,7 +4717,7 @@ function apiOrigin(option, environment, fallback = DEFAULT_API) {
 * (the shared sidecar earlier versions of the capture SDK wrote) adds ignore rectangles and
 * metadata to the screenshots next to and below it.
 */
-async function readScreenshots(dir, requireSidecars = false) {
+async function scanScreenshots(dir, requireSidecars = false) {
 	const all = await readdir(dir, {
 		recursive: true,
 		withFileTypes: true
@@ -4689,39 +4725,51 @@ async function readScreenshots(dir, requireSidecars = false) {
 	const paths = new Set(all.filter((file) => file.isFile()).map((file) => join(file.parentPath, file.name)));
 	const pngs = [...paths].filter((path) => path.toLowerCase().endsWith(".png")).sort();
 	const captured = pngs.filter((path) => paths.has(`${path}${SIDECAR_SUFFIX}`));
-	let found;
+	let candidates;
 	if (captured.length) {
-		const candidates = [];
+		candidates = [];
 		for (const path of captured) {
 			const sidecar = await readSidecar(`${path}${SIDECAR_SUFFIX}`);
 			candidates.push({
 				path,
 				name: sidecar.name ?? pathName(dir, path),
 				test: sidecar.test,
-				extra: sidecar
+				extra: sidecar,
+				source: "sidecar"
 			});
 		}
-		found = pickScreenshots(candidates);
 	} else {
 		const legacy = await readLegacySidecars(dir, all.filter((file) => file.isFile() && file.name === "visualtests.json").map((file) => file.parentPath));
 		const playwrightRoots = all.filter((file) => file.isFile() && file.name === ".last-run.json").map((file) => relative(dir, file.parentPath));
-		found = pngs.filter((path) => {
+		candidates = pngs.filter((path) => {
 			if (legacy.has(pathName(dir, path))) return true;
 			const name = relative(dir, path);
 			if (requireSidecars || playwrightRoots.some((root) => !root || name.startsWith(root + sep))) return false;
 			return !(basename(dir) === "test-results" && /[/\\](?:test-(?:failed|finished)-\d+|[^/\\]+-(?:actual|expected|diff))\.png$/.test(name));
 		}).map((path) => {
 			const name = pathName(dir, path);
+			const extra = legacy.get(name);
 			return {
 				path,
 				name,
-				extra: legacy.get(name)
+				extra,
+				source: extra ? "legacy" : "raw"
 			};
 		});
 	}
+	const selected = pickScreenshots(candidates);
+	const source = {
+		sidecar: 0,
+		legacy: 0,
+		raw: 0,
+		skipped: pngs.length - selected.length
+	};
 	const screenshots = [];
-	for (const { path, name, extra } of found) {
-		const bytes = new Uint8Array(await readFile(path));
+	for (const { path, name, extra, source: kind } of selected) {
+		source[kind]++;
+		const parsedName = ScreenshotNameSchema.safeParse(name);
+		if (!parsedName.success) throw new Error(`${path}: invalid screenshot name: ${parsedName.error.message}`);
+		const bytes = await readPngBytes(path);
 		const header = readPngHeader(bytes);
 		if (!header.ok) throw new Error(`${path}: ${header.error}`);
 		const sha256 = await sha256Hex(bytes);
@@ -4748,7 +4796,10 @@ async function readScreenshots(dir, requireSidecars = false) {
 			read: () => readAgain(path, sha256)
 		});
 	}
-	return screenshots;
+	return {
+		screenshots,
+		source
+	};
 }
 /**
 * One PNG per screenshot name, sorted by name. Playwright keeps every attempt's output, so a test
@@ -4796,9 +4847,15 @@ async function readJson(path) {
 function pathName(dir, path) {
 	return slashed(relative(dir, path)).replace(/\.png$/i, "");
 }
+/** Read one byte beyond the limit to detect oversize files even if they grow during capture. */
+async function readPngBytes(path) {
+	const bytes = new Uint8Array(await arrayBuffer(createReadStream(path, { end: LIMITS.maxPngBytes })));
+	if (bytes.length > LIMITS.maxPngBytes) throw new Error(`${path}: an image is over ${LIMITS.maxPngBytes} bytes`);
+	return bytes;
+}
 /** A file's bytes once more, refused if they aren't the ones that were hashed. */
 async function readAgain(path, sha256) {
-	const bytes = new Uint8Array(await readFile(path));
+	const bytes = await readPngBytes(path);
 	if (await sha256Hex(bytes) !== sha256) throw new Error(`${path} changed after it was read; capture again`);
 	return bytes;
 }
@@ -4872,6 +4929,42 @@ function expiresAt(jwt) {
 		return 0;
 	}
 }
+// src/upload-preview.ts
+/** The service decides which hashes it already has. Offline totals assume every distinct image is missing. */
+function printUploadPreview(scan, input, shard, json, out) {
+	const { ancestors, ...build } = input;
+	const source = scan.source;
+	const images = uniqueImages(scan.screenshots);
+	const screenshots = scan.screenshots.map(({ entry }) => ({
+		name: entry.name,
+		width: entry.width,
+		height: entry.height,
+		ignoreRects: entry.ignore.length,
+		unstable: entry.meta?.unstable === true
+	}));
+	const preview = {
+		build: {
+			...build,
+			ancestorCount: ancestors.length
+		},
+		shard,
+		source,
+		uniqueImages: images.length,
+		maxPacks: planPacks(images, sizeOf).length,
+		imageBytes: images.reduce((bytes, image) => bytes + sizeOf(image), 0),
+		unstable: screenshots.filter((shot) => shot.unstable).length,
+		screenshots
+	};
+	if (json) {
+		out(JSON.stringify(preview));
+		return;
+	}
+	out(`Suite ${build.suite} on ${build.branch} at ${build.commit}, PR ${build.pr ?? "none"}, ${ancestors.length} ancestors`);
+	out(`Shard ${shard} (0-based, ${build.shards} total), nonce ${build.nonce}`);
+	out(`${screenshots.length} screenshots (${preview.unstable} unstable), ${source.sidecar} from sidecars, ${source.legacy} from legacy manifests, ${source.raw} raw PNGs, ${source.skipped} skipped`);
+	out(`Up to ${preview.maxPacks} pack(s) and ${preview.imageBytes} bytes of PNG data if all ${images.length} distinct images are missing`);
+	for (const shot of screenshots) out(`  ${shot.name}  ${shot.width}x${shot.height}  ${shot.ignoreRects} ignore rects${shot.unstable ? "  unstable" : ""}`);
+}
 // src/upload-command.ts
 /** `visualtests upload <dir> --suite <name> …`: upload one shard and report the build. */
 async function uploadCommand(dir, values, deps) {
@@ -4889,20 +4982,13 @@ async function uploadCommand(dir, values, deps) {
 		return failed(`error: ${error.message}`);
 	}
 	const token = values.token || deps.env.VISUALTESTS_TOKEN || githubOidcToken(deps.env, deps.fetch, Date.now, { sleep: deps.sleep });
-	if (!token) return failed(await noTokenAdvice(deps));
+	if (!token && !values["dry-run"]) return failed(await noTokenAdvice(deps));
 	let access;
 	try {
-		access = accessFromEnv(deps.env);
+		if (!values["dry-run"]) access = accessFromEnv(deps.env);
 	} catch (error) {
 		return failed(`error: ${error.message}`);
 	}
-	const client = new ApiClient({
-		baseUrl: api,
-		token,
-		fetch: deps.fetch,
-		sleep: deps.sleep,
-		access
-	});
 	const seen = {};
 	try {
 		const flags = uploadFlags(values, deps.env);
@@ -4915,8 +5001,37 @@ async function uploadCommand(dir, values, deps) {
 		const event = git ?? await pullRequestHead(deps.env, deps.readText);
 		const headSha = values["head-sha"] ?? (event?.pr === pr ? event?.head_sha : void 0);
 		if (values["head-sha"] && pr === void 0) return failed("--head-sha is a pull request's head commit: give --pr too");
-		const screenshots = await (deps.readScreenshots ?? readScreenshots)(dir, values["require-sidecars"]);
+		const scan = await (deps.scanScreenshots ?? scanScreenshots)(dir, values["require-sidecars"]);
+		const { screenshots } = scan;
 		if (!screenshots.length && flags.shards === 1) return failed(`no .png files under ${dir}`);
+		const buildInput = CreateBuildSchema.parse({
+			suite: values.suite,
+			commit: values.commit ?? git.commit,
+			branch,
+			base_branch: values["base-branch"] ?? git?.base_branch,
+			pr,
+			...pr !== void 0 && headSha ? { github: {
+				head_sha: headSha,
+				pr
+			} } : {},
+			ancestors: values.ancestor ?? git?.ancestors ?? [],
+			shards: flags.shards,
+			...values["allow-removals"] && { allow_mass_removal: true },
+			nonce: flags.nonce,
+			...flags.rerunOf === void 0 ? {} : { rerun_of: flags.rerunOf }
+		});
+		if (values["dry-run"]) {
+			checkScreenshotCount(screenshots.length);
+			printUploadPreview(scan, buildInput, flags.shard, values.json === true, deps.out);
+			return { code: 0 };
+		}
+		const client = new ApiClient({
+			baseUrl: api,
+			token,
+			fetch: deps.fetch,
+			sleep: deps.sleep,
+			access
+		});
 		const failOnChanges = values["fail-on-changes"] === true;
 		let build;
 		try {
@@ -4936,22 +5051,7 @@ async function uploadCommand(dir, values, deps) {
 					seen.build = finalized.build;
 					seen.reviewUrl = finalized.review_url;
 				},
-				build: {
-					suite: values.suite,
-					commit: values.commit ?? git.commit,
-					branch,
-					base_branch: values["base-branch"] ?? git?.base_branch,
-					pr,
-					...pr !== void 0 && headSha ? { github: {
-						head_sha: headSha,
-						pr
-					} } : {},
-					ancestors: values.ancestor ?? git?.ancestors ?? [],
-					shards: flags.shards,
-					...values["allow-removals"] && { allow_mass_removal: true },
-					nonce: flags.nonce,
-					...flags.rerunOf === void 0 ? {} : { rerun_of: flags.rerunOf }
-				}
+				build: buildInput
 			});
 		} catch (error) {
 			if (!(error instanceof StillRunning)) throw error;
@@ -5162,6 +5262,7 @@ Upload options:
   --no-wait              don't wait for the result
   --timeout <minutes>    how long to wait for the result (default 10); then exit 0, saying
                          where the build is, or 2 with --fail-on-changes
+  --dry-run              preview the upload locally; add --json for its machine-readable manifest
   --require-sidecars     upload only screenshots identified by visualtests metadata
   --allow-removals       allow this build to remove a large part of its reference suite
   --fail-on-changes      exit 1 when the build needs review
@@ -5205,6 +5306,10 @@ async function runCli(argv, deps) {
 	if (values.help || !command) {
 		deps.out(USAGE);
 		return values.help ? 0 : 2;
+	}
+	if (values["dry-run"] && command !== "upload") {
+		deps.err("--dry-run is an upload option");
+		return 2;
 	}
 	const local = command === "dev" || command === "demo";
 	if (command === "upload") {
@@ -5281,6 +5386,7 @@ function parse(argv) {
 			"fail-on-changes": { type: "boolean" },
 			"allow-removals": { type: "boolean" },
 			"require-sidecars": { type: "boolean" },
+			"dry-run": { type: "boolean" },
 			json: { type: "boolean" },
 			large: { type: "string" },
 			"tall-height": { type: "string" },

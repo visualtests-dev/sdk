@@ -20,6 +20,11 @@ fails so a wrong output directory is visible. For repackaged Playwright output, 
 `--require-sidecars` to select captures from their metadata even when the folder was renamed. Preserve Playwright's `.last-run.json` when moving
 artifacts so the uploader can identify an output directory even when it has no visual captures.
 
+Run `visualtests upload test-results --suite pages --dry-run` to preview the selection offline,
+without a token. Add `--json` for the sorted screenshot names, dimensions, ignore counts, unstable
+flags, skipped PNG count and git/shard context. Pack and PNG byte totals assume all distinct images
+are missing. Only the service knows which images it already has.
+
 The default API is `https://api.visualtests.dev`. Use `--api` or `VISUALTESTS_API` for another
 HTTPS origin (HTTP works on loopback). Blank values fall back to the next setting. Transient
 upload and GitHub token requests retry up to seven times with jitter. A server's `Retry-After`
@@ -55,7 +60,11 @@ steps:
 ```
 
 With less history (`actions/checkout` fetches one commit by default) the CLI warns that the clone is
-shallow, and the build may find no reference to compare with.
+shallow, and the build may find no reference to compare with. When there is no reference,
+the upload, Action job summary and GitHub check report why. A first recorded build counts its
+screenshots as added. If this repository has other suites, the message names a few and suggests a
+close spelling. For an existing suite, check how many ancestors were supplied and whether a usable
+build exists on that history. Older builds can lack this diagnostic.
 
 On a pull request the CLI reads the pull request and its head commit from the event, so the check
 run and comment land on the pull request. A pull request from a fork gets no OIDC token from
