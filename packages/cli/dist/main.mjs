@@ -1901,7 +1901,8 @@ const endpoints = {
 			"build_closed",
 			"shard_finalized",
 			"shard_inherited",
-			"too_many_screenshots"
+			"too_many_screenshots",
+			"manifest_budget_exceeded"
 		]
 	},
 	"packs.upload": {
