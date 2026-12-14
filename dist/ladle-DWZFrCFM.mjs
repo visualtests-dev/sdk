@@ -213,6 +213,7 @@ const GitHubContextSchema = z.object({
 });
 z.object({
 	suite: SuiteSchema,
+	allow_mass_removal: z.boolean().optional(),
 	commit: CommitShaSchema,
 	branch: BranchSchema,
 	base_branch: BranchSchema.optional(),
@@ -244,7 +245,7 @@ z.object({
 	message: "rerun_of needs a nonce of this build's own, other than the one it names",
 	path: ["rerun_of"]
 });
-z.object({ screenshots: z.array(ScreenshotEntrySchema).min(1).max(LIMITS.screenshotsPerBuild).refine((entries) => new Set(entries.map((entry) => entry.name)).size === entries.length, "names must be unique") });
+z.object({ screenshots: z.array(ScreenshotEntrySchema).max(LIMITS.screenshotsPerBuild).refine((entries) => new Set(entries.map((entry) => entry.name)).size === entries.length, "names must be unique") });
 z.object({
 	version: z.literal(1),
 	images: z.array(z.object({
@@ -611,6 +612,7 @@ const DiffSettingsSchema = z.object({
 });
 /** One suite's settings: the comparison settings, plus how its builds are accepted. */
 const SuiteSettingsSchema = DiffSettingsSchema.extend({
+	max_removed_ratio: z.number().min(0).max(1),
 	base_branch: z.string().min(1).max(255),
 	auto_accept_base_branch: z.boolean(),
 	/**

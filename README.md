@@ -8,7 +8,9 @@ Playwright's sharding and retries work as usual.
 Upload the whole suite, though: a build is the suite's complete set. Playwright empties
 `test-results` at the start of every run, so after a run of only some tests (`--last-failed`,
 `--grep`) it holds only their screenshots, and a build uploaded from it reports every other
-screenshot as removed. Re-run the whole suite before uploading.
+screenshot as removed. Re-run the whole suite before uploading. By default, a build that removes
+at least 20 screenshots and more than 10% of its reference fails until the changes are approved.
+For a deliberate cleanup, upload a new build with `--allow-removals`.
 
 Every screenshot is:
 
