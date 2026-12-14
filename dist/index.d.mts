@@ -294,7 +294,7 @@ export declare function sanitizeUrl(raw: string): string;
  * optional target-scoped DOM quiet wait.
  *
  * Waits that time out don't fail the capture: the result says which (`timedOut`), and the double
- * capture catches what they missed. Call `restore(page)` afterwards (`screenshot` does in `finally`)
+ * capture catches what they missed. Call `restore(page)` afterwards (`screenshot` does this automatically)
  * to remove temporary styles and resume paused media/timelines.
  */
 export declare function stabilize(page: Page, options?: StabilizeOptions): Promise<Stabilized>;
@@ -332,7 +332,7 @@ interface ScreenshotOptions extends StabilizeOptions {
   mask?: readonly Target[];
   /** Elements ignored by the comparison but left visible. */
   ignore?: readonly Target[];
-  /** Capture twice and mark the screenshot `unstable` when pixels outside `ignore` differ (default true). */
+  /** Capture twice and mark the screenshot `unstable` for geometry changes or visible motion outside `ignore` (default true). */
   checkStability?: boolean;
   /** Extra metadata recorded with the screenshot. */
   meta?: Meta;
