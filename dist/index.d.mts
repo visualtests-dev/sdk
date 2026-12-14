@@ -177,17 +177,46 @@ type ScreenshotSidecar = z.infer<typeof ScreenshotSidecarSchema>;
 /** `[x, y, width, height]` in pixels. */
 declare const RectSchema: z.ZodTuple<[z.ZodNumber, z.ZodNumber, z.ZodNumber, z.ZodNumber], null>;
 type Rect = z.infer<typeof RectSchema>;
+/** An element's box in CSS pixels, relative to the viewport (what `locator.boundingBox()` returns). */
+export interface Box {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+export interface Frame {
+  /** The page was captured whole, from its top-left corner, rather than the visible viewport. */
+  fullPage: boolean;
+  /** Element bounds relative to the main viewport, when capturing a locator. */
+  crop?: Pick<Box, "x" | "y">;
+  scrollX: number;
+  scrollY: number;
+  /** Image pixels per CSS pixel: the device scale factor. */
+  scale: number;
+  /** The captured image's size in pixels. */
+  width: number;
+  height: number;
+}
+/** Top-left corner of the PNG in document CSS pixels. Playwright snaps locator edges
+ * within 0.001 CSS px of an integer and encloses the rest in whole CSS pixels. */
+export declare function documentOrigin(frame: Pick<Frame, "fullPage" | "scrollX" | "scrollY" | "crop">): [number, number];
+/**
+ * Turn element boxes into ignore rectangles in image pixels: offset by the scroll position for a
+ * full-page capture, scaled by the device scale factor, rounded outwards so the whole element is
+ * covered, and clipped to the image. Boxes entirely outside the image are dropped.
+ */
+export declare function toIgnoreRects(boxes: readonly Box[], frame: Frame): Rect[];
 /** A CSS selector (or any Playwright selector), or a locator. */
-export type Target = string | Locator;
+type Target = string | Locator;
 /** Wait stages that can hit their deadline during stabilisation. */
-export type StabilizeWait = "networkIdle" | "assets" | "media" | "layout" | "domSettle";
-export interface AnimatedImageReport {
+type StabilizeWait = "networkIdle" | "assets" | "media" | "layout" | "domSettle";
+interface AnimatedImageReport {
   /** Sanitized image source (query string, fragment and credentials removed). */
   src: string;
   /** Whether the SDK froze the image to frame 0 for capture. */
   frozen: boolean;
 }
-export interface StabilizeOptions {
+interface StabilizeOptions {
   /** How long to wait for the network to go idle before capturing anyway (default 5 s). */
   networkIdleTimeout?: number;
   /** Budget per stage, first for fonts and images, then for video and animated images (default 10 s each). */
@@ -207,14 +236,14 @@ export interface StabilizeOptions {
   /** Limit the `settleMs` mutation observer to this element and its open shadow roots (default document). */
   settleTarget?: Target;
 }
-export interface Stabilized {
+interface Stabilized {
   /** Effective options for the checks recorded below. */
   settings: CaptureWaitSettings;
   /** The network went idle within the timeout. */
   networkIdle: boolean;
   /** Web fonts and images (including in open shadow roots and child frames) loaded within the timeout. */
   assetsLoaded: boolean;
-  /** Videos paused and decoded a fixed frame within `assetTimeout`. */
+  /** Videos were ready and the locator stayed within the inspected image bounds. */
   mediaSettled: boolean;
   /** The page had the same size on two consecutive checks. */
   layoutSettled: boolean;
@@ -227,7 +256,7 @@ export interface Stabilized {
   /** Waits that hit their deadline (`[]` when every wait completed). */
   timedOut: StabilizeWait[];
 }
-export type Geometry = [scrollWidth: number, scrollHeight: number, innerWidth: number, innerHeight: number, devicePixelRatio: number, scrollX: number, scrollY: number];
+type Geometry = [scrollWidth: number, scrollHeight: number, innerWidth: number, innerHeight: number, devicePixelRatio: number, scrollX: number, scrollY: number];
 /** Strip credentials, query strings, fragments and data payloads from a URL before reporting it. */
 export declare function sanitizeUrl(raw: string): string;
 /**
@@ -249,7 +278,7 @@ export declare function stabilize(page: Page, options?: StabilizeOptions): Promi
  */
 export declare function restore(page: Page): Promise<void>;
 export declare function geometry(page: Page): Promise<Geometry>;
-export interface FreezeOptions {
+interface FreezeOptions {
   /** What `Date` returns (default 2026-01-01T00:00:00Z). */
   time?: number | string | Date;
   /** Also stop timers (`setTimeout`, `setInterval`, `requestAnimationFrame`) at `time`. */
@@ -480,35 +509,6 @@ export declare function watchStoryPage(page: Page): Promise<void>;
  * before the page loaded; without it, this waits for the attribute and the spinner only.
  */
 export declare function waitForStory(page: Page, id: string, waitFor: string | undefined, timeout: number): Promise<void>;
-/** An element's box in CSS pixels, relative to the viewport (what `locator.boundingBox()` returns). */
-export interface Box {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-export interface Frame {
-  /** The page was captured whole, from its top-left corner, rather than the visible viewport. */
-  fullPage: boolean;
-  /** Element bounds relative to the main viewport, when capturing a locator. */
-  crop?: Pick<Box, "x" | "y">;
-  scrollX: number;
-  scrollY: number;
-  /** Image pixels per CSS pixel: the device scale factor. */
-  scale: number;
-  /** The captured image's size in pixels. */
-  width: number;
-  height: number;
-}
-/** Top-left corner of the PNG in document CSS pixels. Playwright snaps locator edges
- * within 0.001 CSS px of an integer and encloses the rest in whole CSS pixels. */
-export declare function documentOrigin(frame: Pick<Frame, "fullPage" | "scrollX" | "scrollY" | "crop">): [number, number];
-/**
- * Turn element boxes into ignore rectangles in image pixels: offset by the scroll position for a
- * full-page capture, scaled by the device scale factor, rounded outwards so the whole element is
- * covered, and clipped to the image. Boxes entirely outside the image are dropped.
- */
-export declare function toIgnoreRects(boxes: readonly Box[], frame: Frame): Rect[];
 export interface StaticServer {
   url: string;
   close: () => Promise<void>;
@@ -535,4 +535,4 @@ export declare function sidecarPath(outDir: string, name: string): string;
 export declare function writeScreenshot(outDir: string, name: string, bytes: Bytes, entry: SidecarEntry, test?: SidecarTest): Promise<string>;
 /** A sidecar's contents, or undefined when it's missing or isn't one. */
 export declare function readSidecarFile(path: string): Promise<ScreenshotSidecar | undefined>;
-export { type CaptureResult, type Meta, type ScreenshotOptions, expect };
+export { type AnimatedImageReport, type CaptureResult, type FreezeOptions, type Geometry, type Meta, type ScreenshotOptions, type StabilizeOptions, type StabilizeWait, type Stabilized, type Target, expect };
