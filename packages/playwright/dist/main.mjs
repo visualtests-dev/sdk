@@ -1,5 +1,5 @@
 import { parseArgs } from "node:util";
-import { i as listLadleCaptures, r as captureLadle } from "./ladle-qOZDHMX_.mjs";
+import { D as displayLine, i as listLadleCaptures, r as captureLadle } from "./ladle-DbflL-za.mjs";
 // src/cli.ts
 const CAPTURE_USAGE = `Usage:
   visualtests-capture ladle <url|build dir> --out <dir> [options]
@@ -37,10 +37,6 @@ function parseViewport(spec) {
 		height: Number(height),
 		...scale ? { deviceScaleFactor: Number(scale) } : {}
 	};
-}
-/** Keep each metadata-derived label or diagnostic on one terminal line. JSON keeps the raw value. */
-function displayLine(value) {
-	return value.replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/gu, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 async function runCaptureCli(argv, deps) {
 	let options;
@@ -131,6 +127,7 @@ async function runCaptureCli(argv, deps) {
 	}
 	const unstable = result.captured.filter((shot) => shot.unstable).length;
 	deps.out(`Captured ${result.captured.length} screenshot(s) into ${outDir} (${unstable} unstable, ${result.skipped.length} stories skipped, ${result.failed.length} failed)`);
+	if (result.cleanupWarning) deps.err(displayLine(`warning: ${result.cleanupWarning}`));
 	for (const failure of result.failed) deps.err(displayLine(`failed ${failure.name}: ${failure.error}`));
 	return result.failed.length ? 1 : 0;
 }

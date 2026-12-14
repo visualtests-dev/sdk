@@ -70,6 +70,20 @@ declare const CaptureEvidenceSchema: z.ZodObject<{
   }>;
 }, z.core.$strip>;
 type CaptureEvidence = z.infer<typeof CaptureEvidenceSchema>;
+declare const LadleCaptureSchema: z.ZodObject<{
+  story: z.ZodString;
+  location: z.ZodOptional<z.ZodObject<{
+    file: z.ZodString;
+    line: z.ZodNumber;
+  }, z.core.$strip>>;
+  replay: z.ZodOptional<z.ZodObject<{
+    source: z.ZodUnion<readonly [z.ZodString, z.ZodString]>;
+    viewports: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    timeout: z.ZodOptional<z.ZodNumber>;
+    single_frame: z.ZodOptional<z.ZodLiteral<true>>;
+  }, z.core.$strip>>;
+}, z.core.$strip>;
+type LadleCapture = z.infer<typeof LadleCaptureSchema>;
 declare const CaptureRerunSchema: z.ZodObject<{
   config: z.ZodNullable<z.ZodString>;
   file: z.ZodString;
@@ -172,6 +186,19 @@ declare const ScreenshotSidecarSchema: z.ZodObject<{
     title_path: z.ZodArray<z.ZodString>;
     untagged: z.ZodOptional<z.ZodLiteral<true>>;
   }, z.core.$strip>>;
+  ladle: z.ZodCatch<z.ZodOptional<z.ZodObject<{
+    story: z.ZodString;
+    location: z.ZodOptional<z.ZodObject<{
+      file: z.ZodString;
+      line: z.ZodNumber;
+    }, z.core.$strip>>;
+    replay: z.ZodOptional<z.ZodObject<{
+      source: z.ZodUnion<readonly [z.ZodString, z.ZodString]>;
+      viewports: z.ZodOptional<z.ZodArray<z.ZodString>>;
+      timeout: z.ZodOptional<z.ZodNumber>;
+      single_frame: z.ZodOptional<z.ZodLiteral<true>>;
+    }, z.core.$strip>>;
+  }, z.core.$strip>>>;
 }, z.core.$strip>;
 type ScreenshotSidecar = z.infer<typeof ScreenshotSidecarSchema>;
 /** `[x, y, width, height]` in pixels. */
@@ -335,11 +362,13 @@ interface CaptureResult {
  */
 export declare function screenshot(page: Page, name: string, options?: ScreenshotOptions): Promise<CaptureResult>;
 /** The fixture can also attach the already-masked samples to the runner's report on a warning. */
-declare function captureScreenshot(page: Page, name: string, options: ScreenshotOptions, report?: {
+declare function captureScreenshot(page: Page, name: string, options: ScreenshotOptions & {
+  ladle?: LadleCapture;
+}, report?: {
   rerun?: CaptureRerun;
   images?: boolean;
   attach: TestInfo["attach"];
-}): Promise<CaptureResult>;
+}, diskName?: string): Promise<CaptureResult>;
 /** Format unfrozen animated images for sidecar metadata, advising the caller to mask them. */
 export declare function formatAnimatedImagesMeta(images: readonly AnimatedImageReport[]): string | undefined;
 /**
@@ -441,6 +470,7 @@ export declare const StoryOptionsSchema: z.ZodObject<{
 export type StoryOptions = z.infer<typeof StoryOptionsSchema>;
 export interface LadleStory {
   id: string;
+  location?: LadleCapture["location"];
   options: StoryOptions;
 }
 export interface CaptureLadleOptions {
@@ -474,6 +504,8 @@ export interface StoryFailure {
   error: string;
 }
 export interface CaptureLadleResult {
+  /** New captures are live, but the staging directory needs manual cleanup before upload. */
+  cleanupWarning?: string;
   captured: CaptureResult[];
   /** Story ids skipped through `meta.visualtests.skip`. */
   skipped: string[];
@@ -484,7 +516,7 @@ export interface CaptureLadleResult {
  * with the same stabilisation as `screenshot`, each with its sidecar `<viewport>.png.visualtests.json`.
  *
  * A story that throws, renders nothing, can't be found or never finishes rendering is reported in
- * `failed` with the reason; the other stories are still captured.
+ * `failed` with the reason. A failed refresh preserves the old suite. A first capture keeps successful stories.
  */
 export declare function captureLadle(options: CaptureLadleOptions): Promise<CaptureLadleResult>;
 type StorySelection = Pick<CaptureLadleOptions, "viewports" | "include" | "exclude">;
@@ -519,6 +551,8 @@ export declare function watchStoryPage(page: Page): Promise<void>;
 export declare function waitForStory(page: Page, id: string, waitFor: string | undefined, timeout: number): Promise<void>;
 export interface StaticServer {
   url: string;
+  /** A requested asset whose resolved path is outside this build. */
+  readonly refusedAsset?: string;
   close: () => Promise<void>;
 }
 /**

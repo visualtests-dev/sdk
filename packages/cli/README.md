@@ -63,6 +63,16 @@ containing resource URLs are omitted. When inspecting someone else’s capture, 
 selected config and test file belong to your trusted checkout before running the command.
 Diagnosing a capture reads the sidecar and local package manifest without executing project code.
 
+For a Ladle capture, the report identifies the story and its source line relative to the Ladle
+project. Run diagnosis from the original working directory with the capture SDK installed. Its
+rerun command selects the story recorded in the sidecar and writes its viewports to fresh temporary output.
+It uses the current contents of the build or server. When using a shared artifact, check its recorded source before executing the command. A command
+uses a checkout-relative build path (including local filesystem links) or a loopback server at its root URL.
+The text report escapes terminal control characters. A Ladle story or build selector containing
+such characters retains its structured identity without a copyable command.
+Custom browser or freeze setup requires the original programmatic capture. Ladle source and
+rerun settings stay in the local sidecar.
+
 A PNG is checked against the sidecar's hash when recorded. You can also pass a standalone
 `.png.visualtests.json` sidecar. Older captures report whatever evidence was recorded.
 Matching pixels show that the samples agree. Assert the content you expect in the test itself.

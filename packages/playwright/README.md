@@ -194,10 +194,16 @@ A filter matching no stories or conflicting PNG and sidecar paths makes the whol
 In this case `--list --json` returns a top-level `error` and exits 2. Capture preserves the
 previous output. Each directory name and final filename, including the sidecar suffix, must fit in 255 UTF-8 bytes.
 Paths must remain distinct after normalization and Unicode case folding. Capture checks the longest
-destination paths in a temporary sibling directory before replacing the previous suite.
+destination paths while staging the new suite.
 A listing describes the metadata at the time it is read. Capture reads it again from the
 server that renders the stories. Use a completed, version-specific build directory and keep
 it unchanged throughout capture so that the assets match the story settings, including masks.
+Include linked visual assets inside the build. Capture reports any requested link that resolves
+outside the build and preserves the existing suite.
+
+For a captured Ladle PNG, `visualtests diagnose` shows the story ID and the source file and line
+from Ladle's `meta.json`, when available. Run it from the original checkout to get a command that
+captures just that story into a fresh temporary directory, using the original viewport settings.
 
 A story is captured once it has rendered: Ladle has set `data-storyloaded` **and** removed its
 Suspense spinner (the attribute comes first, when the story module loads), React has no work
@@ -207,7 +213,16 @@ error or unhandled rejection (not the browser's "ResizeObserver loop" notice), o
 error boundary rendered nothing and React logged an error; one that renders nothing without an
 error is reported as rendering nothing.
 
-Upload only after a successful capture. A failed run can leave a partial set of stories.
+Upload after a successful capture. If a refresh fails, the previous `stories/` stays in place
+and `captured` is empty. On the first run, successful stories remain available for diagnosis.
+
+Capture reserves `<outDir>/.vt/` while rendering and publishing. If capture is interrupted, first
+check that it has stopped. If `stories/` is missing and `.vt/old/` exists, move `.vt/old/` back
+to `stories/`. Move the interrupted `.vt/` directory outside the output before retrying.
+
+If the new suite was published but removing the backup failed, the CLI prints a cleanup warning.
+A complete capture still exits 0 and the SDK returns its screenshots and `cleanupWarning`.
+Keep the new `stories/` and move the remaining `.vt/` outside the output before uploading or retrying.
 If you roll back to a runner that predates `settleMs` and `settleTimeout`, remove those keys
 from story metadata before capturing again. Older runners reject unrecognized keys.
 

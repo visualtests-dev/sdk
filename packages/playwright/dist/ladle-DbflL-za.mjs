@@ -4,9 +4,10 @@ import { z } from "zod";
 import { arch, platform, release } from "node:os";
 import { decode } from "@jimp/pngjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { toUSVString } from "node:util";
 import { caseFold } from "unicode-case-folding";
+import { lstatSync } from "node:fs";
 import { createServer } from "node:http";
 // ../shared/src/billing.ts
 /**
@@ -216,6 +217,25 @@ const CaptureEvidenceSchema = z.object({
 /** Rerun from the original working directory. Paths and titles stay local by default. */
 const text = z.string().min(1).max(1024).regex(/^[^\p{Cc}]+$/u);
 const relativeFile = text.refine((value) => !/^(?:\/|[a-z]:)|\\|(?:^|\/)\.\.(?:\/|$)/i.test(value));
+const resourceReference = /(?:\/\/\S|(?:data|blob):|[a-z][a-z\d+.-]*:\S|[?&][^\s=]+=)/i;
+/** Ladle source locations are relative to the project that built meta.json. */
+const localPath = relativeFile.refine((path) => !/[:?#&]|\/\//.test(path));
+const LadleLocationSchema = z.object({
+	file: localPath,
+	line: z.number().int().positive()
+});
+const LadleReplaySchema = z.object({
+	/** A checkout-relative build directory or a local development server origin. */
+	source: z.union([localPath, z.string().regex(/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/)]),
+	viewports: z.array(z.string().regex(/^[\w.-]+=\d+x\d+(?:@\d+(?:\.\d+)?)?$/)).max(128).optional(),
+	timeout: z.number().min(1).optional(),
+	single_frame: z.literal(true).optional()
+});
+const LadleCaptureSchema = z.object({
+	story: relativeFile.regex(/^[^*:?"<>|]+$/).refine((id) => !resourceReference.test(id)),
+	location: LadleLocationSchema.optional(),
+	replay: LadleReplaySchema.optional()
+});
 const CaptureRerunSchema = z.object({
 	config: relativeFile.nullable(),
 	file: relativeFile,
@@ -232,8 +252,12 @@ const ReportableCaptureRerunSchema = CaptureRerunSchema.refine((rerun) => {
 		...paths,
 		rerun.project,
 		...rerun.title_path
-	].every((value) => !/(?:\/\/\S|(?:data|blob):|[a-z][a-z\d+.-]*:\S|[?&][^\s=]+=)/i.test(value));
+	].every((value) => !resourceReference.test(value));
 }, "a replay selector must not contain URLs or signed resource parameters");
+/** Keep each metadata-derived label or diagnostic on one terminal line. JSON keeps the raw value. */
+function displayLine(value) {
+	return value.replace(/[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/gu, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
 const MOTION_NOTE = {
 	unchecked: "The capture sampled one frame. Motion was not checked.",
 	none: "The sampled frames match: no pixel differs by more than the default comparison threshold.",
@@ -1622,6 +1646,8 @@ const SidecarEntrySchema = z.object({
 * directory has any, it uploads only the PNGs that have one, under the name the sidecar gives.
 */
 const SIDECAR_SUFFIX = ".visualtests.json";
+/** Presence in a capture workspace means its staged files are unsafe to upload. */
+const LADLE_CAPTURE_MARKER = ".visualtests-ladle-in-progress";
 /** The Playwright test that wrote a screenshot. Kept out of what is uploaded. */
 const SidecarTestSchema = z.object({
 	/** Playwright's `testId`; it differs between `--repeat-each` repeats. */
@@ -1645,7 +1671,9 @@ const ScreenshotSidecarSchema = SidecarEntrySchema.extend({
 	sha256: Sha256Schema.optional(),
 	test: SidecarTestSchema.optional(),
 	capture_evidence: CaptureEvidenceSchema.optional(),
-	rerun: CaptureRerunSchema.optional()
+	rerun: CaptureRerunSchema.optional(),
+	/** Local Ladle story identity and capture settings. Never uploaded. */
+	ladle: LadleCaptureSchema.optional().catch(void 0)
 });
 z.object({
 	version: z.literal(1),
@@ -1801,7 +1829,7 @@ function sidecarPath(outDir, name) {
 async function writeScreenshot(outDir, name, bytes, entry, test) {
 	return (await writeCapture(outDir, name, bytes, entry, test)).path;
 }
-async function writeCapture(outDir, name, bytes, entry, test) {
+async function writeCapture(outDir, name, bytes, entry, test, logicalName = name) {
 	const png = join(outDir, `${name}.png`);
 	const sidecar = sidecarPath(outDir, name);
 	const directory = dirname(png);
@@ -1812,7 +1840,7 @@ async function writeCapture(outDir, name, bytes, entry, test) {
 	const sidecarTemp = join(directory, `.s${token}.tmp`);
 	const content = {
 		version: 2,
-		name,
+		name: logicalName,
 		sha256: createHash("sha256").update(bytes).digest("hex"),
 		...entry,
 		...test ? { test } : {}
@@ -2980,7 +3008,7 @@ function screenshot(page, name, options = {}) {
 	return captureScreenshot(page, name, options);
 }
 /** The fixture can also attach the already-masked samples to the runner's report on a warning. */
-async function captureScreenshot(page, name, options, report) {
+async function captureScreenshot(page, name, options, report, diskName = name) {
 	const nameError = screenshotNameError(name);
 	if (nameError) throw new Error(nameError);
 	const outDir = options.outDir ?? "visualtests";
@@ -3115,13 +3143,14 @@ async function captureScreenshot(page, name, options, report) {
 		motion
 	};
 	const unstable = motion === "outside_ignore" || motion === "geometry_changed" || motion === "unavailable";
-	const { path, sidecar } = await writeCapture(outDir, name, bytes, {
+	const { path, sidecar } = await writeCapture(outDir, diskName, bytes, {
 		ignore,
 		meta,
 		capture_evidence: evidence,
+		ladle: options.ladle,
 		rerun: report?.rerun,
 		...unstable ? { unstable } : {}
-	}, options.test);
+	}, options.test, name);
 	if (report && (unstable || stabilized.timedOut.length || unmet.length || evidence.readiness.unstabilized_frames || evidence.readiness.unfrozen_images)) {
 		await report.attach(`${name} capture diagnostics`, {
 			body: JSON.stringify(captureReport(sidecar, name)),
@@ -3231,6 +3260,66 @@ async function captureMeta(page, width, height, scale) {
 		arch: arch()
 	};
 }
+// src/ladle-output.ts
+/** Stage on the destination volume. Both ".vt/new" and ".vt/old" are as short as "stories",
+* including the separator, so a suite that fits at its final path also fits while it is moved. */
+async function publishLadleSuite(outDir, render) {
+	const live = join(outDir, "stories");
+	const work = join(outDir, ".vt");
+	const stage = join(work, "new");
+	const backup = join(work, "old");
+	await mkdir(dirname(live), { recursive: true });
+	await mkdir(work);
+	let state = "staging";
+	try {
+		await writeFile(join(work, LADLE_CAPTURE_MARKER), "");
+		await mkdir(stage);
+		const complete = await render(stage);
+		const previous = lstatSync(live, { throwIfNoEntry: false });
+		if (!complete && previous) return { published: false };
+		if (previous) {
+			await rename(live, backup);
+			state = "backed-up";
+		}
+		try {
+			await rename(stage, live);
+		} catch (error) {
+			if (previous) {
+				await rename(backup, live);
+				state = "staging";
+			}
+			throw error;
+		}
+		state = "published";
+	} finally {
+		if (state === "staging") {
+			await rm(stage, {
+				recursive: true,
+				force: true
+			});
+			await rm(work, {
+				recursive: true,
+				force: true
+			});
+		}
+	}
+	try {
+		await rm(backup, {
+			recursive: true,
+			force: true
+		});
+		await rm(work, {
+			recursive: true,
+			force: true
+		});
+		return { published: true };
+	} catch (error) {
+		return {
+			published: true,
+			cleanupWarning: `Published ${live}. Cleanup of ${work} failed: ${error.message}. Move the remaining workspace outside the output before retrying or uploading.`
+		};
+	}
+}
 // src/serve.ts
 const TYPES = {
 	".html": "text/html; charset=utf-8",
@@ -3254,28 +3343,47 @@ const TYPES = {
 * `index.html`; anything outside the directory or missing is a 404.
 */
 async function serveStatic(dir) {
-	const root = resolve(dir);
+	const root = await realpath(resolve(dir));
+	let refusedAsset;
+	const pending = /* @__PURE__ */ new Set();
 	const server = createServer((request, response) => {
-		respond(root, request, response);
+		const task = respond(root, request, response, (pathname) => {
+			refusedAsset = pathname;
+		});
+		pending.add(task);
+		task.finally(() => pending.delete(task));
 	});
 	await new Promise((done) => server.listen(0, "127.0.0.1", done));
 	const { port } = server.address();
 	return {
+		get refusedAsset() {
+			return refusedAsset;
+		},
 		url: `http://127.0.0.1:${port}/`,
-		close: () => new Promise((done) => {
-			server.closeAllConnections();
-			server.close(() => done());
-		})
+		close: async () => {
+			await new Promise((done) => {
+				server.close(() => done());
+				server.closeAllConnections();
+			});
+			await Promise.all(pending);
+		}
 	};
 }
 /** Answers one request; never rejects, so the server's listener can ignore its promise. */
-async function respond(root, request, response) {
+async function respond(root, request, response, refuse) {
 	try {
 		const pathname = decodeURIComponent(new URL(request.url, "http://localhost").pathname);
-		const path = normalize(join(root, pathname.endsWith("/") ? `${pathname}index.html` : pathname));
-		if (!path.startsWith(root + sep)) throw new Error("outside the build");
+		const asset = join(root, pathname.endsWith("/") ? `${pathname}index.html` : pathname);
+		const withinBuild = (path) => {
+			if (!path.startsWith(root + sep)) {
+				refuse(pathname);
+				throw new Error("outside the build");
+			}
+			return path;
+		};
+		const path = withinBuild(await realpath(withinBuild(asset)));
 		const body = await readFile(path);
-		response.writeHead(200, { "content-type": TYPES[extname(path)] ?? "application/octet-stream" });
+		response.writeHead(200, { "content-type": TYPES[extname(asset)] ?? "application/octet-stream" });
 		response.end(body);
 	} catch {
 		response.writeHead(404, { "content-type": "text/plain" });
@@ -3326,13 +3434,17 @@ const StoryOptionsSchema = z.object({
 	/** Maximum wait for `settleMs` in milliseconds (default 5000). */
 	settleTimeout: z.number().int().positive().optional()
 }).strict();
-const MetaJsonSchema = z.object({ stories: z.record(z.string(), z.object({ meta: z.record(z.string(), z.unknown()).optional() })) });
+const MetaJsonSchema = z.object({ stories: z.record(z.string(), z.object({
+	meta: z.record(z.string(), z.unknown()).optional(),
+	filePath: z.unknown().optional(),
+	locStart: z.unknown().optional()
+})) });
 /**
 * Capture every Ladle story at every viewport into `<outDir>/stories/<story id>/<viewport>.png`,
 * with the same stabilisation as `screenshot`, each with its sidecar `<viewport>.png.visualtests.json`.
 *
 * A story that throws, renders nothing, can't be found or never finishes rendering is reported in
-* `failed` with the reason; the other stories are still captured.
+* `failed` with the reason. A failed refresh preserves the old suite. A first capture keeps successful stories.
 */
 async function captureLadle(options) {
 	const log = options.log ?? (() => {});
@@ -3349,26 +3461,45 @@ async function captureLadle(options) {
 			failed
 		};
 		if (!tasks.length && failed.length) return result;
+		const replay = ladleReplay(options);
 		log(`Capturing ${tasks.length} screenshot(s) of ${storyCount} stories`);
-		await checkDestinationLengths(options.outDir, tasks);
-		await rm(join(options.outDir, "stories"), {
-			recursive: true,
-			force: true
-		});
-		await pool(tasks, options.concurrency ?? 4, async (task) => {
-			const { name } = task;
-			try {
-				const shot = await captureStory(browser, base, name, task.id, task.options, task.viewport, options);
-				result.captured.push(shot);
-				log(`${shot.unstable ? "unstable " : ""}${name}`);
-			} catch (error) {
-				result.failed.push({
-					name,
-					error: error.message
+		const publication = await publishLadleSuite(options.outDir, async (stage) => {
+			await checkDestinationLengths(options.outDir, stage, tasks);
+			await pool(tasks, options.concurrency ?? 4, async (task) => {
+				const { name } = task;
+				let shot;
+				try {
+					shot = await captureStory(browser, base, task, {
+						...options,
+						outDir: stage
+					}, replay);
+				} catch (error) {
+					result.failed.push({
+						name,
+						error: error.message
+					});
+					log(`failed ${name}: ${error.message}`);
+					return;
+				}
+				result.captured.push({
+					...shot,
+					path: join(options.outDir, `${name}.png`)
 				});
-				log(`failed ${name}: ${error.message}`);
+				log(`${shot.unstable ? "unstable " : ""}${name}`);
+			});
+			if (server) {
+				await server.close();
+				const refused = server.refusedAsset;
+				server = void 0;
+				if (refused) throw new Error(`Ladle requested ${JSON.stringify(refused)}, which resolves outside the build. Include the asset in the build directory.`);
 			}
+			return result.failed.length === 0;
 		});
+		if (publication.cleanupWarning) result.cleanupWarning = publication.cleanupWarning;
+		if (!publication.published) {
+			result.captured = [];
+			log("Capture failed. Kept the previous stories directory.");
+		}
 		const byName = (a, b) => a.name < b.name ? -1 : 1;
 		result.captured.sort(byName);
 		result.failed.sort(byName);
@@ -3438,8 +3569,8 @@ function planStories(stories, options) {
 				continue;
 			}
 			tasks.push({
+				...story,
 				name,
-				id: story.id,
 				options: parsed.data,
 				viewport
 			});
@@ -3471,7 +3602,7 @@ function checkOutputPaths(tasks) {
 }
 /** Probe the longest final paths on the capture host. POSIX counts bytes and Windows counts UTF-16 units.
 * The temporary files share the sidecar's directory and fit within its path length. */
-async function checkDestinationLengths(outDir, tasks) {
+async function checkDestinationLengths(outDir, stage, tasks) {
 	let longestByBytes = "";
 	let longestByUnits = "";
 	let maxBytes = 0;
@@ -3486,24 +3617,14 @@ async function checkDestinationLengths(outDir, tasks) {
 	}
 	if (!longestByUnits) return;
 	const stories = join(outDir, "stories");
-	const root = dirname(stories);
-	await mkdir(root, { recursive: true });
-	const probe = await mkdtemp(join(root, "v"));
-	try {
-		for (const target of /* @__PURE__ */ new Set([longestByBytes, longestByUnits])) {
-			const path = join(probe, relative(stories, target));
-			await mkdir(dirname(path), { recursive: true });
-			try {
-				await lstat(path);
-			} catch (error) {
-				if (error.code !== "ENOENT") throw error;
-			}
+	for (const target of /* @__PURE__ */ new Set([longestByBytes, longestByUnits])) {
+		const path = join(stage, relative(stories, target));
+		await mkdir(dirname(path), { recursive: true });
+		try {
+			await lstat(path);
+		} catch (error) {
+			if (error.code !== "ENOENT") throw error;
 		}
-	} finally {
-		await rm(probe, {
-			recursive: true,
-			force: true
-		});
 	}
 }
 function outputPathKey(destination) {
@@ -3526,7 +3647,11 @@ function parseStories(text, source) {
 	if (!parsed.success) throw new Error(`${source}: not a Ladle meta.json`);
 	return Object.entries(parsed.data.stories).map(([id, story]) => ({
 		id,
-		options: story.meta?.visualtests ?? {}
+		options: story.meta?.visualtests ?? {},
+		location: LadleLocationSchema.safeParse({
+			file: story.filePath,
+			line: story.locStart
+		}).data
 	})).sort((a, b) => a.id < b.id ? -1 : 1);
 }
 /** Whether a story id passes the include and exclude patterns (`*` matches anything). */
@@ -3553,7 +3678,18 @@ function storyViewports(story, viewports) {
 	}
 	return chosen;
 }
-async function captureStory(browser, base, name, id, story, viewport, options) {
+function ladleReplay(options) {
+	if (options.browser || options.freeze !== void 0) return void 0;
+	const source = options.buildDir ? normalize(relative(process.cwd(), options.buildDir)).split(sep).join("/") : options.url;
+	return LadleReplaySchema.safeParse({
+		source,
+		viewports: options.viewports?.map(({ name, width, height, deviceScaleFactor }) => `${name}=${width}x${height}${deviceScaleFactor === void 0 ? "" : `@${deviceScaleFactor}`}`),
+		timeout: options.timeout,
+		single_frame: options.checkStability === false || void 0
+	}).data;
+}
+async function captureStory(browser, base, task, options, replay) {
+	const { id, name, viewport, options: story } = task;
 	const context = await browser.newContext({
 		viewport: {
 			width: viewport.width,
@@ -3570,7 +3706,7 @@ async function captureStory(browser, base, name, id, story, viewport, options) {
 		url.searchParams.set("mode", "preview");
 		await page.goto(url.toString());
 		await waitForStory(page, id, story.waitFor, options.timeout ?? 15e3);
-		return await screenshot(page, name, {
+		return await captureScreenshot(page, name, {
 			outDir: options.outDir,
 			fullPage: story.fullPage ?? true,
 			mask: story.mask,
@@ -3581,8 +3717,13 @@ async function captureStory(browser, base, name, id, story, viewport, options) {
 			meta: {
 				story: id,
 				viewport_name: viewport.name
-			}
-		});
+			},
+			ladle: LadleCaptureSchema.safeParse({
+				story: id,
+				location: task.location,
+				replay
+			}).data
+		}, void 0, name.slice(8));
 	} finally {
 		await context.close();
 	}
@@ -3632,6 +3773,7 @@ async function pool(items, limit, work) {
 	const worker = async () => {
 		while (next < items.length) await work(items[next++]);
 	};
-	await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+	const results = await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+	for (const result of results) if (result.status === "rejected") throw result.reason;
 }
-export { writeScreenshot as C, ReportableCaptureRerunSchema as E, sidecarPath as S, toIgnoreRects as T, geometry as _, listStories as a, stabilize as b, waitForStory as c, captureMeta as d, captureScreenshot as f, freeze as g, FROZEN_TIME as h, listLadleCaptures as i, watchStoryPage as l, screenshot as m, StoryOptionsSchema as n, selected as o, formatAnimatedImagesMeta as p, captureLadle as r, storyViewports as s, DEFAULT_VIEWPORTS as t, serveStatic as u, restore as v, documentOrigin as w, readSidecarFile as x, sanitizeUrl as y };
+export { writeScreenshot as C, displayLine as D, ReportableCaptureRerunSchema as E, sidecarPath as S, toIgnoreRects as T, geometry as _, listStories as a, stabilize as b, waitForStory as c, captureMeta as d, captureScreenshot as f, freeze as g, FROZEN_TIME as h, listLadleCaptures as i, watchStoryPage as l, screenshot as m, StoryOptionsSchema as n, selected as o, formatAnimatedImagesMeta as p, captureLadle as r, storyViewports as s, DEFAULT_VIEWPORTS as t, serveStatic as u, restore as v, documentOrigin as w, readSidecarFile as x, sanitizeUrl as y };
