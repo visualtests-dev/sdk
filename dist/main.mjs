@@ -1,5 +1,5 @@
 import { parseArgs } from "node:util";
-import { n as listLadleCaptures, o as displayLine, t as captureLadle } from "./ladle-CtYt1wL1.mjs";
+import { n as listLadleCaptures, r as validateLadleShard, s as displayLine, t as captureLadle } from "./ladle-5eCbXb5h.mjs";
 // src/cli.ts
 const CAPTURE_USAGE = `Usage:
   visualtests-capture ladle <url|build dir> --out <dir> [options]
@@ -20,6 +20,7 @@ Options:
                          (default desktop=1280x800 and mobile=390x844)
   --include <pattern>    story ids to capture, * matches anything; repeatable
   --exclude <pattern>    story ids to leave out; repeatable
+  --shard <i>/<n>        capture one 1-based shard of the selected stories
   --concurrency <n>      pages captured at once (default 4)
   --timeout <ms>         how long a story may take to render (default 15000)
   --no-stability-check   capture once instead of twice
@@ -37,6 +38,16 @@ function parseViewport(spec) {
 		height: Number(height),
 		...scale ? { deviceScaleFactor: Number(scale) } : {}
 	};
+}
+function parseShard(spec) {
+	const match = /^(\d+)\/(\d+)$/.exec(spec);
+	if (!match) throw new Error("expected --shard <index>/<total>");
+	const shard = {
+		index: Number(match[1]),
+		total: Number(match[2])
+	};
+	validateLadleShard(shard);
+	return shard;
 }
 async function runCaptureCli(argv, deps) {
 	let options;
@@ -62,6 +73,7 @@ async function runCaptureCli(argv, deps) {
 					type: "string",
 					multiple: true
 				},
+				shard: { type: "string" },
 				concurrency: {
 					type: "string",
 					default: "4"
@@ -94,6 +106,7 @@ async function runCaptureCli(argv, deps) {
 			...values.viewport ? { viewports: values.viewport.map(parseViewport) } : {},
 			include: values.include,
 			exclude: values.exclude,
+			...values.shard === void 0 ? {} : { shard: parseShard(values.shard) },
 			concurrency,
 			timeout,
 			checkStability: !values["no-stability-check"],

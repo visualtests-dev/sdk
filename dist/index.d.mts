@@ -1,5 +1,11 @@
-import { Browser, Fixtures, Locator, Page, PlaywrightTestArgs, PlaywrightTestOptions, PlaywrightWorkerArgs, PlaywrightWorkerOptions, TestInfo, expect } from "@playwright/test";
 import { z } from "zod";
+import { Browser, Fixtures, Locator, Page, PlaywrightTestArgs, PlaywrightTestOptions, PlaywrightWorkerArgs, PlaywrightWorkerOptions, TestInfo, expect } from "@playwright/test";
+declare const RendererEnvironmentSchema: z.ZodObject<{
+  os: z.ZodString;
+  os_release: z.ZodOptional<z.ZodString>;
+  arch: z.ZodOptional<z.ZodString>;
+}, z.core.$strip>;
+type RendererEnvironment = z.infer<typeof RendererEnvironmentSchema>;
 declare const CaptureEvidenceSchema: z.ZodObject<{
   version: z.ZodLiteral<1>;
   target: z.ZodEnum<{
@@ -9,6 +15,27 @@ declare const CaptureEvidenceSchema: z.ZodObject<{
   }>;
   width: z.ZodNumber;
   height: z.ZodNumber;
+  environment: z.ZodOptional<z.ZodObject<{
+    browser: z.ZodNullable<z.ZodObject<{
+      name: z.ZodString;
+      version: z.ZodString;
+    }, z.core.$strip>>;
+    viewport: z.ZodObject<{
+      width: z.ZodNumber;
+      height: z.ZodNumber;
+      device_scale_factor: z.ZodNumber;
+    }, z.core.$strip>;
+    runner: z.ZodObject<{
+      os: z.ZodString;
+      os_release: z.ZodNullable<z.ZodString>;
+      arch: z.ZodString;
+    }, z.core.$strip>;
+    renderer: z.ZodNullable<z.ZodObject<{
+      os: z.ZodString;
+      os_release: z.ZodOptional<z.ZodString>;
+      arch: z.ZodOptional<z.ZodString>;
+    }, z.core.$strip>>;
+  }, z.core.$strip>>;
   geometry: z.ZodOptional<z.ZodObject<{
     document_origin_css: z.ZodNullable<z.ZodTuple<[z.ZodNumber, z.ZodNumber], null>>;
     device_scale_factor: z.ZodNumber;
@@ -131,6 +158,8 @@ interface CaptureOptions extends StabilizeOptions {
   ignore?: readonly Target[];
   /** Capture twice and mark the screenshot `unstable` for geometry changes or visible motion outside `ignore` (default true). */
   checkStability?: boolean;
+  /** Host details supplied by the caller that provisions the browser. */
+  rendererEnvironment?: RendererEnvironment;
   /** Extra metadata recorded with the screenshot. */
   meta?: Meta;
 }
@@ -195,6 +224,11 @@ interface Viewport {
   /** Device pixels per CSS pixel (default 1). */
   deviceScaleFactor?: number;
 }
+interface LadleShard {
+  /** One-based index, as in Playwright's --shard. */
+  index: number;
+  total: number;
+}
 interface CaptureLadleOptions {
   /** A running Ladle (`ladle serve` or `ladle preview`). Give this or `buildDir`. */
   url?: string;
@@ -208,12 +242,16 @@ interface CaptureLadleOptions {
   include?: readonly string[];
   /** Story id patterns to leave out. */
   exclude?: readonly string[];
+  /** Assign whole stories to one of the upload's shards after filtering. */
+  shard?: LadleShard;
   /** Pages captured at once (default 4). */
   concurrency?: number;
   /** How long a story may take to render (default 15 s). */
   timeout?: number;
   /** Use this browser instead of launching Chromium. */
   browser?: Browser;
+  /** Host details for a caller-provided browser. */
+  rendererEnvironment?: RendererEnvironment;
   /** What to freeze; `false` freezes nothing (default: `Date` and `Math.random`). */
   freeze?: FreezeOptions | false;
   /** Capture twice and mark differing screenshots unstable (default true). */
@@ -241,4 +279,4 @@ interface CaptureLadleResult {
  * `failed` with the reason. A failed refresh preserves the old suite. A first capture keeps successful stories.
  */
 export declare function captureLadle(options: CaptureLadleOptions): Promise<CaptureLadleResult>;
-export { type CaptureLadleOptions, type CaptureLadleResult, type CaptureResult, type FreezeOptions, type ScreenshotOptions, type Target, type Visualtests, type VisualtestsOptions, expect };
+export { type CaptureLadleOptions, type CaptureLadleResult, type CaptureResult, type FreezeOptions, type LadleShard, type RendererEnvironment, type ScreenshotOptions, type Target, type Visualtests, type VisualtestsOptions, expect };
