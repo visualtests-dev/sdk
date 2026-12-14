@@ -1,5 +1,5 @@
 import { parseArgs } from "node:util";
-import { n as listLadleCaptures, o as displayLine, t as captureLadle } from "./ladle-DMZvuhEQ.mjs";
+import { n as listLadleCaptures, o as displayLine, t as captureLadle } from "./ladle-BP5zindn.mjs";
 // src/cli.ts
 const CAPTURE_USAGE = `Usage:
   visualtests-capture ladle <url|build dir> --out <dir> [options]
