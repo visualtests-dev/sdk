@@ -39,6 +39,7 @@ import { expect, test } from "@visualtests/playwright";
 
 test("pricing page", async ({ page, visualtests }) => {
 	await page.goto("/pricing");
+	await expect(page.getByRole("row", { name: /Pro plan/ })).toBeVisible();
 	await visualtests.screenshot("pages/pricing", {
 		fullPage: true,
 		mask: [".live-chat", page.getByTestId("avatar")], // painted over and ignored
@@ -46,6 +47,9 @@ test("pricing page", async ({ page, visualtests }) => {
 	});
 });
 ```
+
+Here the Pro plan row appears when pricing data has loaded. Use a Playwright assertion for the
+content your own test needs to see. A loading screen can look identical in two successive captures.
 
 ```ts
 // playwright.config.ts: options for the fixture
@@ -136,10 +140,12 @@ export default {
 	meta: { visualtests: { viewports: ["desktop"] } }, // names from the capture's list, or { name, width, height, deviceScaleFactor }
 } satisfies StoryDefault;
 
-Dashboard.meta = { visualtests: { mask: [".clock"], ignore: [".sparkline"], waitFor: ".chart svg" } };
+Dashboard.meta = { visualtests: { mask: [".clock"], ignore: [".sparkline"], waitFor: ".chart[data-ready=true]" } };
 Experimental.meta = { visualtests: { skip: "not ready" } };
 Modal.meta = { visualtests: { fullPage: false } };
 ```
+
+In this example the story sets `data-ready="true"` on the chart when its series have rendered.
 
 A story that throws, renders nothing, isn't found, never finishes rendering, or has invalid
 options is reported with the reason and the run exits 1; every other story is still captured.
