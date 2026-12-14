@@ -628,6 +628,8 @@ const ReferenceReasonSchema = z.discriminatedUnion("code", [
 	}),
 	z.object({ code: z.literal("ancestors_too_old") })
 ]);
+/** A caller-reported, versioned SDK identifier for diagnostics. */
+const SdkClientSchema = z.string().max(128).regex(/^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*@[0-9A-Za-z][0-9A-Za-z.+-]*$/);
 /** A build as the API returns it. */
 const BuildSchema = z.object({
 	id: z.string(),
@@ -639,6 +641,8 @@ const BuildSchema = z.object({
 	pr: z.number().int().positive().nullable(),
 	/** The pull request's head commit, where its check run is; null without `github` at create. */
 	head_sha: z.string().nullable(),
+	/** The SDK that created the build, when it identified itself. */
+	client: SdkClientSchema.optional(),
 	status: z.enum(BUILD_STATUSES),
 	/** Why a build failed, when it did. */
 	error: z.string().nullable(),
