@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
-import { readFile, readdir } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { parseArgs, promisify } from "node:util";
 import { z } from "zod";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { createReadStream } from "node:fs";
-import { basename, join, relative, sep } from "node:path";
 import { arrayBuffer } from "node:stream/consumers";
 // ../shared/src/api/endpoint.ts
 /** The path with its parameters filled in, each URI-encoded. */
@@ -184,6 +186,106 @@ const LIMITS = {
 	rerunSettleMinMs: 3e5,
 	rerunSettleMaxMs: 18e5
 };
+// ../shared/src/diagnostics.ts
+/** Bounded observations made by the capture SDK. Application-specific readiness is known by the test. */
+const CAPTURE_WAITS = [
+	"networkIdle",
+	"assets",
+	"media",
+	"layout",
+	"domSettle"
+];
+const waits = z.array(z.enum(CAPTURE_WAITS)).max(CAPTURE_WAITS.length).refine((stages) => new Set(stages).size === stages.length);
+/** Null represents a non-finite caller setting (for example, unlimited layout checks). */
+const CaptureWaitSettingsSchema = z.object({
+	networkIdleTimeout: z.number().nullable(),
+	assetTimeout: z.number().nullable(),
+	layoutChecks: z.number().nullable(),
+	layoutInterval: z.number().nullable(),
+	settleMs: z.number().nullable(),
+	settleTimeout: z.number().nullable()
+});
+const motion = z.enum([
+	"unchecked",
+	"none",
+	"ignored_only",
+	"outside_ignore",
+	"geometry_changed",
+	"unavailable"
+]);
+const CaptureEvidenceSchema = z.object({
+	version: z.literal(1),
+	target: z.enum([
+		"viewport",
+		"full_page",
+		"locator"
+	]),
+	width: z.number().int().positive(),
+	height: z.number().int().positive(),
+	geometry: z.object({
+		document_origin_css: z.tuple([z.number(), z.number()]).nullable(),
+		device_scale_factor: z.number().positive()
+	}).optional(),
+	frames_sampled: z.union([z.literal(1), z.literal(2)]),
+	readiness: z.object({
+		checked: waits,
+		settings: CaptureWaitSettingsSchema.optional(),
+		timed_out: waits,
+		/** Checks that returned without reaching their readiness condition or deadline. */
+		unmet: waits.optional(),
+		application: z.literal("unknown"),
+		unstabilized_frames: z.number().int().positive().optional(),
+		unfrozen_images: z.number().int().positive().optional()
+	}).refine((record) => [...record.timed_out, ...record.unmet ?? []].every((stage) => record.checked.includes(stage))),
+	motion
+}).refine((record) => record.frames_sampled === 1 ? record.motion === "unchecked" || record.motion === "geometry_changed" : record.motion !== "unchecked");
+/** Rerun from the original working directory. Paths and titles stay local by default. */
+const text = z.string().min(1).max(1024).regex(/^[^\p{Cc}]+$/u);
+const relativeFile = text.refine((value) => !/^(?:\/|[a-z]:)|\\|(?:^|\/)\.\.(?:\/|$)/i.test(value));
+const CaptureRerunSchema = z.object({
+	config: relativeFile.nullable(),
+	file: relativeFile,
+	line: z.number().int().positive(),
+	project: z.string().max(256).regex(/^[^\p{Cc}]*$/u),
+	title_path: z.array(text).min(1).max(40),
+	/** Known empty tag set, so an exact grep cannot also match title or tag text from another test. */
+	untagged: z.literal(true).optional()
+});
+/** Suppress all replay fields together when a private URL could be disclosed by the selector. */
+const ReportableCaptureRerunSchema = CaptureRerunSchema.refine((rerun) => {
+	const paths = [rerun.file, rerun.config ?? rerun.file];
+	return paths.every((path) => !/[:?#]/.test(path)) && [
+		...paths,
+		rerun.project,
+		...rerun.title_path
+	].every((value) => !/(?:\/\/\S|(?:data|blob):|[a-z][a-z\d+.-]*:\S|[?&][^\s=]+=)/i.test(value));
+}, "a replay selector must not contain URLs or signed resource parameters");
+const MOTION_NOTE = {
+	unchecked: "The capture sampled one frame. Motion was not checked.",
+	none: "The sampled frames have identical pixels.",
+	ignored_only: "Only pixels within the recorded ignore regions changed.",
+	outside_ignore: "Pixels changed outside the recorded ignore regions.",
+	geometry_changed: "The capture dimensions or ignore boundaries changed during sampling.",
+	unavailable: "The two frames could not be compared. The capture is marked unstable."
+};
+function describeCaptureEvidence(evidence) {
+	if (!evidence) return "Readiness checks and sampled motion are unavailable for this capture.";
+	const { checked, timed_out, unmet, unfrozen_images, unstabilized_frames } = evidence.readiness;
+	const lines = [];
+	if (checked.length) {
+		lines.push(`Checked ${checked.join(", ")}.`);
+		if (timed_out.length) lines.push(`Waits that timed out: ${timed_out.join(", ")}.`);
+		if (unmet?.length) lines.push(`Readiness conditions left unmet: ${unmet.join(", ")}.`);
+		if (!timed_out.length && !unmet?.length) lines.push("All recorded waits completed.");
+	} else lines.push("No readiness checks were recorded.");
+	if (unstabilized_frames) lines.push(`Child frames left unstabilized: ${unstabilized_frames}.`);
+	if (unfrozen_images) lines.push(`Animated images left unfrozen: ${unfrozen_images}.`);
+	return [
+		...lines,
+		"Application readiness is unknown.",
+		MOTION_NOTE[evidence.motion]
+	].join(" ");
+}
 // ../shared/src/schemas.ts
 const Sha256Schema = z.string().regex(/^[0-9a-f]{64}$/, "must be a lowercase hex SHA-256");
 const CommitShaSchema = z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/, "must be a full git commit SHA");
@@ -199,7 +301,20 @@ const RectSchema = z.tuple([
 	z.number().int().positive(),
 	z.number().int().positive()
 ]);
+/** Selectors containing URLs, non-portable paths or oversized titles are useful only in the local report. */
+const SharedCaptureRerunSchema = ReportableCaptureRerunSchema.refine((rerun) => JSON.stringify(rerun).length <= 2048, "selectors shared with reviewers must fit in 2048 characters");
+/** The public subset of a capture sidecar. Frame files stay local. The test selector is optional. */
+const captureFields = {
+	capture_evidence: CaptureEvidenceSchema.optional(),
+	rerun_selector: SharedCaptureRerunSchema.optional()
+};
+/** A diagnostic record describes the stored PNG, in the crop and device scale of that capture. */
+function captureSizeMatches(shot) {
+	const evidence = shot.capture_evidence;
+	return evidence === void 0 || evidence.width === shot.width && evidence.height === shot.height;
+}
 const ScreenshotEntrySchema = z.object({
+	...captureFields,
 	name: ScreenshotNameSchema,
 	sha256: Sha256Schema,
 	width: z.number().int().min(1).max(LIMITS.maxWidth),
@@ -210,7 +325,7 @@ const ScreenshotEntrySchema = z.object({
 		z.number(),
 		z.boolean()
 	])).optional()
-});
+}).refine(captureSizeMatches, "capture evidence dimensions must match the PNG");
 /**
 * Where a pull request build's result goes on GitHub. `head_sha` is the pull request's head commit
 * (`pull_request.head.sha` in the event), which the check run is posted on: on a `pull_request` run
@@ -254,7 +369,17 @@ const CreateBuildSchema = z.object({
 	message: "rerun_of needs a nonce of this build's own, other than the one it names",
 	path: ["rerun_of"]
 });
-const RegisterShardSchema = z.object({ screenshots: z.array(ScreenshotEntrySchema).max(LIMITS.screenshotsPerBuild).refine((entries) => new Set(entries.map((entry) => entry.name)).size === entries.length, "names must be unique") });
+/**
+* A screenshot as registered: within the pixel limit too, which is refused here rather than when
+* its bytes arrive. Only registration checks it: manifests stored before it still parse.
+*/
+const RegisteredEntrySchema = ScreenshotEntrySchema.superRefine(({ width, height }, ctx) => {
+	if (width * height > LIMITS.maxPixels) ctx.addIssue({
+		code: "custom",
+		message: `${width}x${height} is over the ${LIMITS.maxPixels} pixel limit`
+	});
+});
+const RegisterShardSchema = z.object({ screenshots: z.array(RegisteredEntrySchema).max(LIMITS.screenshotsPerBuild).refine((entries) => new Set(entries.map((entry) => entry.name)).size === entries.length, "names must be unique") });
 z.object({
 	version: z.literal(1),
 	images: z.array(z.object({
@@ -307,7 +432,30 @@ const ENTRY_STATUSES = [
 	"added",
 	"removed"
 ];
+const comparisonAge = z.number().int().min(1).max(20);
+const historyCount = z.number().int().min(0).max(20);
+const RecentComparisonsSchema = z.object({
+	compared: historyCount,
+	changes: z.array(z.object({
+		age: comparisonAge,
+		fingerprint: z.string().optional()
+	})).max(20),
+	unstable: z.array(comparisonAge).max(20)
+});
+/** Current test names and their base-branch history, without image locations or diff data. */
+const TestSummarySchema = z.object({
+	name: z.string(),
+	compared: historyCount,
+	/** Ages of changes, newest first. Age 1 is the latest successful comparison. */
+	changes: z.array(comparisonAge).max(20),
+	/** Largest number of matching diffs, or zero if none repeated. */
+	repeated: historyCount,
+	unstable: historyCount
+});
+const TestListSchema = z.array(TestSummarySchema);
 const ResultEntrySchema = z.object({
+	...captureFields,
+	recent_comparisons: RecentComparisonsSchema.optional(),
 	name: z.string(),
 	status: z.enum(ENTRY_STATUSES),
 	head: LocationSchema.nullable(),
@@ -476,6 +624,8 @@ const BuildSchema = z.object({
 	/** A CI re-run's link to the previous attempt's build; null (or absent) for any other build. */
 	rerun: RerunSchema.nullable().optional(),
 	counts: CountsSchema,
+	/** Changes when any screenshot decision changes, including swaps with equal totals. Absent before the first edit or on older builds. */
+	review_revision: z.number().int().nonnegative().optional(),
 	/** Decisions on this build's changes, approved automatically or by a reviewer. */
 	review: z.object({
 		approved: z.number().int().nonnegative(),
@@ -517,6 +667,7 @@ const ImageViewSchema = z.object({
 });
 /** One results entry as the review UI sees it. */
 const ScreenshotViewSchema = DecisionViewSchema.extend({
+	...captureFields,
 	status: z.enum(ENTRY_STATUSES),
 	head: ImageViewSchema.nullable(),
 	base: ImageViewSchema.nullable(),
@@ -590,8 +741,7 @@ const BaselineViewSchema = z.object({
 	branch: z.string(),
 	/**
 	* The newest base-branch build a pull request can compare with (passed, accepted or with changes
-	* requested); null before the base branch has one. It may be older than `REFERENCE_MAX_AGE_WEEKS`,
-	* when new builds no longer compare with it.
+	* requested), or null if none is eligible. Only legacy builds backed by packs expire by age.
 	*/
 	baseline: BuildSchema.nullable(),
 	/** The newest `BASELINE_RECENT` base-branch builds, whatever their status, newest first. */
@@ -1200,6 +1350,13 @@ const buildsResults = {
 	status: [200],
 	errors: ["results_not_ready"]
 };
+const buildsTests = {
+	...buildsResults,
+	id: "builds.tests",
+	path: "/v1/builds/{id}/tests",
+	summary: "Active screenshots in a build and their recent comparison history on the base branch.",
+	response: TestListSchema
+};
 const MAX_SCREENSHOT_PAGE = 1e3;
 const buildsScreenshots = {
 	id: "builds.screenshots",
@@ -1564,6 +1721,7 @@ const endpoints = {
 	"builds.list": buildsList,
 	"builds.get": buildsGet,
 	"builds.results": buildsResults,
+	"builds.tests": buildsTests,
 	"builds.screenshots": buildsScreenshots,
 	"builds.review": buildsReview,
 	"session.get": sessionGet,
@@ -1572,6 +1730,7 @@ const endpoints = {
 	"repos.builds.list": inRepository(buildsList, "repos.builds.list"),
 	"repos.builds.get": inRepository(buildsGet, "repos.builds.get"),
 	"repos.builds.results": inRepository(buildsResults, "repos.builds.results"),
+	"repos.builds.tests": inRepository(buildsTests, "repos.builds.tests"),
 	"repos.builds.screenshots": inRepository(buildsScreenshots, "repos.builds.screenshots"),
 	"repos.builds.review": inRepository(buildsReview, "repos.builds.review"),
 	"builds.render": buildsRender,
@@ -1886,6 +2045,41 @@ function concat(parts) {
 	}
 	return out;
 }
+// ../shared/src/capture-report.ts
+const CAPTURE_ENVIRONMENT_KEYS = [
+	"browser",
+	"browser_version",
+	"viewport",
+	"device_scale_factor",
+	"os",
+	"os_version",
+	"arch"
+];
+/** The same observations and replay identity in the local report and the repository's MCP response. */
+function captureDiagnostics(evidence, rerun) {
+	return {
+		capture_evidence: evidence ?? null,
+		explanation: describeCaptureEvidence(evidence),
+		rerun: ReportableCaptureRerunSchema.safeParse(rerun).data ?? null,
+		rerun_argv: null
+	};
+}
+/** The local CLI and Playwright attachment use the same view. User metadata may contain URLs or secrets. */
+function captureReport(sidecar, fallbackName) {
+	const environment = {};
+	for (const key of CAPTURE_ENVIRONMENT_KEYS) {
+		const value = sidecar.meta?.[key];
+		if (typeof value === "number" || typeof value === "string" && /^[\w.+-]{1,128}$/.test(value)) environment[key] = value;
+	}
+	return {
+		version: 1,
+		name: sidecar.name ?? fallbackName,
+		sha256: sidecar.sha256 ?? null,
+		ignore: sidecar.ignore,
+		environment,
+		...captureDiagnostics(sidecar.capture_evidence, sidecar.rerun)
+	};
+}
 async function encodePack(images) {
 	let offset = 0;
 	const footer = {
@@ -2078,7 +2272,9 @@ const ScreenshotSidecarSchema = SidecarEntrySchema.extend({
 	name: ScreenshotNameSchema.optional(),
 	/** The PNG this describes; upload refuses a pair that doesn't match (an interrupted capture). */
 	sha256: Sha256Schema.optional(),
-	test: SidecarTestSchema.optional()
+	test: SidecarTestSchema.optional(),
+	capture_evidence: CaptureEvidenceSchema.optional(),
+	rerun: CaptureRerunSchema.optional()
 });
 /**
 * The shared sidecar earlier versions of `@visualtests/playwright` wrote, one per directory.
@@ -3288,6 +3484,128 @@ var ApiClient = class {
 		throw new ApiError(response.status, error?.error?.code ?? "http_error", error?.error?.message ?? `${operation} failed with ${response.status}`, error?.error?.details, requestId);
 	}
 };
+// src/rerun.ts
+/** Resolve the caller's own Playwright without importing its config or installing a package. */
+async function localRunner(file) {
+	try {
+		const fromTest = createRequire(resolve(file));
+		const bin = fromTest.resolve("@playwright/test/cli");
+		const { version } = JSON.parse(await readFile(fromTest.resolve("@playwright/test/package.json"), "utf8"));
+		const [major, minor] = version.split(".").map(Number);
+		return {
+			bin,
+			testList: Number(major) > 1 || major === 1 && Number(minor) >= 56
+		};
+	} catch {
+		return null;
+	}
+}
+/** Only a local diagnosis prepares files for a replay. An archived record remains readable on any machine. */
+async function prepareRerun(rerun) {
+	if (!rerun?.untagged) return null;
+	const runner = await localRunner(rerun.file);
+	if (!runner || rerun.title_path.length < 2) return null;
+	if ([rerun.project, ...rerun.title_path].some((part) => part.trim() !== part || part.includes("›"))) return null;
+	if (!runner.testList && (rerun.title_path.length !== 2 || [rerun.project, ...rerun.title_path].some((part) => /\s/.test(part)))) return null;
+	const scratch = await mkdtemp(join(tmpdir(), "visualtests-rerun-"));
+	const args = [
+		process.execPath,
+		runner.bin,
+		"test",
+		"--output",
+		join(scratch, "results"),
+		"--reporter=line"
+	];
+	if (rerun.config) args.push(`--config=${rerun.config}`);
+	const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	if (runner.testList) {
+		const list = join(scratch, "test-list.txt");
+		const [filename, ...titles] = rerun.title_path;
+		const identity = [
+			`[${rerun.project}]`,
+			filename.replaceAll("\\", "/"),
+			...titles
+		].join(" › ");
+		await writeFile(list, `${identity}\n`, { mode: 384 });
+		args.push("--test-list", list);
+	} else if (rerun.project) args.push(`--project=${rerun.project}`);
+	const title = [rerun.project, ...rerun.title_path].filter(Boolean).join(" ");
+	args.push("--grep", `/^ *${escapeRegex(title)}$/`);
+	const fileFilter = rerun.file.split("/").map(escapeRegex).join("[/\\\\]");
+	return [
+		...args,
+		"--",
+		`(?:^|[/\\\\])${fileFilter}$:${rerun.line}`
+	];
+}
+// src/diagnose.ts
+/** Older captures shared one manifest per output directory. Restrict discovery to the input's ancestors inside cwd. */
+async function localSidecar(png, read) {
+	try {
+		return ScreenshotSidecarSchema.parse(JSON.parse(await read(png + SIDECAR_SUFFIX)));
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+	}
+	const file = resolve(png);
+	const cwd = process.cwd();
+	let dir = dirname(file);
+	for (;;) {
+		const name = relative(dir, file).split(sep).join("/").replace(/\.png$/i, "");
+		let legacy;
+		try {
+			legacy = LegacySidecarSchema.parse(JSON.parse(await read(join(dir, LEGACY_SIDECAR_FILE))));
+		} catch (error) {
+			if (error.code !== "ENOENT") throw error;
+		}
+		if (legacy && Object.hasOwn(legacy.screenshots, name)) return {
+			version: 2,
+			...legacy.screenshots[name],
+			name
+		};
+		if (dir === cwd || !dir.startsWith(cwd + sep)) throw new Error("missing capture sidecar");
+		dir = dirname(dir);
+	}
+}
+async function diagnose(file, json, deps) {
+	const independent = file.endsWith(SIDECAR_SUFFIX);
+	const png = independent ? file.slice(0, -17) : file;
+	try {
+		const sidecar = await localSidecar(png, deps.readText);
+		if (!independent && sidecar.sha256 && await sha256Hex(new Uint8Array(await readFile(png))) !== sidecar.sha256) {
+			deps.err(`The capture sidecar describes different PNG bytes. Capture ${png} again.`);
+			return 2;
+		}
+		const capture = captureReport(sidecar, basename(png, ".png"));
+		let rerun_note;
+		const rerun_argv = await prepareRerun(capture.rerun ?? void 0).catch(() => {
+			rerun_note = "Could not prepare the temporary Playwright output. Check the temporary directory and available disk space.";
+			return null;
+		});
+		const report = {
+			...capture,
+			rerun_argv,
+			...rerun_note && { rerun_note }
+		};
+		if (json) deps.out(JSON.stringify(report));
+		else {
+			const evidence = report.capture_evidence;
+			const capture = evidence ? ` (${evidence.target}, ${evidence.width}×${evidence.height}, ${evidence.frames_sampled} sampled)` : "";
+			deps.out(`${report.name}${capture}\n${report.explanation}`);
+			if (evidence?.geometry) deps.out(`Capture geometry (document CSS origin and device scale): ${JSON.stringify(evidence.geometry)}`);
+			if (evidence?.readiness.settings) deps.out(`Readiness settings: ${JSON.stringify(evidence.readiness.settings)}`);
+			deps.out(`Ignore rectangles in image pixels: ${JSON.stringify(report.ignore)}`);
+			deps.out(`Capture environment: ${JSON.stringify(report.environment)}`);
+			if (report.rerun_argv) {
+				const args = report.rerun_argv.map((arg) => `'${arg.replaceAll("'", "'\\''")}'`).join(" ");
+				deps.out(`Rerun from the original working directory (POSIX shell): ${args}`);
+			} else deps.out(rerun_note ?? "Rerun command unavailable. An exact replay requires the original checkout and a recorded untagged test.");
+		}
+		return 0;
+	} catch {
+		deps.err(`Could not read a supported capture sidecar at ${png}${SIDECAR_SUFFIX}. Check the path and capture again if the file is incomplete.`);
+		return 2;
+	}
+}
 // src/git.ts
 /** How many ancestors are sent: the service's limit. */
 const ANCESTORS = LIMITS.maxAncestors;
@@ -3740,7 +4058,8 @@ function apiOrigin(option, environment, fallback = DEFAULT_API) {
 * (the shared sidecar earlier versions of the capture SDK wrote) adds ignore rectangles and
 * metadata to the screenshots next to and below it.
 */
-async function scanScreenshots(dir, requireSidecars = false) {
+async function scanScreenshots(dir, options = {}) {
+	const { requireSidecars, shareRerun } = typeof options === "boolean" ? { requireSidecars: options } : options;
 	const all = await readdir(dir, {
 		recursive: true,
 		withFileTypes: true
@@ -3807,6 +4126,12 @@ async function scanScreenshots(dir, requireSidecars = false) {
 		};
 		if (extra) {
 			entry.ignore = extra.ignore;
+			entry.capture_evidence = extra.capture_evidence;
+			if (!captureSizeMatches(entry)) throw new Error(`${path}: capture evidence dimensions do not match the PNG`);
+			if (shareRerun && extra.rerun) {
+				const shared = SharedCaptureRerunSchema.safeParse(extra.rerun);
+				if (shared.success) entry.rerun_selector = shared.data;
+			}
 			const meta = extra.unstable ? {
 				...extra.meta,
 				unstable: true
@@ -3963,6 +4288,8 @@ function printUploadPreview(scan, input, shard, json, out) {
 		width: entry.width,
 		height: entry.height,
 		ignoreRects: entry.ignore.length,
+		capture_evidence: entry.capture_evidence,
+		rerun_selector: entry.rerun_selector,
 		unstable: entry.meta?.unstable === true
 	}));
 	const preview = {
@@ -4024,7 +4351,10 @@ async function uploadCommand(dir, values, deps) {
 		const event = git ?? await pullRequestHead(deps.env, deps.readText);
 		const headSha = values["head-sha"] ?? (event?.pr === pr ? event?.head_sha : void 0);
 		if (values["head-sha"] && pr === void 0) return failed("--head-sha is a pull request's head commit: give --pr too");
-		const scan = await (deps.scanScreenshots ?? scanScreenshots)(dir, values["require-sidecars"]);
+		const scan = await (deps.scanScreenshots ?? scanScreenshots)(dir, {
+			requireSidecars: values["require-sidecars"],
+			shareRerun: values["share-rerun"]
+		});
 		const { screenshots } = scan;
 		if (!screenshots.length && flags.shards === 1) return failed(`no .png files under ${dir}`);
 		const buildInput = CreateBuildSchema.parse({
@@ -4252,6 +4582,7 @@ function exitCode(build, failOnChanges) {
 const LOCAL_API = "http://localhost:8787";
 const USAGE = `Usage:
   visualtests upload <dir> --suite <name> [options]
+  visualtests diagnose <capture.png|capture.png.visualtests.json> [--json]
   visualtests demo [--api <url>] [--token <token>]
   visualtests dev seed [--api <url>] [--json] [--large <n>] [--tall-height <px>]
   visualtests dev github-log [--api <url>] [--json]
@@ -4284,6 +4615,7 @@ Upload options:
   --no-wait              don't wait for the result
   --timeout <minutes>    how long to wait for the result (default 10); then exit 0, saying
                          where the build is, or 2 with --fail-on-changes
+  --share-rerun          include the local Playwright test selector in the upload
   --dry-run              preview the upload locally; add --json for its machine-readable manifest
   --require-sidecars     upload only screenshots identified by visualtests metadata
   --allow-removals       allow this build to remove a large part of its reference suite
@@ -4329,6 +4661,13 @@ async function runCli(argv, deps) {
 	if (values["dry-run"] && command !== "upload") {
 		deps.err("--dry-run is an upload option");
 		return 2;
+	}
+	if (command === "diagnose") {
+		if (!dir || target) {
+			deps.err(USAGE);
+			return 2;
+		}
+		return diagnose(dir, values.json === true, deps);
 	}
 	if (command === "upload") {
 		if (!dir || !values.suite) {
@@ -4404,6 +4743,7 @@ function parse(argv) {
 			"allow-removals": { type: "boolean" },
 			"require-sidecars": { type: "boolean" },
 			"dry-run": { type: "boolean" },
+			"share-rerun": { type: "boolean" },
 			json: { type: "boolean" },
 			large: { type: "string" },
 			"tall-height": { type: "string" },

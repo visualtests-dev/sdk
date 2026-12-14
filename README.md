@@ -39,6 +39,41 @@ Only images that visualtests doesn't already have are sent, packed into a few re
 code is 0 when the build is done, 1 when it failed (or, with `--fail-on-changes`, needs review), and
 2 for bad usage or an error.
 
+## Diagnose a local capture
+
+Run from the original test project. For a capture saved at `artifacts/pricing.png`:
+
+```bash
+pnpm exec visualtests diagnose artifacts/pricing.png
+pnpm exec visualtests diagnose artifacts/pricing.png --json
+```
+
+Both commands work offline. The report shows the readiness waits, whether the sampled pixels moved
+within or outside ignores, which timeouts were configured, the crop origin in document CSS pixels,
+the device scale, ignore rectangles and the recorded environment. A non-finite wait setting
+appears as `null`. An unconfirmed crop origin is also `null`.
+In the original checkout, the CLI resolves the local Playwright installation and prepares
+`rerun_argv` for a process launcher. The command uses fresh temporary output and a line reporter,
+so the original capture suite and reports survive. Tagged tests keep their structured identity
+without an executable command. For known untagged tests Playwright 1.56 and later use a native test
+list and an exact leaf title filter. Earlier runners get an exact title filter only for single-word, untagged tests outside a describe suite
+when the project and test file names also contain no spaces. When the runner or an
+unambiguous selector is unavailable, the report keeps the structured test identity. Selectors
+containing resource URLs are omitted. When inspecting someone else’s capture, verify that the
+selected config and test file belong to your trusted checkout before running the command.
+Diagnosing a capture reads the sidecar and local package manifest without executing project code.
+
+A PNG is checked against the sidecar's hash when recorded. You can also pass a standalone
+`.png.visualtests.json` sidecar. Older captures report whatever evidence was recorded.
+Matching pixels show that the samples agree. Assert the content you expect in the test itself.
+
+The upload includes any bounded readiness and motion observations recorded by the capture SDK.
+Add `--share-rerun` to let reviewers and agents locate the Playwright test using its relative
+file and config paths, project, line and title. Use it only for suites whose test identities you
+want to share. A selector containing URLs, nonportable paths or excessive text stays local.
+Frame files and traces stay local. The JSON dry run shows the selectors that would be uploaded in
+`screenshots[].rerun_selector`.
+
 ## In GitHub Actions
 
 Give the job `id-token: write` and the CLI uploads with the job's GitHub OIDC token, which it asks
