@@ -15,7 +15,20 @@ aren't. A name two different tests took (or names differing only in case) fails 
 both tests; of a retried test, the last attempt counts. A directory without sidecars (another
 tool's PNGs) is uploaded whole, each PNG named by its path without `.png`.
 
-It talks to `https://api.visualtests.dev` unless `--api` or `$VISUALTESTS_API` says otherwise.
+An empty shard in a multi-shard run finalizes with zero screenshots. An empty single-shard run
+fails so a wrong output directory is visible. For repackaged Playwright output, pass
+`--require-sidecars` to select captures from their metadata even when the folder was renamed. Preserve Playwright's `.last-run.json` when moving
+artifacts so the uploader can identify an output directory even when it has no visual captures.
+
+The default API is `https://api.visualtests.dev`. Use `--api` or `VISUALTESTS_API` for another
+HTTPS origin (HTTP works on loopback). Blank values fall back to the next setting. Transient
+upload and GitHub token requests retry up to seven times with jitter. A server's `Retry-After`
+takes precedence, up to 30 seconds per wait.
+
+If a build would remove at least 20 screenshots and more than 10% of its reference, the service
+fails it with `mass_removal` and keeps the reference. Check that the entire suite ran. A reviewer
+can approve the changes, or you can upload a new build with `--allow-removals` on every shard.
+The suite setting `max_removed_ratio` changes the fraction.
 
 Only images that visualtests doesn't already have are sent, packed into a few requests. The exit
 code is 0 when the build is done, 1 when it failed (or, with `--fail-on-changes`, needs review), and
