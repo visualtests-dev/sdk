@@ -234,9 +234,9 @@ const ReportableCaptureRerunSchema = CaptureRerunSchema.refine((rerun) => {
 }, "a replay selector must not contain URLs or signed resource parameters");
 const MOTION_NOTE = {
 	unchecked: "The capture sampled one frame. Motion was not checked.",
-	none: "The sampled frames have identical pixels.",
-	ignored_only: "Only pixels within the recorded ignore regions changed.",
-	outside_ignore: "Pixels changed outside the recorded ignore regions.",
+	none: "The sampled frames match: no pixel differs by more than the default comparison threshold.",
+	ignored_only: "Only pixels within the recorded ignore regions changed visibly.",
+	outside_ignore: "Pixels changed visibly outside the recorded ignore regions.",
 	geometry_changed: "The capture dimensions or ignore boundaries changed during sampling.",
 	unavailable: "The two frames could not be compared. The capture is marked unstable."
 };
@@ -861,6 +861,17 @@ const SuiteSettingsSchema = DiffSettingsSchema.extend({
 	agent_reviews: z.boolean()
 });
 const SuiteSettingsPatchSchema = SuiteSettingsSchema.partial().strict();
+/** The design's defaults (issue #1, the `settings` table). */
+const DEFAULT_SUITE_SETTINGS = {
+	threshold: .1,
+	include_antialiasing: false,
+	min_cluster_pixels: 0,
+	max_changed_ratio: 0,
+	base_branch: "main",
+	max_removed_ratio: .1,
+	auto_accept_base_branch: true,
+	agent_reviews: false
+};
 /**
 * One unit of diff work. With a base, the pair is compared; without one (an added screenshot),
 * the head is only thumbnailed. `thumb` asks for the head's thumbnail, unless one is stored.
@@ -1663,21 +1674,62 @@ function sameRects(a, b) {
 	const keys = (rects) => rects.map((rect) => rect.join(",")).sort().join(";");
 	return keys(a) === keys(b);
 }
-/** Whether two decoded PNGs differ at any pixel outside `ignore` rectangles. */
+const Y = [
+	2989,
+	5866,
+	1145
+];
+const I = [
+	5960,
+	-2742,
+	-3218
+];
+const Q = [
+	2115,
+	-5226,
+	3111
+];
+const WEIGHTS = [
+	5053,
+	2990,
+	1957
+];
+function weighted(dr, dg, db) {
+	const y = Y[0] * dr + Y[1] * dg + Y[2] * db;
+	const i = I[0] * dr + I[1] * dg + I[2] * db;
+	const q = Q[0] * dr + Q[1] * dg + Q[2] * db;
+	return WEIGHTS[0] * y * y + WEIGHTS[1] * i * i + WEIGHTS[2] * q * q;
+}
+const MAX_DELTA = Math.max(weighted(255, 255, 255), weighted(255, 255, -255), weighted(255, -255, 255), weighted(255, -255, -255));
+/**
+* `threshold_limit`: a pixel is changed when its delta is strictly greater. The engine holds the
+* threshold as an `f32`, so round it the same way. Every delta near the limit is far below 2⁵³, so
+* the comparison is exact.
+*/
+const THRESHOLD = Math.fround(DEFAULT_SUITE_SETTINGS.threshold);
+const LIMIT = Math.floor(THRESHOLD * THRESHOLD * MAX_DELTA);
+/** `over_white`: composite one 8-bit channel with alpha `a` onto white, rounding to nearest. */
+const overWhite = (c, a) => Math.floor((c * a + 255 * (255 - a) + 127) / 255);
+/** Whether the pixel at byte offset `i` would count as changed between `a` and `b`. */
+function pixelChanged(a, b, i) {
+	if (a[i] === b[i] && a[i + 1] === b[i + 1] && a[i + 2] === b[i + 2] && a[i + 3] === b[i + 3]) return false;
+	const aa = a[i + 3];
+	const ba = b[i + 3];
+	return weighted(overWhite(a[i], aa) - overWhite(b[i], ba), overWhite(a[i + 1], aa) - overWhite(b[i + 1], ba), overWhite(a[i + 2], aa) - overWhite(b[i + 2], ba)) > LIMIT;
+}
+/** Whether two decoded PNGs differ visibly at any pixel outside `ignore` rectangles. */
 function pixelsDifferOutside(a, b, ignore) {
 	if (a.width !== b.width || a.height !== b.height) return true;
 	const { width, height } = a;
 	const regions = [...ignore].sort(([left], [right]) => left - right);
 	for (let y = 0; y < height; y++) {
-		const row = y * width * 4;
-		let cursor = row;
+		let cursor = 0;
 		for (const [x, top, w, h] of regions) {
 			if (y < top || y >= top + h) continue;
-			const start = row + Math.min(x, width) * 4;
-			for (; cursor < start; cursor++) if (a.rgba[cursor] !== b.rgba[cursor]) return true;
-			cursor = Math.max(cursor, row + (x + w) * 4);
+			for (const end = Math.min(x, width); cursor < end; cursor++) if (pixelChanged(a.rgba, b.rgba, (y * width + cursor) * 4)) return true;
+			cursor = Math.max(cursor, x + w);
 		}
-		for (; cursor < row + width * 4; cursor++) if (a.rgba[cursor] !== b.rgba[cursor]) return true;
+		for (; cursor < width; cursor++) if (pixelChanged(a.rgba, b.rgba, (y * width + cursor) * 4)) return true;
 	}
 	return false;
 }
@@ -1689,7 +1741,7 @@ function frameMotion(first, second, ignore) {
 	if (!a || !b) return "unavailable";
 	if (a.width !== b.width || a.height !== b.height) return "geometry_changed";
 	if (pixelsDifferOutside(a, b, ignore)) return "outside_ignore";
-	return sameBytes(a.rgba, b.rgba) ? "none" : "ignored_only";
+	return pixelsDifferOutside(a, b, []) ? "ignored_only" : "none";
 }
 // src/rects.ts
 /** Top-left corner of the PNG in document CSS pixels. Playwright snaps locator edges
