@@ -1903,17 +1903,26 @@ async function readSidecarFile(path) {
 	}
 }
 // src/agent.ts
-/** Animations, transitions and the caret off; scrolling instant. */
+/** Changing animation durations or disabling transitions would fire application callbacks. */
 const STABILIZE_CSS = `
 *, *::before, *::after {
-	animation-delay: 0s !important;
-	animation-duration: 0s !important;
-	animation-iteration-count: 1 !important;
-	transition: none !important;
 	caret-color: transparent !important;
 	scroll-behavior: auto !important;
 }
 `;
+const AFTER_RENDER = `new Promise(resolve => {
+	const state = window.__visualtestsCapture;
+	state.cancelRenderWait?.();
+	const finish = (rendered) => {
+		observer.disconnect();
+		if (state.cancelRenderWait === cancel) state.cancelRenderWait = null;
+		resolve(rendered);
+	};
+	const cancel = () => finish(false);
+	const observer = new IntersectionObserver(() => finish(true));
+	state.cancelRenderWait = cancel;
+	observer.observe(document.documentElement);
+})`;
 /** Shared browser-side helper: walk a root and every nested open ShadowRoot. */
 const WALK_ROOTS = `
 const walkRoots = (root) => {
@@ -2112,6 +2121,15 @@ const VIDEO_STATE = `
 const videoSource = video => JSON.stringify([video.getAttribute("src"), ...Array.from(video.querySelectorAll("source"), s => s.getAttribute("src"))]);
 const sameVideo = (video, saved) => saved.source === videoSource(video) && saved.stream === video.srcObject &&
 	(!saved.currentSrc || saved.currentSrc === video.currentSrc);
+const hasVideoSource = video => Boolean(video.currentSrc || video.getAttribute("src") || video.querySelector("source[src]"));
+const showsPoster = (video, saved) => saved.wasPaused && !saved.autoplay && video.readyState === 0 &&
+	(video.preload === "none" || Boolean(video.poster));
+const videoIsReady = (video, saved) => {
+	if (!saved || !sameVideo(video, saved) || !video.paused) return false;
+	if (video.srcObject) return !video.error && video.readyState >= 2;
+	if (!hasVideoSource(video)) return true;
+	return !video.error && (showsPoster(video, saved) || (!video.seeking && video.currentTime === 0 && video.readyState >= 2));
+};
 const pauseVideo = (video, state) => {
 	if (!state.videos.has(video)) {
 		state.videos.set(video, {
@@ -2126,26 +2144,33 @@ const pauseVideo = (video, state) => {
 	return saved;
 };
 `;
+const RESTORE_ANIMATIONS = `
+for (const saved of state.webAnimations.values()) {
+	if (saved.base) saved.base.effect = null;
+	if (saved.frame) saved.frame.effect = null;
+}
+state.webAnimations.clear();
+`;
 /**
 * Apply capture-only stabilisation in the current frame:
 * - Adopt `STABILIZE_CSS` into `document` and every open shadow root (nested and dynamically added).
-* - Handle Web Animations (`root.getAnimations()`) across `document` and open shadow roots with
-*   the same semantics as Playwright's `animations: "disabled"` (finish finite, cancel infinite
-*   and resume on restore, skip ScrollTimeline), so geometry matches the captured PNG even for
-*   `element.animate(...)`.
+* - Freeze animations before measuring geometry. Show the end state of finite effects and the
+*   underlying styles for infinite ones without finishing or cancelling the application's animations.
 * - Pause SVG SMIL animations: reproducible frame 0 for indefinite animations, intended end state
 *   for finite animations, recording each SVG's original time and paused state for restoration.
 * - Pause `<video>` elements and disable autoplay, recording their original state for restoration.
 *
-* Safe to call repeatedly: original states are captured once per element, while newly attached
-* shadow roots, animations, SVGs and videos are picked up on subsequent passes.
+* Safe to call repeatedly. Each pass sees newly attached shadow roots, animations, SVGs and videos.
 */
-const APPLY_CAPTURE_STATE = `(() => {
+const APPLY_CAPTURE_STATE = `(async () => {
 	${WALK_ROOTS}
 	${CAPTURE_STATE}
 	${VIDEO_STATE}
 	const smilTargetTime = ${SMIL_TARGET_TIME};
 	const state = getState();
+	// Rebuild synchronously in the browser's composite order. A listener may have
+	// cancelled an effect or inserted a CSS animation underneath a script animation.
+	${RESTORE_ANIMATIONS}
 	const { roots, elements } = walkRoots(document);
 
 	if (!state.sheet) {
@@ -2153,22 +2178,99 @@ const APPLY_CAPTURE_STATE = `(() => {
 		sheet.replaceSync(${JSON.stringify(STABILIZE_CSS)});
 		state.sheet = sheet;
 	}
+	const stacks = new Map();
 	for (const root of roots) {
 		if (!state.roots.includes(root)) {
 			root.adoptedStyleSheets = [...root.adoptedStyleSheets, state.sheet];
 			state.roots.push(root);
 		}
-		if (typeof root.getAnimations === "function") {
-			for (const animation of root.getAnimations()) {
-				if (!animation.effect || animation.playbackRate === 0 || state.webAnimations.has(animation)) continue;
-				if (typeof ScrollTimeline !== "undefined" && animation.timeline instanceof ScrollTimeline) continue;
-				const { playState, currentTime } = animation;
-				if (playState === "finished") continue;
-				state.webAnimations.set(animation, { playState, currentTime });
-				try {
-					if (Number.isFinite(animation.effect.getComputedTiming().endTime)) animation.finish();
-					else animation.cancel();
-				} catch {}
+		if (mode === "prepare" || typeof root.getAnimations !== "function") continue;
+		for (const animation of root.getAnimations()) {
+			const { effect, playbackRate } = animation;
+			const target = effect?.target;
+			if (!target) continue;
+			const scroll = typeof ScrollTimeline !== "undefined" && animation.timeline instanceof ScrollTimeline;
+			const fixed = playbackRate === 0 || animation.playState === "finished";
+			// Even briefly changing a fixed transition's target loses its priority over !important.
+			if (fixed && typeof CSSTransition !== "undefined" && animation instanceof CSSTransition) continue;
+			if (!stacks.has(target)) stacks.set(target, new Map());
+			stacks.get(target).set(animation, { animation, saved: { effect, playbackRate, target }, scroll, fixed });
+		}
+	}
+	// Sample parents first so even the resolved-style fallback sees their final size.
+	for (const element of elements) {
+		if (!stacks.has(element)) continue;
+		const stack = Array.from(stacks.get(element).values());
+		if (!stack.some(layer => !layer.scroll && !layer.fixed)) continue;
+		// Chromium omits transition property values once the target is detached.
+		for (const layer of stack) layer.keys = layer.saved.effect.getKeyframes();
+		// Read the underlying style without counting additive motion twice. Reattach
+		// synchronously so layout callbacks can find and finish their own animations.
+		// Changing their playback rate to zero would make finish() throw.
+		try {
+			for (const { saved } of stack) saved.effect.target = null;
+			for (const { animation, saved, keys } of stack) {
+				state.webAnimations.set(animation, saved);
+				const { effect, target } = saved;
+				const style = getComputedStyle(target, effect.pseudoElement);
+				// A resolved size already includes flex shrink. Reusing it as a
+				// keyframe shrinks the item twice or pins it to a sibling's old size.
+				const computed = effect.pseudoElement ? null : target.computedStyleMap?.();
+				const values = {};
+				let pseudoSizes;
+				for (const { offset, computedOffset, easing, composite, ...properties } of keys) {
+					for (const name in properties) {
+						if (name === "width" || name === "height" || name === "inlineSize" || name === "blockSize") {
+							const property = name.replace("Size", "-size");
+							// CSS Typed OM cannot read pseudo-elements. Exclude flex
+							// adjustment on this box without changing CSS transition targets.
+							if (effect.pseudoElement && !pseudoSizes) {
+								const sizing = { flexGrow: 0, flexShrink: 0 };
+								const probe = new Animation(new KeyframeEffect(target, [sizing, sizing], {
+									duration: 1, fill: "both", pseudoElement: effect.pseudoElement,
+								}));
+								probe.currentTime = 1;
+								try {
+									pseudoSizes = { width: style.width, height: style.height, inlineSize: style.inlineSize, blockSize: style.blockSize };
+								} finally {
+									probe.effect = null;
+								}
+							}
+							values[name] = pseudoSizes?.[name] ?? computed?.get(property)?.toString() ?? style[name];
+						} else values[name] = name.startsWith("--") ? style.getPropertyValue(name) : style[name];
+					}
+				}
+				// A single keyframe interpolates from the original effect. Even at
+				// the endpoint a transform of "none" can become an identity matrix.
+				saved.base = new Animation(new KeyframeEffect(target, [values, values], {
+					duration: 1, fill: "both", pseudoElement: effect.pseudoElement,
+				}));
+				saved.base.currentTime = 1;
+			}
+		} finally {
+			for (const { saved } of stack) saved.effect.target = saved.target;
+		}
+		for (const { animation, saved, scroll, fixed, keys } of stack) {
+			const { effect, target, playbackRate } = saved;
+			// Seeking a CSS animation can fire animationend even at playback rate zero.
+			// Sample a separate effect with no application listeners or CSS event bindings.
+			const { endTime } = effect.getComputedTiming();
+			if (!scroll && !fixed && !Number.isFinite(endTime)) continue;
+			const { composite, iterationComposite, pseudoElement } = effect;
+			const frame = new Animation(new KeyframeEffect(
+				target, keys, { ...effect.getTiming(), composite, iterationComposite, pseudoElement }
+			), scroll ? animation.timeline : document.timeline);
+			saved.frame = frame;
+			frame.playbackRate = playbackRate;
+			if (scroll) {
+				frame.rangeStart = animation.rangeStart;
+				frame.rangeEnd = animation.rangeEnd;
+				if (animation.startTime !== null) frame.startTime = animation.startTime;
+				else if (animation.playState === "paused") frame.currentTime = animation.currentTime;
+				else frame.play();
+			} else {
+				// Keep the direction: at time zero a reverse no-fill effect is inactive.
+				frame.currentTime = fixed ? animation.currentTime : playbackRate < 0 ? 0 : endTime;
 			}
 		}
 	}
@@ -2196,6 +2298,15 @@ const APPLY_CAPTURE_STATE = `(() => {
 			pauseVideo(el,state);
 		}
 	}
+	// Chromium can report endpoint styles while the compositor still shows
+	// the previous frame. Only a sample with animations needs a render wait.
+	if (mode === "sample") {
+		if (state.webAnimations.size && !(await ${AFTER_RENDER})) return false;
+		// A resize callback can move a prepared video as the sampled frame paints.
+		for (const el of walkRoots(document).elements) {
+			if (el.tagName === "VIDEO" && !videoIsReady(el, state.videos.get(el))) return "media-unsettled";
+		}
+	}
 	return true;
 })()`;
 /** Undo only the attributes we still own. The application may have updated its picture while we sampled it. */
@@ -2214,14 +2325,14 @@ const restoreImage = (img, saved) => {
 * Restore everything `APPLY_CAPTURE_STATE`, `FREEZE_ANIMATED_IMAGES`, and the quiet observer
 * changed in this frame. Safe to call when nothing was applied or after partial failures.
 */
-const RESTORE_CAPTURE_STATE = `(() => {
+const restoreCapture = (id) => `(() => {
 	${RESTORE_IMAGE}
 	${VIDEO_STATE}
 	const state = window.__visualtestsCapture;
-	if (!state) return false;
-	delete window.__visualtestsCapture;
+	if (!state || state.id !== ${JSON.stringify(id)}) return;
 	state.assets.abort();
 	state.media.abort();
+	state.cancelRenderWait?.();
 	if (state.arm) {
 		document.removeEventListener("__visualtests_settle_target", state.arm, { capture: true });
 		state.arm = null;
@@ -2238,13 +2349,8 @@ const RESTORE_CAPTURE_STATE = `(() => {
 			} catch {}
 		}
 	}
-	for (const [animation, saved] of state.webAnimations) {
-		try {
-			if (saved.playState === "paused") animation.pause();
-			else animation.play();
-			animation.currentTime = saved.currentTime;
-		} catch {}
-	}
+	${RESTORE_ANIMATIONS}
+	delete window.__visualtestsCapture;
 	for (const [svg, saved] of state.svgs) {
 		try {
 			svg.setCurrentTime(saved.originalTime);
@@ -2327,31 +2433,32 @@ const WAIT_FOR_MEDIA = `(async () => {
 		const saved = pauseVideo(video, state);
 		if (!saved) return false;
 		// A live stream has no frame zero to seek. It needs a decoded frame at its paused position.
-		if (video.srcObject) return video.paused && !video.error && video.readyState >= 2;
-		const hasSource = Boolean(video.currentSrc || video.getAttribute("src") || video.querySelector("source[src]"));
-		if (!hasSource) return true;
+		if (video.srcObject) return videoIsReady(video, saved);
+		if (!hasVideoSource(video)) return true;
 		if (video.error) return false;
-		if (saved.wasPaused && !saved.autoplay && video.readyState === 0 && (video.preload === "none" || Boolean(video.poster))) return true;
+		if (showsPoster(video, saved)) return true;
 		if (video.readyState === 0) {
 			await waitEvent(video, ["loadedmetadata", "loadeddata", "canplay", "error", "emptied"]);
 		}
 		if (signal.aborted || !sameVideo(video,saved) || video.error || video.readyState === 0) return false;
-		if (video.readyState >= 1 && video.currentTime !== 0) {
+		// The application can move the playhead while the DOM settles. Recheck
+		// on each pass without seeking again when the video is already at zero.
+		if (video.currentTime !== 0) {
 			const seeked = waitEvent(video, ["seeked", "error", "emptied"]);
 			video.currentTime = 0;
 			await seeked;
 		}
-		if (!signal.aborted && !video.error && video.readyState < 2) {
+		if (!signal.aborted && !video.error && (video.seeking || video.readyState < 2)) {
 			await waitEvent(video, ["loadeddata", "canplay", "seeked", "error", "emptied"]);
 		}
-		return sameVideo(video,saved) && !video.error && !video.seeking && video.readyState >= 2;
+		return videoIsReady(video, saved);
 	}));
 	return ready.every(Boolean);
 })()`;
 /**
 * Detect animated images (GIF, APNG, animated WebP) in `<img>` elements and CSS `background-image`
 * (including inside open shadow roots). Fetchable animated images are temporarily frozen to frame 0
-* via `ImageDecoder` / `createImageBitmap` + canvas, and restored by `RESTORE_CAPTURE_STATE`.
+* via `ImageDecoder` / `createImageBitmap` + canvas, and restored by `restoreCapture`.
 * Unfetchable cross-origin `.gif`/`.apng` URLs are reported with `frozen: false`.
 * Node's `sanitizeUrl` strips credentials, query strings and fragments from returned URLs;
 * `data:` URLs are truncated to their header here so payloads aren't sent across CDP.
@@ -2545,9 +2652,10 @@ function forCapture(id, script) {
 		return ${script};
 	})()`;
 }
-function applyCapture(id) {
+function applyCapture(id, mode) {
 	return `(() => {
 		const captureId = ${JSON.stringify(id)};
+		const mode = ${JSON.stringify(mode)};
 		if (window.__visualtestsCapture && window.__visualtestsCapture.id !== captureId) return false;
 		return ${APPLY_CAPTURE_STATE};
 	})()`;
@@ -2569,6 +2677,11 @@ function prepareImages(requests, bytes, crop) {
 	})()`;
 }
 const STOP_ASSETS = "window.__visualtestsCapture.assets.abort()";
+const STOP_MEDIA = `(() => {
+	const state = window.__visualtestsCapture;
+	state.media.abort();
+	return Array.from(state.animated.values());
+})()`;
 /**
 * Start a DOM mutation counter for the bounded quiet wait (`settleMs`).
 * When `waitForEvent` is true, arms a one-time capture listener on `document` so Playwright's
@@ -2757,6 +2870,7 @@ function sanitizeUrl(raw) {
 }
 const active = /* @__PURE__ */ new WeakMap();
 const CLEANUP_MS = 250;
+const RESTORE_MS = 1e3;
 /**
 * Get a page ready for a deterministic screenshot: animations, transitions and the caret off
 * (in the document, open shadow roots and reachable child frames); SVG SMIL paused (frame 0 for
@@ -2765,24 +2879,32 @@ const CLEANUP_MS = 250;
 * optional target-scoped DOM quiet wait.
 *
 * Waits that time out don't fail the capture: the result says which (`timedOut`), and the double
-* capture catches what they missed. Call `restore(page)` afterwards (`screenshot` does in `finally`)
+* capture catches what they missed. Call `restore(page)` afterwards (`screenshot` does this automatically)
 * to remove temporary styles and resume paused media/timelines.
 */
-function stabilize(page, options = {}) {
-	return stabilizeCapture(page, options);
+async function stabilize(page, options = {}) {
+	return (await stabilizeCapture(page, options)).stabilized;
 }
-async function stabilizeCapture(page, options, crop) {
+async function stabilizeCapture(page, options, target, crop) {
 	if (active.has(page)) throw new Error("This page already has an active capture. Finish it or restore the page first.");
 	const id = randomUUID();
 	active.set(page, id);
 	try {
-		return await prepare(page, id, options, crop);
+		return await prepare(page, id, options, target, crop);
 	} catch (error) {
-		await restore(page);
-		throw error;
+		return restoreAfterFailure(page, error);
 	}
 }
-async function prepare(page, id, options, readCrop) {
+/** Keep the original error and its stack even if cleanup needs a retry. */
+async function restoreAfterFailure(page, error) {
+	try {
+		await restore(page);
+	} catch (cleanup) {
+		throw new AggregateError([error, cleanup], `${String(error)}. ${String(cleanup)}`, { cause: error });
+	}
+	throw error;
+}
+async function prepare(page, id, options, target, readCrop) {
 	const failedFrames = /* @__PURE__ */ new Set();
 	const settings = {
 		networkIdleTimeout: options.networkIdleTimeout ?? 5e3,
@@ -2793,15 +2915,42 @@ async function prepare(page, id, options, readCrop) {
 		settleTimeout: options.settleTimeout ?? 5e3
 	};
 	const { assetTimeout, networkIdleTimeout, layoutChecks, layoutInterval, settleMs, settleTimeout } = settings;
-	const apply = () => runOnFrames(page, failedFrames, async (frame) => {
-		if (!await withinValue(frame.evaluate(applyCapture(id)), Math.max(CLEANUP_MS, assetTimeout))) throw new Error("Could not prepare the frame for capture");
+	const apply = (mode) => runOnFrames(page, failedFrames, async (frame) => {
+		const applied = await withinValue(frame.evaluate(applyCapture(id, mode)), Math.max(CLEANUP_MS, assetTimeout));
+		if (!applied) throw new Error("Could not prepare the frame for capture");
+		return applied === true;
 	});
 	const stop = async (script) => Promise.all(page.frames().map((frame) => withinValue(frame.evaluate(forCapture(id, script)), CLEANUP_MS).catch(ignoreError)));
-	await apply();
+	await apply("prepare");
 	const networkIdle = await page.waitForLoadState("networkidle", { timeout: networkIdleTimeout }).then(() => true).catch(() => false);
-	await apply();
+	await apply("prepare");
 	const assetsLoaded = await within(runOnFrames(page, failedFrames, (frame) => frame.evaluate(forCapture(id, WAIT_FOR_ASSETS))), assetTimeout);
 	if (!assetsLoaded) await stop(STOP_ASSETS);
+	const position = async (initial) => {
+		if (!target) return;
+		await apply("preview");
+		if (!await target.isVisible()) {
+			await target.waitFor({ state: "attached" });
+			await apply("preview");
+			if (!await target.isVisible()) {
+				if (!initial) return;
+				await target.waitFor({ state: "visible" });
+			}
+		}
+		await target.scrollIntoViewIfNeeded();
+		if (!await withinValue(target.evaluate(forCapture(id, "new Promise(resolve => {\n	const state = window.__visualtestsCapture;\n	state.cancelRenderWait?.();\n	const finish = (rendered) => {\n		observer.disconnect();\n		if (state.cancelRenderWait === cancel) state.cancelRenderWait = null;\n		resolve(rendered);\n	};\n	const cancel = () => finish(false);\n	const observer = new IntersectionObserver(() => finish(true));\n	state.cancelRenderWait = cancel;\n	observer.observe(document.documentElement);\n})")), Math.max(CLEANUP_MS, assetTimeout))) throw new Error("Timed out waiting for the capture target's scroll to settle");
+	};
+	let mediaBudget = assetTimeout;
+	const prepareVideos = async () => {
+		await apply("prepare");
+		const started = performance.now();
+		const ready = await withinValue(runOnFrames(page, failedFrames, (frame) => frame.evaluate(forCapture(id, PREPARE_VIDEO))), mediaBudget);
+		mediaBudget = Math.max(0, mediaBudget - (performance.now() - started));
+		return ready?.every(Boolean);
+	};
+	const initialVideo = target ? await prepareVideos() : true;
+	const cancelled = initialVideo === void 0 ? await stop(STOP_MEDIA) : void 0;
+	await position(true);
 	let previous = "";
 	let layoutSettled = false;
 	for (let check = 0; check < layoutChecks; check++) {
@@ -2815,12 +2964,18 @@ async function prepare(page, id, options, readCrop) {
 		await sleep(layoutInterval);
 	}
 	const quiet = settleMs > 0 ? await waitForDomSettle(page, id, settleMs, settleTimeout, options.settleTarget) : true;
-	await apply();
+	const video = cancelled ? void 0 : await prepareVideos();
+	let mediaSettled = initialVideo === true && video === true;
+	const sample = async () => {
+		await position(false);
+		return (await apply("sample")).every(Boolean);
+	};
+	let crop;
+	if (video !== void 0) {
+		mediaSettled = await sample() && mediaSettled;
+		crop = await readCrop?.();
+	}
 	const frames = page.frames();
-	const deadline = performance.now() + assetTimeout;
-	const video = await withinValue(runOnFrames(page, failedFrames, (frame) => frame.evaluate(forCapture(id, PREPARE_VIDEO)), frames), assetTimeout);
-	const mediaSettled = video?.every(Boolean) ?? false;
-	const crop = await readCrop?.();
 	const inspect = async (frame) => {
 		if (crop && frame !== page.mainFrame()) {
 			const element = await frame.frameElement();
@@ -2834,8 +2989,13 @@ async function prepare(page, id, options, readCrop) {
 		const images = prepareImages(Math.floor(64 / frames.length), Math.floor(33554432 / frames.length), frame === page.mainFrame() ? crop : void 0);
 		return frame.evaluate(forCapture(id, images));
 	};
-	const mediaReports = video && await withinValue(runOnFrames(page, failedFrames, inspect, frames), Math.max(0, deadline - performance.now()));
-	const reports = mediaReports ?? await stop("(() => {\n	const state = window.__visualtestsCapture;\n	state.media.abort();\n	return Array.from(state.animated.values());\n})()");
+	const mediaReports = video === void 0 ? void 0 : await withinValue(runOnFrames(page, failedFrames, inspect, frames), mediaBudget);
+	const reports = mediaReports ?? cancelled ?? await stop("(() => {\n	const state = window.__visualtestsCapture;\n	state.media.abort();\n	return Array.from(state.animated.values());\n})()");
+	const beforeSample = async () => {
+		stabilized.mediaSettled = await sample() && stabilized.mediaSettled;
+		stabilized.unstabilizedFrames = [...failedFrames].sort();
+	};
+	if (!readCrop) mediaSettled = (await apply("sample")).every(Boolean) && mediaSettled;
 	const animatedByKey = /* @__PURE__ */ new Map();
 	for (const list of reports) {
 		if (!list) continue;
@@ -2854,7 +3014,7 @@ async function prepare(page, id, options, readCrop) {
 	if (!mediaReports) timedOut.push("media");
 	if (!layoutSettled) timedOut.push("layout");
 	if (quiet === void 0) timedOut.push("domSettle");
-	return {
+	const stabilized = {
 		settings,
 		networkIdle,
 		assetsLoaded,
@@ -2865,6 +3025,10 @@ async function prepare(page, id, options, readCrop) {
 		unstabilizedFrames: [...failedFrames].sort(),
 		timedOut
 	};
+	return {
+		stabilized,
+		beforeSample
+	};
 }
 /**
 * Restore temporary capture-only changes applied by `stabilize`: adopted stylesheets in the
@@ -2872,14 +3036,19 @@ async function prepare(page, id, options, readCrop) {
 * frozen animated images; and any active quiet-wait observer.
 */
 async function restore(page) {
-	try {
-		const id = active.get(page);
-		if (!id) return;
-		const script = forCapture(id, RESTORE_CAPTURE_STATE);
-		await within(Promise.all(page.frames().map((frame) => frame.evaluate(script).catch(ignoreError))), CLEANUP_MS);
-	} finally {
-		active.delete(page);
-	}
+	const id = active.get(page);
+	if (!id) return;
+	const script = restoreCapture(id);
+	const cleanup = page.frames().map(async (frame) => {
+		try {
+			await frame.evaluate(script);
+			return true;
+		} catch {
+			return frame.isDetached();
+		}
+	});
+	if (!(await withinValue(Promise.all(cleanup), RESTORE_MS))?.every(Boolean)) throw new Error("Could not confirm capture cleanup. Retry restore(page) or use a new page.");
+	if (active.get(page) === id) active.delete(page);
 }
 function geometry(page) {
 	return page.evaluate(PAGE_GEOMETRY);
@@ -3015,7 +3184,7 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 	const fullPage = options.fullPage ?? false;
 	const surface = captureSurface(page, name, fullPage, options.target);
 	let inspected;
-	const stabilized = await stabilizeCapture(page, options, async () => {
+	const { stabilized, beforeSample } = await stabilizeCapture(page, options, surface.target, async () => {
 		inspected = await surface.bounds("images", false);
 		return inspected;
 	});
@@ -3050,6 +3219,7 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 			};
 		};
 		const sample = async () => {
+			await beforeSample();
 			const before = await measure(true);
 			const bytes = await surface.screenshot(mask);
 			const [width, height] = pngDimensions(bytes);
@@ -3102,9 +3272,10 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 		saved = options.checkStability === false ? first : await sample();
 		if (first.moved || saved.moved || !sameRects(first.masks, saved.masks) || !sameRects(first.ignore, saved.ignore)) motion = "geometry_changed";
 		else motion = first === saved ? "unchecked" : frameMotion(first.bytes, saved.bytes, saved.ignore);
-	} finally {
-		await restore(page);
+	} catch (error) {
+		return restoreAfterFailure(page, error);
 	}
+	await restore(page);
 	const { bytes, width, height, ignore, innerWidth, innerHeight, scale, origin } = saved;
 	const animatedMeta = formatAnimatedImagesMeta(stabilized.animatedImages);
 	const meta = {
@@ -3202,18 +3373,18 @@ function captureSurface(page, name, fullPage, selector) {
 	if (target && fullPage) throw new Error(`${name}: target and fullPage cannot be used together`);
 	if (target && target.page() !== page) throw new Error(`${name}: capture target belongs to another page`);
 	return {
+		target,
 		kind: target ? "locator" : fullPage ? "full_page" : "viewport",
 		async bounds(phase, hasRegions) {
 			if (!target) return void 0;
-			if (phase !== "after") await target.scrollIntoViewIfNeeded();
 			const required = phase !== "after" || hasRegions;
-			const box = phase === "before" || hasRegions ? await target.boundingBox() : await observedBox(target);
+			const box = required ? await target.boundingBox() : await observedBox(target);
 			if (!box && required) throw new Error(`${name}: capture target is no longer visible`);
 			return box ?? void 0;
 		},
 		screenshot(mask) {
 			const options = {
-				animations: "disabled",
+				animations: "allow",
 				caret: "hide",
 				scale: "device",
 				mask

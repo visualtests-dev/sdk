@@ -8,41 +8,60 @@ again to detect animation. Playwright's sharding and retries work as usual.
 Upload the whole suite, though: a build is the suite's complete set. Playwright empties
 `test-results` at the start of every run, so after a run of only some tests (`--last-failed`,
 `--grep`) it holds only their screenshots, and a build uploaded from it reports every other
-screenshot as removed. Re-run the whole suite before uploading. By default, a build that removes
-at least 20 screenshots and more than 10% of its reference fails until the changes are approved.
-For a deliberate cleanup, upload a new build with `--allow-removals`.
+screenshot as removed. Re-run the whole suite before uploading. An empty first build always fails.
+An entirely empty sharded build fails pending review if it would remove even one screenshot.
+It passes against an already empty baseline.
+By default, partial runs that remove at least 20 screenshots and more than 10% of the reference
+also require approval. For a deliberate cleanup, pass `--allow-removals` on every shard to skip
+the removal hold.
 
 Every screenshot is:
 
-- **stabilised:** animations, transitions and the caret off in the document, open shadow roots and
-  reachable iframes (adopted stylesheets plus Playwright's `animations: "disabled"`); SVG SMIL
-  loaders paused at frame zero while finite SMIL animations finish at their end state.
+- **stabilised:** before each screenshot the SDK hides the caret and samples Web Animations,
+  CSS animations and transitions in the document, open shadow roots and reachable iframes.
+  Scroll-driven animations stay live.
+  Finished effects and effects with zero playback rate keep their current frame. For other effects,
+  finite animations show their end state and infinite animations show the underlying styles.
+  Each sample is a snapshot. Between sampling and Playwright taking the screenshot,
+  a new animation can appear mid-motion and a cancelled animation can still appear at
+  its sampled position. Wait for asynchronous changes to finish before capture or
+  disable those animations in your test fixture.
+  Application animations keep their playback rates. The SDK reads underlying styles
+  synchronously and reattaches the original effects before layout callbacks run.
+  Callbacks can still finish or cancel an animation. If cleanup fails,
+  retry `await restore(page)` before reusing the page or start with a new page.
+  Before the readiness waits, SVG SMIL loaders pause at frame zero and finite SMIL animations
+  pause at their end state.
   Seekable videos pause at frame zero. Paused videos without autoplay can keep their poster
   or stay unloaded with `preload="none"`. Load the video before capture if the frame matters.
   Live streams need a decoded current frame. The network gets up to 5 s to go idle
   (`networkIdleTimeout`).
   Fonts and images get up to 10 s (`assetTimeout`, lazy images temporarily made eager).
-  Video and animated images get a separate `assetTimeout` of up to 10 s by default.
+  Video and animated images share a separate `assetTimeout` of 10 s by default.
+  Scrolling to the target and sampling its endpoint take place outside that budget.
   `mediaSettled` reports whether videos were ready and the locator kept the same bounds
   from image inspection through capture. A slow image can still put `media`
   in `timedOut` after the videos are ready. The layout check waits for two consecutive equal page sizes.
-  Temporary capture-only changes are restored in `finally`, even if capture fails. For delayed
-  JavaScript-driven animations (such as charts), prefer an explicit Playwright readiness assertion
-  or the component's own animation switch; an opt-in, bounded, target-scoped quiet wait
-  (`settleMs`, `settleTimeout`, `settleTarget`) is available as a fallback with no default delay.
+  The SDK restores temporary changes even if capture fails. If both fail, the original error is
+  the `cause` of an `AggregateError` that also includes the cleanup error. If the app has no
+  readiness signal, you can opt into a bounded wait for DOM changes to stop in a specific
+  target (`settleMs`, `settleTimeout`, `settleTarget`). There is no default delay.
   An invalid or detached target sets `domSettled` to false. Only expiry adds `domSettle` to
-  `timedOut`. A wait that runs out doesn't fail the capture: `stabilized.timedOut` says which, and the double
-  capture below catches what moved;
+  `timedOut`. When a readiness wait expires, capture continues. Standalone `screenshot()`
+  records the timeout in the returned `evidence.readiness.timed_out` and the sidecar’s
+  `capture_evidence.readiness.timed_out`. The Playwright fixture also attaches diagnostics
+  to the [test report](#diagnose-a-capture).
 - **frozen** when you ask (the fixture and `captureLadle` do by default): `Date` fixed through
   `page.clock`, `Math.random` seeded, and optionally timers stopped. The fixture freezes every
   test's `page` as it's made, so before a `beforeEach` hook or the test navigates;
 - **masked:** `mask` elements are painted over and `ignore` elements left visible; both are
   measured in the capture state and become ignore rectangles in image pixels (scroll offset and
   device scale factor included) that the comparison skips;
-- **checked:** captured twice; identical PNG bytes pass immediately, and when bytes differ the
-  decoded pixels outside `ignore` (and the ignore rectangles themselves) are checked so motion
-  confined inside `ignore` doesn't raise a false `unstable` flag, while size changes, moving region
-  boundaries, or any pixel change outside `ignore` marks it `unstable`;
+- **checked:** the SDK captures twice and flags a capture as `unstable` if the image size or
+  region boundaries change, or if a pixel outside `ignore` changes by more than the default
+  comparison threshold. This tolerates small rendering differences without altering the saved PNG.
+  An unreadable pair of different PNGs also counts as unstable. The SDK saves the last PNG
+  even when it detects motion. With `checkStability: false`, it captures once and skips the comparison.
 - **described:** browser and version, viewport, device scale factor, OS and architecture are
   recorded, so a comparison can show when the environment changed.
 
@@ -78,6 +97,9 @@ await visualtests.screenshot("components/plan", { target: page.getByTestId("pro-
 
 Playwright scrolls the element into view and captures its bounds. A missing target waits up to
 your Playwright timeout, and a target matching several elements raises a strictness error.
+During a reveal, intersection callbacks can still find the original animation on the element.
+They may also see temporary effects in `getAnimations()`. If a callback starts asynchronous
+work, scroll to the target and wait for that work to finish before calling `screenshot()`.
 Choose either `target` or `fullPage: true`. Mask and ignore rectangles are clipped to the crop.
 If their measured coordinates change during an element capture, the capture fails and asks you
 to wait for the layout to settle. A portal outside the element's bounds falls outside the image.
