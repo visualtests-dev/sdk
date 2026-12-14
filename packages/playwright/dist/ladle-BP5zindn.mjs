@@ -441,11 +441,10 @@ const BUILD_STATUSES = [
 	"failed",
 	"superseded"
 ];
-/** Where one image lives: a byte range in a pack. */
+/** Where one image is stored. */
 const LocationSchema = z.object({
 	sha256: Sha256Schema,
 	key: z.string(),
-	offset: z.number().int().nonnegative(),
 	length: z.number().int().positive(),
 	width: z.number().int().positive(),
 	height: z.number().int().positive()
@@ -639,8 +638,7 @@ const ReferenceReasonSchema = z.discriminatedUnion("code", [
 	z.object({
 		code: z.literal("no_ancestor_builds"),
 		ancestors_checked: z.number().int().positive()
-	}),
-	z.object({ code: z.literal("ancestors_too_old") })
+	})
 ]);
 /** A caller-reported, versioned SDK identifier for diagnostics. */
 const SdkClientSchema = z.string().max(128).regex(/^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*@[0-9A-Za-z][0-9A-Za-z.+-]*$/);
@@ -660,7 +658,6 @@ const BuildSchema = z.object({
 	status: z.enum(BUILD_STATUSES),
 	/** Why a build failed, when it did. */
 	error: z.string().nullable(),
-	week: z.string(),
 	reference_build_id: z.string().nullable(),
 	/** Absent with a reference or when an older build recorded no reason. */
 	reference_reason: ReferenceReasonSchema.optional(),
@@ -766,8 +763,8 @@ const ReviewResultSchema = z.object({
 const SuiteSummarySchema = z.object({
 	suite: z.string(),
 	build: BuildSchema,
-	/** Newest build with results, including mass-removal holds beyond the history window. Older servers omit it. */
-	latest_result_number: z.number().int().positive().nullable().optional(),
+	/** Newest build with results, including mass-removal holds beyond the history window. */
+	latest_result_number: z.number().int().positive().nullable(),
 	/** Earlier builds of this suite in the pull request, newest first. */
 	history: z.array(z.object({
 		id: z.string(),
@@ -802,7 +799,7 @@ const BaselineViewSchema = z.object({
 	branch: z.string(),
 	/**
 	* The newest base-branch build a pull request can compare with (passed, accepted or with changes
-	* requested), or null if none is eligible. Only legacy builds backed by packs expire by age.
+	* requested), or null if none is eligible.
 	*/
 	baseline: BuildSchema.nullable(),
 	/** The newest `BASELINE_RECENT` base-branch builds, whatever their status, newest first. */
@@ -963,8 +960,8 @@ const DEFAULT_SUITE_SETTINGS = {
 * the head is only thumbnailed. `thumb` asks for the head's thumbnail, unless one is stored.
 */
 const DiffPairSchema = z.object({
-	/** Repository-issued settings/ignore key, echoed in the receipt. Empty for thumbnails and absent on older jobs. */
-	comparison_key: z.string().optional(),
+	/** Repository-issued settings/ignore key, echoed in the receipt. Empty for thumbnail-only work. */
+	comparison_key: z.string(),
 	name: z.string(),
 	base: LocationSchema.nullable(),
 	head: LocationSchema,
@@ -978,16 +975,11 @@ z.object({
 	build: z.string(),
 	/** Unique per message. A split message's halves are `<chunk>.0` and `<chunk>.1`. */
 	chunk: z.string().regex(/^c_[0-9a-f]{32}(\.[01])*$/),
-	/**
-	* The build's ISO week, which named the packs a consumer wrote before images had objects of
-	* their own. Read by nothing now; still sent, so a consumer from before reads new messages.
-	*/
-	week: z.string(),
-	settings: DiffSettingsSchema.extend({ key: z.string() }),
+	settings: DiffSettingsSchema,
 	pairs: z.array(DiffPairSchema).min(1).max(25)
 });
 z.object({
-	/** Absent on results reported by consumers from before ignore-aware comparison keys. */
+	/** The comparison identity from the queued pair. */
 	comparison_key: DiffPairSchema.shape.comparison_key,
 	base_sha256: Sha256Schema.nullable(),
 	head_sha256: Sha256Schema,
@@ -1215,8 +1207,8 @@ z.object({
 z.object({
 	build: BuildSchema,
 	/**
-	* The page the build is reviewed on: its pull request's, or the build's own. Optional because
-	* services from before it was added don't send it.
+	* The page the build is reviewed on: its pull request's, or the build's own. Present when
+	* the directory can supply the repository’s names.
 	*/
 	review_url: z.url().optional()
 });
@@ -1736,10 +1728,6 @@ SidecarEntrySchema.extend({
 	rerun: CaptureRerunSchema.optional(),
 	/** Local Ladle story identity and capture settings. Never uploaded. */
 	ladle: LadleCaptureSchema.optional().catch(void 0)
-});
-z.object({
-	version: z.literal(1),
-	screenshots: z.record(ScreenshotNameSchema, SidecarEntrySchema)
 });
 // src/agent.ts
 /** Bounded origins for media intersecting the captured surface. */

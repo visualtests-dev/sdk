@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { parseArgs, promisify } from "node:util";
 import { z } from "zod";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, join, relative, resolve, sep } from "node:path";
 import { createReadStream } from "node:fs";
 import { arrayBuffer } from "node:stream/consumers";
 import { createRequire } from "node:module";
@@ -453,11 +453,10 @@ const BUILD_STATUSES = [
 	"failed",
 	"superseded"
 ];
-/** Where one image lives: a byte range in a pack. */
+/** Where one image is stored. */
 const LocationSchema = z.object({
 	sha256: Sha256Schema,
 	key: z.string(),
-	offset: z.number().int().nonnegative(),
 	length: z.number().int().positive(),
 	width: z.number().int().positive(),
 	height: z.number().int().positive()
@@ -656,8 +655,7 @@ const ReferenceReasonSchema = z.discriminatedUnion("code", [
 	z.object({
 		code: z.literal("no_ancestor_builds"),
 		ancestors_checked: z.number().int().positive()
-	}),
-	z.object({ code: z.literal("ancestors_too_old") })
+	})
 ]);
 /** The same explanation in the CLI, the Action job summary and the GitHub check run. */
 function referenceExplanation(suite, reason) {
@@ -669,7 +667,6 @@ function referenceExplanation(suite, reason) {
 		}
 		case "no_ancestors_sent": return `No reference for suite "${suite}". The upload supplied no ancestor commits. Check the checkout depth or supply --ancestor.`;
 		case "no_ancestor_builds": return `No reference for suite "${suite}". Ancestor commits checked: ${reason.ancestors_checked}. None has a usable build of this suite. Check the checkout depth and the base branch's uploads.`;
-		case "ancestors_too_old": return `No reference for suite "${suite}". The matching ancestor builds were too old to use. Upload a fresh build of this suite on the base branch.`;
 	}
 }
 /** A caller-reported, versioned SDK identifier for diagnostics. */
@@ -690,7 +687,6 @@ const BuildSchema = z.object({
 	status: z.enum(BUILD_STATUSES),
 	/** Why a build failed, when it did. */
 	error: z.string().nullable(),
-	week: z.string(),
 	reference_build_id: z.string().nullable(),
 	/** Absent with a reference or when an older build recorded no reason. */
 	reference_reason: ReferenceReasonSchema.optional(),
@@ -803,8 +799,8 @@ const ReviewResultSchema = z.object({
 const SuiteSummarySchema = z.object({
 	suite: z.string(),
 	build: BuildSchema,
-	/** Newest build with results, including mass-removal holds beyond the history window. Older servers omit it. */
-	latest_result_number: z.number().int().positive().nullable().optional(),
+	/** Newest build with results, including mass-removal holds beyond the history window. */
+	latest_result_number: z.number().int().positive().nullable(),
 	/** Earlier builds of this suite in the pull request, newest first. */
 	history: z.array(z.object({
 		id: z.string(),
@@ -839,7 +835,7 @@ const BaselineViewSchema = z.object({
 	branch: z.string(),
 	/**
 	* The newest base-branch build a pull request can compare with (passed, accepted or with changes
-	* requested), or null if none is eligible. Only legacy builds backed by packs expire by age.
+	* requested), or null if none is eligible.
 	*/
 	baseline: BuildSchema.nullable(),
 	/** The newest `BASELINE_RECENT` base-branch builds, whatever their status, newest first. */
@@ -989,8 +985,8 @@ const SuiteSettingsPatchSchema = SuiteSettingsSchema.partial().strict();
 * the head is only thumbnailed. `thumb` asks for the head's thumbnail, unless one is stored.
 */
 const DiffPairSchema = z.object({
-	/** Repository-issued settings/ignore key, echoed in the receipt. Empty for thumbnails and absent on older jobs. */
-	comparison_key: z.string().optional(),
+	/** Repository-issued settings/ignore key, echoed in the receipt. Empty for thumbnail-only work. */
+	comparison_key: z.string(),
 	name: z.string(),
 	base: LocationSchema.nullable(),
 	head: LocationSchema,
@@ -1004,16 +1000,11 @@ z.object({
 	build: z.string(),
 	/** Unique per message. A split message's halves are `<chunk>.0` and `<chunk>.1`. */
 	chunk: z.string().regex(/^c_[0-9a-f]{32}(\.[01])*$/),
-	/**
-	* The build's ISO week, which named the packs a consumer wrote before images had objects of
-	* their own. Read by nothing now; still sent, so a consumer from before reads new messages.
-	*/
-	week: z.string(),
-	settings: DiffSettingsSchema.extend({ key: z.string() }),
+	settings: DiffSettingsSchema,
 	pairs: z.array(DiffPairSchema).min(1).max(25)
 });
 z.object({
-	/** Absent on results reported by consumers from before ignore-aware comparison keys. */
+	/** The comparison identity from the queued pair. */
 	comparison_key: DiffPairSchema.shape.comparison_key,
 	base_sha256: Sha256Schema.nullable(),
 	head_sha256: Sha256Schema,
@@ -1301,8 +1292,8 @@ const UploadPackResultSchema = z.object({
 const FinalizeResultSchema = z.object({
 	build: BuildSchema,
 	/**
-	* The page the build is reviewed on: its pull request's, or the build's own. Optional because
-	* services from before it was added don't send it.
+	* The page the build is reviewed on: its pull request's, or the build's own. Present when
+	* the directory can supply the repository’s names.
 	*/
 	review_url: z.url().optional()
 });
@@ -2474,16 +2465,6 @@ const ScreenshotSidecarSchema = SidecarEntrySchema.extend({
 	rerun: CaptureRerunSchema.optional(),
 	/** Local Ladle story identity and capture settings. Never uploaded. */
 	ladle: LadleCaptureSchema.optional().catch(void 0)
-});
-/**
-* The shared sidecar earlier versions of `@visualtests/playwright` wrote, one per directory.
-* `visualtests upload` still reads it; names in it are relative to its own directory, and a
-* screenshot's own `<name>.png.visualtests.json` wins over its entry here.
-*/
-const LEGACY_SIDECAR_FILE = "visualtests.json";
-const LegacySidecarSchema = z.object({
-	version: z.literal(1),
-	screenshots: z.record(ScreenshotNameSchema, SidecarEntrySchema)
 });
 // package.json
 var name$1 = "@visualtests/client";
@@ -3784,10 +3765,7 @@ async function encode(spec) {
 * is sent as `meta.unstable`. Sidecars are never uploaded, and one without its PNG is ignored.
 * When a name was taken more than once, see `pickScreenshots`.
 *
-* In Playwright output only captured or legacy-listed images count. Otherwise (another tool's PNGs): every `.png`, named by its path without the extension, so
-* `screens/pages/home/desktop.png` becomes `pages/home/desktop`. A `visualtests.json` there
-* (the shared sidecar earlier versions of the capture SDK wrote) adds ignore rectangles and
-* metadata to the screenshots next to and below it.
+* For other tools, use each PNG’s relative path without its extension.
 */
 async function scanScreenshots(dir, options = {}) {
 	const { requireSidecars, shareRerun } = typeof options === "boolean" ? { requireSidecars: options } : options;
@@ -3813,28 +3791,22 @@ async function scanScreenshots(dir, options = {}) {
 			});
 		}
 	} else {
-		const legacy = await readLegacySidecars(dir, all.filter((file) => file.isFile() && file.name === "visualtests.json").map((file) => file.parentPath));
+		const obsolete = all.find((file) => file.isFile() && file.name === "visualtests.json");
+		if (obsolete && pngs.length) throw new Error(`${join(obsolete.parentPath, obsolete.name)} is a retired capture manifest; capture again to generate per-image sidecars`);
 		const playwrightRoots = all.filter((file) => file.isFile() && file.name === ".last-run.json").map((file) => relative(dir, file.parentPath));
 		candidates = pngs.filter((path) => {
-			if (legacy.has(pathName(dir, path))) return true;
 			const name = relative(dir, path);
 			if (requireSidecars || playwrightRoots.some((root) => !root || name.startsWith(root + sep))) return false;
 			return !(basename(dir) === "test-results" && /[/\\](?:test-(?:failed|finished)-\d+|[^/\\]+-(?:actual|expected|diff))\.png$/.test(name));
-		}).map((path) => {
-			const name = pathName(dir, path);
-			const extra = legacy.get(name);
-			return {
-				path,
-				name,
-				extra,
-				source: extra ? "legacy" : "raw"
-			};
-		});
+		}).map((path) => ({
+			path,
+			name: pathName(dir, path),
+			source: "raw"
+		}));
 	}
 	const selected = pickScreenshots(candidates);
 	const source = {
 		sidecar: 0,
-		legacy: 0,
 		raw: 0,
 		skipped: pngs.length - selected.length
 	};
@@ -3942,18 +3914,6 @@ async function readAgain(path, sha256) {
 	if (await sha256Hex(bytes) !== sha256) throw new Error(`${path} changed after it was read; capture again`);
 	return bytes;
 }
-/** Legacy `visualtests.json` entries by full screenshot name. */
-async function readLegacySidecars(dir, sidecarDirs) {
-	const entries = /* @__PURE__ */ new Map();
-	for (const sidecarDir of sidecarDirs.toSorted()) {
-		const path = join(sidecarDir, LEGACY_SIDECAR_FILE);
-		const parsed = LegacySidecarSchema.safeParse(await readJson(path));
-		if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
-		const prefix = slashed(relative(dir, sidecarDir));
-		for (const [name, entry] of Object.entries(parsed.data.screenshots)) entries.set(prefix ? `${prefix}/${name}` : name, entry);
-	}
-	return entries;
-}
 function slashed(path) {
 	return path.split(sep).join("/");
 }
@@ -4041,39 +4001,12 @@ async function prepareRerun(rerun) {
 	];
 }
 // src/diagnose.ts
-/** Older captures shared one manifest per output directory. Restrict discovery to the input's ancestors inside cwd. */
-async function localSidecar(png, read) {
-	try {
-		return ScreenshotSidecarSchema.parse(JSON.parse(await read(png + SIDECAR_SUFFIX)));
-	} catch (error) {
-		if (error.code !== "ENOENT") throw error;
-	}
-	const file = resolve(png);
-	const cwd = process.cwd();
-	let dir = dirname(file);
-	for (;;) {
-		const name = relative(dir, file).split(sep).join("/").replace(/\.png$/i, "");
-		let legacy;
-		try {
-			legacy = LegacySidecarSchema.parse(JSON.parse(await read(join(dir, LEGACY_SIDECAR_FILE))));
-		} catch (error) {
-			if (error.code !== "ENOENT") throw error;
-		}
-		if (legacy && Object.hasOwn(legacy.screenshots, name)) return {
-			version: 2,
-			...legacy.screenshots[name],
-			name
-		};
-		if (dir === cwd || !dir.startsWith(cwd + sep)) throw new Error("missing capture sidecar");
-		dir = dirname(dir);
-	}
-}
 async function diagnose(file, json, deps) {
 	const independent = file.endsWith(SIDECAR_SUFFIX);
 	const png = independent ? file.slice(0, -17) : file;
 	let sidecar;
 	try {
-		sidecar = await localSidecar(png, deps.readText);
+		sidecar = ScreenshotSidecarSchema.parse(JSON.parse(await deps.readText(png + SIDECAR_SUFFIX)));
 	} catch {
 		deps.err(`Could not read a supported capture sidecar at ${png}${SIDECAR_SUFFIX}. Check the path and capture again if the file is incomplete.`);
 		return 2;
@@ -4686,7 +4619,7 @@ function printUploadPreview(scan, input, shard, json, out) {
 	}
 	out(`Suite ${build.suite} on ${build.branch} at ${build.commit}, PR ${build.pr ?? "none"}, ${ancestors.length} ancestors`);
 	out(`Shard ${shard} (0-based, ${build.shards} total), nonce ${build.nonce}`);
-	out(`${screenshots.length} screenshots (${preview.unstable} unstable), ${source.sidecar} from sidecars, ${source.legacy} from legacy manifests, ${source.raw} raw PNGs, ${source.skipped} skipped`);
+	out(`${screenshots.length} screenshots (${preview.unstable} unstable), ${source.sidecar} from sidecars, ${source.raw} raw PNGs, ${source.skipped} skipped`);
 	out(`Up to ${preview.maxPacks} pack(s) and ${preview.imageBytes} bytes of PNG data if all ${images.length} distinct images are missing`);
 	for (const shot of screenshots) out(`  ${shot.name}  ${shot.width}x${shot.height}  ${shot.ignoreRects} ignore rects${shot.unstable ? "  unstable" : ""}`);
 }
@@ -4784,16 +4717,13 @@ async function uploadCommand(dir, values, deps) {
 				build: buildInput
 			});
 		} catch (error) {
-			if (error instanceof ApiError && error.code === "credits_exhausted" && seen.build) {
-				const link = await lookupBuildLink(client, api, seen.build);
-				if (link) seen.reviewUrl = link;
-			}
 			if (!(error instanceof StillRunning)) throw error;
-			const link = await stillRunning(client, api, error.build, seen.reviewUrl, flags.timeoutMinutes, failOnChanges, deps);
+			const { reviewUrl } = seen;
+			stillRunning(error.build, reviewUrl, flags.timeoutMinutes, failOnChanges, deps);
 			return {
 				code: failOnChanges ? 2 : 0,
 				build: error.build,
-				...link && { reviewUrl: link },
+				...reviewUrl && { reviewUrl },
 				timedOut: true
 			};
 		}
@@ -4808,9 +4738,9 @@ async function uploadCommand(dir, values, deps) {
 		const code = error instanceof ApiError ? error.code : null;
 		const hint = code === "shard_finalized" ? "; if several jobs upload the same suite (a matrix, say), use a distinct --suite per matrix job, or make them shards of one build with --shard and --shards" : "";
 		const lead = code === "credits_exhausted" && !seen.build ? "out of screenshots, so no build was started. " : "";
-		const link = code === "credits_exhausted" && seen.reviewUrl ? ` Review: ${seen.reviewUrl}` : "";
+		const buildId = code === "credits_exhausted" && seen.build ? ` Build ID: ${seen.build.id}` : "";
 		return {
-			...failed(`error: ${lead}${error.message}${hint}${link}`),
+			...failed(`error: ${lead}${error.message}${hint}${buildId}`),
 			...seen
 		};
 	}
@@ -4875,25 +4805,11 @@ function actionsNonce(env, runId, attempt, suite) {
 		suite
 	].filter((part) => part !== void 0).join(":");
 }
-/**
-* Stopped waiting: say where the build is, which carries on without this job. The review page
-* the service named, else one made from the session (services from before it named one), else
-* the build's id. Returns that link, when there is one.
-*/
-async function stillRunning(client, api, build, reviewUrl, minutes, failOnChanges, deps) {
-	const link = reviewUrl ?? await lookupBuildLink(client, api, build);
-	const line = `Build #${build.number} is still ${build.status} after ${minutes} minute(s), and carries on without this job: ${link ?? `build ${build.id}`}`;
+/** Say where to find a build that carries on after the job stops waiting. */
+function stillRunning(build, reviewUrl, minutes, failOnChanges, deps) {
+	const line = `Build #${build.number} is still ${build.status} after ${minutes} minute(s), and carries on without this job: ${reviewUrl ?? `build ${build.id}`}`;
 	if (failOnChanges) deps.err(`${line}\nerror: its result isn't known yet, so --fail-on-changes can't pass it`);
 	else deps.out(line);
-	return link;
-}
-async function lookupBuildLink(client, api, build) {
-	try {
-		const { org, repo } = await client.call("session.get");
-		return `${api === "https://api.visualtests.dev" ? "https://app.visualtests.dev" : api.replace(/\/+$/, "")}/${org.slug}/${repo.slug}/builds/${build.id}`;
-	} catch {
-		return;
-	}
 }
 function summary(build) {
 	const { unchanged, changed, added, removed } = build.counts;
@@ -4920,7 +4836,7 @@ function changedEntries(results) {
 * completes, and nothing else says. Returns the changed screenshots, when there were any.
 */
 async function report(client, build, reviewUrl, deps) {
-	if (reviewUrl) deps.out(`Review: ${reviewUrl}`);
+	deps.out(reviewUrl ? `Review: ${reviewUrl}` : `Build ID: ${build.id}`);
 	deps.out(summary(build));
 	const inherited = build.rerun?.inherited_shards ?? [];
 	if (inherited.length) deps.out(`Reused ${shardList(inherited)} from build #${build.rerun?.build_number}, the previous attempt`);
@@ -5229,7 +5145,7 @@ async function demo(client, deps) {
 	const commit = (n) => `${Date.now().toString(16)}${n}`.padEnd(40, "0").slice(0, 40);
 	const main = commit(1);
 	deps.out("Baseline on main:");
-	await report(client, await uploadShard({
+	const base = await uploadShard({
 		client,
 		screenshots: await demoScreenshots("base"),
 		sleep: deps.sleep,
@@ -5240,7 +5156,8 @@ async function demo(client, deps) {
 			branch: "main",
 			nonce: crypto.randomUUID()
 		}
-	}), void 0, deps);
+	});
+	await report(client, base, void 0, deps);
 	deps.out("Pull request that moves a block on the pricing page:");
 	const pr = await uploadShard({
 		client,
@@ -5258,7 +5175,12 @@ async function demo(client, deps) {
 		}
 	});
 	await report(client, pr, void 0, deps);
-	return exitCode(pr, false);
+	if (exitCode(base, false) || exitCode(pr, false)) return 1;
+	if (pr.reference_build_id !== base.id || pr.counts.changed < 1) {
+		deps.err("The demo pull request did not report a visual change against the uploaded baseline.");
+		return 1;
+	}
+	return 0;
 }
 /** `dev …`: local helpers. They refuse any service that isn't on this machine. */
 async function devCommand(subcommand, target, api, values, deps) {
