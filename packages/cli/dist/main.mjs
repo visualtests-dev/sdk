@@ -195,6 +195,17 @@ const motion = z.enum([
 	"geometry_changed",
 	"unavailable"
 ]);
+const ExternalMediaSchema = z.object({
+	origin: z.string().max(255).refine((value) => {
+		const url = URL.parse(value);
+		return url !== null && (url.protocol === "http:" || url.protocol === "https:") && url.origin === value;
+	}),
+	type: z.enum([
+		"image",
+		"video",
+		"iframe"
+	])
+});
 const CaptureEvidenceSchema = z.object({
 	version: z.literal(1),
 	target: z.enum([
@@ -219,7 +230,8 @@ const CaptureEvidenceSchema = z.object({
 		unstabilized_frames: z.number().int().positive().optional(),
 		unfrozen_images: z.number().int().positive().optional()
 	}).refine((record) => [...record.timed_out, ...record.unmet ?? []].every((stage) => record.checked.includes(stage))),
-	motion
+	motion,
+	external_media: z.array(ExternalMediaSchema).max(8).optional()
 }).refine((record) => record.frames_sampled === 1 ? record.motion === "unchecked" || record.motion === "geometry_changed" : record.motion !== "unchecked");
 /** Rerun from the original working directory. Paths and titles stay local by default. */
 const text = z.string().min(1).max(1024).regex(/^[^\p{Cc}]+$/u);
@@ -310,6 +322,8 @@ const RectSchema = z.tuple([
 const SharedCaptureRerunSchema = ReportableCaptureRerunSchema.refine((rerun) => JSON.stringify(rerun).length <= 2048, "selectors shared with reviewers must fit in 2048 characters");
 /** The public subset of a capture sidecar. Frame files stay local. The test selector is optional. */
 const captureFields = {
+	/** An opaque hash of the local Playwright project, available independently of replay sharing. */
+	capture_project: Sha256Schema.optional(),
 	capture_evidence: CaptureEvidenceSchema.optional(),
 	rerun_selector: SharedCaptureRerunSchema.optional()
 };
@@ -455,6 +469,15 @@ const RecentComparisonsSchema = z.object({
 	})).max(20),
 	unstable: z.array(comparisonAge).max(20)
 });
+const SameCommitCaptureSchema = z.object({
+	previous_build_id: z.string(),
+	previous_build_number: z.number().int().positive(),
+	outcome: z.enum([
+		"same_bytes",
+		"different_bytes",
+		"incomparable"
+	])
+});
 /** Current test names and their base-branch history, without image locations or diff data. */
 const TestSummarySchema = z.object({
 	name: z.string(),
@@ -463,11 +486,14 @@ const TestSummarySchema = z.object({
 	changes: z.array(comparisonAge).max(20),
 	/** Largest number of matching diffs, or zero if none repeated. */
 	repeated: historyCount,
-	unstable: historyCount
+	unstable: historyCount,
+	external_media: CaptureEvidenceSchema.shape.external_media,
+	same_commit_capture: SameCommitCaptureSchema.optional()
 });
 const TestListSchema = z.array(TestSummarySchema);
 const ResultEntrySchema = z.object({
 	...captureFields,
+	same_commit_capture: SameCommitCaptureSchema.optional(),
 	recent_comparisons: RecentComparisonsSchema.optional(),
 	name: z.string(),
 	status: z.enum(ENTRY_STATUSES),
@@ -539,6 +565,14 @@ const AnnotationThreadSchema = z.object({
 	})).min(1)
 });
 const AnnotationsSchema = z.array(AnnotationThreadSchema);
+/** Only screenshots with discussions. A lone thread can be opened directly. */
+const AnnotationSummarySchema = z.object({
+	name: ScreenshotNameSchema,
+	open: z.number().int().nonnegative(),
+	total: z.number().int().positive(),
+	thread: z.uuid().nullable()
+});
+const AnnotationSummariesSchema = z.array(AnnotationSummarySchema);
 const MAX_DECISIONS_PER_REVIEW = 1e3;
 const ReviewDecisionSchema = z.object({
 	name: ScreenshotNameSchema,
@@ -1756,6 +1790,17 @@ const endpoints = {
 		response: BuildSummarySchema,
 		status: [200],
 		errors: ["results_not_ready", "build_not_found"]
+	},
+	"repos.annotations.summary": {
+		id: "repos.annotations.summary",
+		method: "GET",
+		path: `${annotations.path}/summary`,
+		access: annotations.access,
+		params: annotations.params,
+		summary: "Open and total thread counts by screenshot, with the thread id for single discussions. Signed-in repository members only.",
+		response: AnnotationSummariesSchema,
+		status: annotations.status,
+		errors: [...annotations.errors, "build_not_found"]
 	},
 	"repos.annotations.list": {
 		...annotations,
@@ -3706,9 +3751,12 @@ async function scanScreenshots(dir, options = {}) {
 			entry.ignore = extra.ignore;
 			entry.capture_evidence = extra.capture_evidence;
 			if (!captureSizeMatches(entry)) throw new Error(`${path}: capture evidence dimensions do not match the PNG`);
-			if (shareRerun && extra.rerun) {
-				const shared = SharedCaptureRerunSchema.safeParse(extra.rerun);
-				if (shared.success) entry.rerun_selector = shared.data;
+			if (extra.rerun) {
+				if (entry.capture_evidence) entry.capture_project = await sha256Hex(new TextEncoder().encode(extra.rerun.project));
+				if (shareRerun) {
+					const shared = SharedCaptureRerunSchema.safeParse(extra.rerun);
+					if (shared.success) entry.rerun_selector = shared.data;
+				}
 			}
 			const meta = extra.unstable ? {
 				...extra.meta,

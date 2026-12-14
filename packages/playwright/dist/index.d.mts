@@ -68,6 +68,14 @@ declare const CaptureEvidenceSchema: z.ZodObject<{
     unavailable: "unavailable";
     unchecked: "unchecked";
   }>;
+  external_media: z.ZodOptional<z.ZodArray<z.ZodObject<{
+    origin: z.ZodString;
+    type: z.ZodEnum<{
+      iframe: "iframe";
+      image: "image";
+      video: "video";
+    }>;
+  }, z.core.$strip>>>;
 }, z.core.$strip>;
 type CaptureEvidence = z.infer<typeof CaptureEvidenceSchema>;
 declare const LadleCaptureSchema: z.ZodObject<{
@@ -177,6 +185,14 @@ declare const ScreenshotSidecarSchema: z.ZodObject<{
       unavailable: "unavailable";
       unchecked: "unchecked";
     }>;
+    external_media: z.ZodOptional<z.ZodArray<z.ZodObject<{
+      origin: z.ZodString;
+      type: z.ZodEnum<{
+        iframe: "iframe";
+        image: "image";
+        video: "video";
+      }>;
+    }, z.core.$strip>>>;
   }, z.core.$strip>>;
   rerun: z.ZodOptional<z.ZodObject<{
     config: z.ZodNullable<z.ZodString>;
