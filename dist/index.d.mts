@@ -35,32 +35,75 @@ declare const ScreenshotSidecarSchema: z.ZodObject<{
   }, z.core.$strip>>;
 }, z.core.$strip>;
 type ScreenshotSidecar = z.infer<typeof ScreenshotSidecarSchema>;
+/** A CSS selector (or any Playwright selector), or a locator. */
+export type Target = string | Locator;
+/** Wait stages that can hit their deadline during stabilisation. */
+export type StabilizeWait = "networkIdle" | "assets" | "media" | "layout" | "domSettle";
+export interface AnimatedImageReport {
+  /** Sanitized image source (query string, fragment and credentials removed). */
+  src: string;
+  /** Whether the SDK froze the image to frame 0 for capture. */
+  frozen: boolean;
+}
 export interface StabilizeOptions {
   /** How long to wait for the network to go idle before capturing anyway (default 5 s). */
   networkIdleTimeout?: number;
-  /** How long to wait for fonts and images before capturing anyway (default 10 s). */
+  /** Budget per stage, first for fonts and images, then for video and animated images (default 10 s each). */
   assetTimeout?: number;
   /** How many times to check the layout size before capturing anyway (default 20). */
   layoutChecks?: number;
   /** The pause between layout checks (default 50 ms). */
   layoutInterval?: number;
+  /**
+   * Opt-in fallback for JavaScript-driven animations: wait until the target DOM (and its open
+   * shadow roots) has had no mutations for this many milliseconds. Default 0 (off), so already-ready
+   * components pay no fixed delay.
+   */
+  settleMs?: number;
+  /** Maximum time to wait for `settleMs` quietness before capturing anyway (default 5 s). */
+  settleTimeout?: number;
+  /** Limit the `settleMs` mutation observer to this element and its open shadow roots (default document). */
+  settleTarget?: Target;
 }
 export interface Stabilized {
   /** The network went idle within the timeout. */
   networkIdle: boolean;
-  /** Web fonts and images loaded (or failed) within the timeout. */
+  /** Web fonts and images (including in open shadow roots and child frames) loaded within the timeout. */
   assetsLoaded: boolean;
+  /** Videos paused and decoded a fixed frame within `assetTimeout`. */
+  mediaSettled: boolean;
   /** The page had the same size on two consecutive checks. */
   layoutSettled: boolean;
+  /** The target DOM went quiet for `settleMs` within `settleTimeout` (`true` when `settleMs` is off). */
+  domSettled: boolean;
+  /** Animated images (GIF, APNG, animated WebP) found on the page. */
+  animatedImages: AnimatedImageReport[];
+  /** Child frames that could not be stabilised (detached or unreachable). */
+  unstabilizedFrames: string[];
+  /** Waits that hit their deadline (`[]` when every wait completed). */
+  timedOut: StabilizeWait[];
 }
 export type Geometry = [scrollWidth: number, scrollHeight: number, innerWidth: number, innerHeight: number, devicePixelRatio: number, scrollX: number, scrollY: number];
+/** Strip credentials, query strings, fragments and data payloads from a URL before reporting it. */
+export declare function sanitizeUrl(raw: string): string;
 /**
- * Get a page ready for a deterministic screenshot: animations, transitions and the caret off;
- * the network idle; fonts and images loaded; and the layout the same size twice in a row.
- * Waits that time out don't fail the capture: the result says which, and the double capture
- * catches what they missed.
+ * Get a page ready for a deterministic screenshot: animations, transitions and the caret off
+ * (in the document, open shadow roots and reachable child frames); SVG SMIL paused (frame 0 for
+ * indefinite loaders, end state for finite animations); videos paused at frame 0; animated images
+ * frozen to frame 0 or reported; network idle; fonts and images loaded; layout settled; and an
+ * optional target-scoped DOM quiet wait.
+ *
+ * Waits that time out don't fail the capture: the result says which (`timedOut`), and the double
+ * capture catches what they missed. Call `restore(page)` afterwards (`screenshot` does in `finally`)
+ * to remove temporary styles and resume paused media/timelines.
  */
 export declare function stabilize(page: Page, options?: StabilizeOptions): Promise<Stabilized>;
+/**
+ * Restore temporary capture-only changes applied by `stabilize`: adopted stylesheets in the
+ * document, open shadow roots and child frames; SVG SMIL timelines and paused state; videos;
+ * frozen animated images; and any active quiet-wait observer.
+ */
+export declare function restore(page: Page): Promise<void>;
 export declare function geometry(page: Page): Promise<Geometry>;
 export interface FreezeOptions {
   /** What `Date` returns (default 2026-01-01T00:00:00Z). */
@@ -78,8 +121,6 @@ export declare const FROZEN_TIME = "2026-01-01T00:00:00Z";
  */
 export declare function freeze(page: Page, options?: FreezeOptions): Promise<void>;
 export type Meta = NonNullable<SidecarEntry["meta"]>;
-/** A CSS selector (or any Playwright selector), or a locator. */
-export type Target = string | Locator;
 export interface ScreenshotOptions extends StabilizeOptions {
   /** Where PNGs and their `.png.visualtests.json` sidecars go (default `visualtests`). */
   outDir?: string;
@@ -89,7 +130,7 @@ export interface ScreenshotOptions extends StabilizeOptions {
   mask?: readonly Target[];
   /** Elements ignored by the comparison but left visible. */
   ignore?: readonly Target[];
-  /** Capture twice and mark the screenshot `unstable` when the two differ (default true). */
+  /** Capture twice and mark the screenshot `unstable` when pixels outside `ignore` differ (default true). */
   checkStability?: boolean;
   /** Extra metadata recorded with the screenshot. */
   meta?: Meta;
@@ -111,11 +152,14 @@ export interface CaptureResult {
   stabilized: Stabilized;
 }
 /**
- * Take a deterministic screenshot: stabilise the page, turn `mask` and `ignore` elements into
- * ignore rectangles, capture twice to detect instability, and write `<outDir>/<name>.png` plus
- * its sidecar `<outDir>/<name>.png.visualtests.json`, which `visualtests upload <outDir>` reads.
+ * Take a deterministic screenshot: establish capture state before reading geometry, turn `mask`
+ * and `ignore` elements into ignore rectangles, capture twice to detect instability outside
+ * declared ignore regions, restore temporary capture-only changes, and write `<outDir>/<name>.png`
+ * plus its sidecar `<outDir>/<name>.png.visualtests.json`.
  */
 export declare function screenshot(page: Page, name: string, options?: ScreenshotOptions): Promise<CaptureResult>;
+/** Format unfrozen animated images for sidecar metadata, advising the caller to mask them. */
+export declare function formatAnimatedImagesMeta(images: readonly AnimatedImageReport[]): string | undefined;
 /**
  * What the comparison shows next to a changed screenshot when it differs from the reference's:
  * browser and version, viewport, device scale factor and OS.
@@ -207,6 +251,8 @@ export declare const StoryOptionsSchema: z.ZodObject<{
   ignore: z.ZodOptional<z.ZodArray<z.ZodString>>;
   waitFor: z.ZodOptional<z.ZodString>;
   fullPage: z.ZodOptional<z.ZodBoolean>;
+  settleMs: z.ZodOptional<z.ZodNumber>;
+  settleTimeout: z.ZodOptional<z.ZodNumber>;
 }, z.core.$strict>;
 export type StoryOptions = z.infer<typeof StoryOptionsSchema>;
 export interface LadleStory {

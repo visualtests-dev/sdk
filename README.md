@@ -2,8 +2,8 @@
 
 Deterministic screenshots for visualtests, from Playwright tests or from Ladle stories. Capture
 writes each screenshot as a PNG with a small sidecar file beside it (its name, ignore regions and
-browser details); `visualtests upload <dir>` sends them. Capture never touches the network, so
-Playwright's sharding and retries work as usual.
+browser details); `visualtests upload <dir>` sends them. Capture writes locally. It can fetch images
+again to detect animation. Playwright's sharding and retries work as usual.
 
 Upload the whole suite, though: a build is the suite's complete set. Playwright empties
 `test-results` at the start of every run, so after a run of only some tests (`--last-failed`,
@@ -14,18 +14,34 @@ For a deliberate cleanup, upload a new build with `--allow-removals`.
 
 Every screenshot is:
 
-- **stabilised:** animations, transitions and the caret off (injected CSS plus Playwright's
-  `animations: "disabled"`); then up to 5 s for the network to go idle (`networkIdleTimeout`), up
-  to 10 s for web fonts and images to load (`assetTimeout`; lazy images made eager), and the page
-  the same size on two consecutive checks. A wait that runs out doesn't fail the capture: the
-  result's `stabilized` says which, and the double capture below catches what moved;
+- **stabilised:** animations, transitions and the caret off in the document, open shadow roots and
+  reachable iframes (adopted stylesheets plus Playwright's `animations: "disabled"`); SVG SMIL
+  loaders paused at frame zero while finite SMIL animations finish at their end state.
+  Seekable videos pause at frame zero. Paused videos without autoplay can keep their poster
+  or stay unloaded with `preload="none"`. Load the video before capture if the frame matters.
+  Live streams need a decoded current frame. The network gets up to 5 s to go idle
+  (`networkIdleTimeout`).
+  Fonts and images get up to 10 s (`assetTimeout`, lazy images temporarily made eager).
+  Video and animated images get a separate `assetTimeout` of up to 10 s by default.
+  `mediaSettled` reports whether videos were ready. A slow image can still put `media`
+  in `timedOut` after the videos are ready. The layout check waits for two consecutive equal page sizes.
+  Temporary capture-only changes are restored in `finally`, even if capture fails. For delayed
+  JavaScript-driven animations (such as charts), prefer an explicit Playwright readiness assertion
+  or the component's own animation switch; an opt-in, bounded, target-scoped quiet wait
+  (`settleMs`, `settleTimeout`, `settleTarget`) is available as a fallback with no default delay.
+  An invalid or detached target sets `domSettled` to false. Only expiry adds `domSettle` to
+  `timedOut`. A wait that runs out doesn't fail the capture: `stabilized.timedOut` says which, and the double
+  capture below catches what moved;
 - **frozen** when you ask (the fixture and `captureLadle` do by default): `Date` fixed through
   `page.clock`, `Math.random` seeded, and optionally timers stopped. The fixture freezes every
   test's `page` as it's made, so before a `beforeEach` hook or the test navigates;
-- **masked:** `mask` elements are painted over and `ignore` elements left visible; both become
-  ignore rectangles in image pixels (scroll offset and device scale factor included) that the
-  comparison skips;
-- **checked:** captured twice; if the two differ, it's marked `unstable` and the reviewer sees it;
+- **masked:** `mask` elements are painted over and `ignore` elements left visible; both are
+  measured in the capture state and become ignore rectangles in image pixels (scroll offset and
+  device scale factor included) that the comparison skips;
+- **checked:** captured twice; identical PNG bytes pass immediately, and when bytes differ the
+  decoded pixels outside `ignore` (and the ignore rectangles themselves) are checked so motion
+  confined inside `ignore` doesn't raise a false `unstable` flag, while size changes, moving region
+  boundaries, or any pixel change outside `ignore` marks it `unstable`;
 - **described:** browser and version, viewport, device scale factor, OS and architecture are
   recorded, so a comparison can show when the environment changed.
 
@@ -87,8 +103,24 @@ each attempt's screenshot, and its last attempt counts; with `--repeat-each`, th
 Names are file paths: `: * ? < > | \ "` and control characters are refused, since Windows can't put
 them in a file name.
 
-Without the fixture: `screenshot(page, name, options)`, `stabilize(page)` and `freeze(page)` (call
-`freeze` before `page.goto`). Compose the fixture into your own with `test.extend(fixtures())`.
+If a mask or ignore region moves while Playwright takes the saved frame, the SDK marks
+that capture unstable and omits the uncertain rectangles from its sidecar.
+
+Run one capture at a time per page. Use separate pages for parallel captures.
+After calling `stabilize(page)` directly, call `restore(page)` in a `finally` block.
+
+For animated GIF, APNG and WebP images, the SDK tries to show frame zero during capture.
+It leaves a responsive image unfrozen if the replacement would change its intrinsic size.
+It inspects up to 64 distinct image URLs and 32 MiB of response bodies per capture, divided
+across frames. The browser can block the fetch or the replacement. Check
+`stabilized.animatedImages` locally for unfrozen images. Only the count and masking advice
+go into `meta.animated_images`. When bytes are unavailable, only `.gif` and `.apng` suffixes
+trigger that advice. Choose a mask explicitly for other moving images, including an unreadable
+animated `.webp` or an APNG served as `.png`.
+
+Without the fixture: `screenshot(page, name, options)`, `stabilize(page)` / `restore(page)` and
+`freeze(page)` (call `freeze` before `page.goto`). Compose the fixture into your own with
+`test.extend(fixtures())`.
 
 ### Sharded in CI
 
@@ -134,6 +166,10 @@ if it has one, is on the page. A story counts as having thrown when the page has
 error or unhandled rejection (not the browser's "ResizeObserver loop" notice), or when Ladle's
 error boundary rendered nothing and React logged an error; one that renders nothing without an
 error is reported as rendering nothing.
+
+Upload only after a successful capture. A failed run can leave a partial set of stories.
+If you roll back to a runner that predates `settleMs` and `settleTimeout`, remove those keys
+from story metadata before capturing again. Older runners reject unrecognized keys.
 
 Stories can set options under `meta.visualtests` (Ladle reads `meta` statically, so use literals):
 

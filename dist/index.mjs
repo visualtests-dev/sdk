@@ -1,5 +1,5 @@
 import { expect, test as test$1 } from "@playwright/test";
-import { _ as sidecarPath, a as selected, c as watchStoryPage, d as screenshot, f as FROZEN_TIME, g as readSidecarFile, h as stabilize, i as listStories, l as serveStatic, m as geometry, n as StoryOptionsSchema, o as storyViewports, p as freeze, r as captureLadle, s as waitForStory, t as DEFAULT_VIEWPORTS, u as captureMeta, v as writeScreenshot, y as toIgnoreRects } from "./ladle-CFDbOS30.mjs";
+import { S as toIgnoreRects, _ as sanitizeUrl, a as selected, b as sidecarPath, c as watchStoryPage, d as formatAnimatedImagesMeta, f as screenshot, g as restore, h as geometry, i as listStories, l as serveStatic, m as freeze, n as StoryOptionsSchema, o as storyViewports, p as FROZEN_TIME, r as captureLadle, s as waitForStory, t as DEFAULT_VIEWPORTS, u as captureMeta, v as stabilize, x as writeScreenshot, y as readSidecarFile } from "./ladle-Bhykkbw7.mjs";
 // src/fixture.ts
 /**
 * The fixture's setup: freeze the page (unless `visualtestsFreeze` is false; the fixtures freeze it
@@ -66,4 +66,4 @@ function fixtures() {
 		}
 	};
 }
-export { DEFAULT_VIEWPORTS, FROZEN_TIME, StoryOptionsSchema, captureLadle, captureMeta, expect, fixtures, freeze, geometry, listStories, projectFolder, readSidecarFile, screenshot, selected, serveStatic, setupVisualtests, sidecarPath, stabilize, storyViewports, test, testOf, toIgnoreRects, waitForStory, watchStoryPage, writeScreenshot };
+export { DEFAULT_VIEWPORTS, FROZEN_TIME, StoryOptionsSchema, captureLadle, captureMeta, expect, fixtures, formatAnimatedImagesMeta, freeze, geometry, listStories, projectFolder, readSidecarFile, restore, sanitizeUrl, screenshot, selected, serveStatic, setupVisualtests, sidecarPath, stabilize, storyViewports, test, testOf, toIgnoreRects, waitForStory, watchStoryPage, writeScreenshot };
