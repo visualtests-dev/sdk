@@ -1,6 +1,6 @@
 import { relative, sep } from "node:path";
 import { expect, test as test$1 } from "@playwright/test";
-import { C as writeScreenshot, E as ReportableCaptureRerunSchema, S as sidecarPath, T as toIgnoreRects, _ as geometry, a as listStories, b as stabilize, c as waitForStory, d as captureMeta, f as captureScreenshot, g as freeze, h as FROZEN_TIME, i as listLadleCaptures, l as watchStoryPage, m as screenshot, n as StoryOptionsSchema, o as selected, p as formatAnimatedImagesMeta, r as captureLadle, s as storyViewports, t as DEFAULT_VIEWPORTS, u as serveStatic, v as restore, w as documentOrigin, x as readSidecarFile, y as sanitizeUrl } from "./ladle-CumOCco7.mjs";
+import { C as writeScreenshot, E as ReportableCaptureRerunSchema, S as sidecarPath, T as toIgnoreRects, _ as geometry, a as listStories, b as stabilize, c as waitForStory, d as captureMeta, f as captureScreenshot, g as freeze, h as FROZEN_TIME, i as listLadleCaptures, l as watchStoryPage, m as screenshot, n as StoryOptionsSchema, o as selected, p as formatAnimatedImagesMeta, r as captureLadle, s as storyViewports, t as DEFAULT_VIEWPORTS, u as serveStatic, v as restore, w as documentOrigin, x as readSidecarFile, y as sanitizeUrl } from "./ladle-qOZDHMX_.mjs";
 // src/fixture.ts
 /**
 * The fixture's setup: freeze the page (unless `visualtestsFreeze` is false; the fixtures freeze it
