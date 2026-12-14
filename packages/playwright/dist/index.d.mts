@@ -487,6 +487,14 @@ export interface CaptureLadleResult {
  * `failed` with the reason; the other stories are still captured.
  */
 export declare function captureLadle(options: CaptureLadleOptions): Promise<CaptureLadleResult>;
+type StorySelection = Pick<CaptureLadleOptions, "viewports" | "include" | "exclude">;
+type PlanOptions = StorySelection & Pick<CaptureLadleOptions, "url" | "buildDir">;
+/** Preview the screenshot names using the same discovery and selection as capture, without opening a browser. */
+export declare function listLadleCaptures(options: PlanOptions): Promise<{
+  screenshots: string[];
+  skipped: string[];
+  failed: StoryFailure[];
+}>;
 /** The stories in a Ladle's `meta.json`, with their `meta.visualtests` options. */
 export declare function listStories(url: string): Promise<LadleStory[]>;
 /** Whether a story id passes the include and exclude patterns (`*` matches anything). */
