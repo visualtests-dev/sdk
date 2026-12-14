@@ -3,10 +3,10 @@ import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
 import { parseArgs, promisify } from "node:util";
 import { z } from "zod";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
-import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import { createReadStream } from "node:fs";
 import { arrayBuffer } from "node:stream/consumers";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 // ../shared/src/api/endpoint.ts
 /** The path with its parameters filled in, each URI-encoded. */
 function endpointPath(endpoint, params = {}) {
@@ -122,24 +122,6 @@ const BillingSummarySchema = z.object({
 const CheckoutRequestSchema = z.object({ pack: z.string().min(1).max(100) });
 /** A Stripe-hosted page to send the browser to: Checkout, or the customer portal. */
 const RedirectSchema = z.object({ url: z.url() });
-const GrantCreditsSchema = z.object({
-	credits: z.number().int().positive().max(1e8),
-	/** Why, for the ledger: a partner, a pilot, a goodwill credit. */
-	reason: z.string().trim().min(3).max(500),
-	/**
-	* When the grant's credits expire: this many months from now (12 unless said, as a purchase's
-	* do), or `"never"`, which has to be asked for.
-	*/
-	expires_after_months: z.union([z.number().int().min(1).max(120), z.literal("never")]).default(12)
-});
-const GrantResultSchema = z.object({
-	org: z.object({
-		id: z.string(),
-		slug: z.string()
-	}),
-	entry: CreditEntrySchema,
-	balance: z.number().int()
-});
 const StripeEventSchema = z.object({
 	id: z.string().min(1),
 	type: z.string().min(1),
@@ -333,7 +315,15 @@ const ScreenshotEntrySchema = z.object({
 */
 const GitHubContextSchema = z.object({
 	head_sha: CommitShaSchema,
-	pr: z.number().int().positive()
+	pr: z.number().int().positive(),
+	/** The pull request's title (`pull_request.title` in the event), shown in the review UI's lists. */
+	title: z.string().trim().min(1).max(256).optional(),
+	/**
+	* When GitHub last updated the pull request as the event saw it (`pull_request.updated_at`, ms):
+	* the newest title wins, whether it came with an upload or the `pull_request` webhook. Without it,
+	* the title is kept only while none is recorded.
+	*/
+	title_at: z.number().int().nonnegative().optional()
 });
 const CreateBuildSchema = z.object({
 	suite: SuiteSchema,
@@ -688,6 +678,26 @@ const ScreenshotViewSchema = DecisionViewSchema.extend({
 	size_changed: z.boolean().optional(),
 	error: z.string().optional()
 });
+const summaryImage = ImageViewSchema.omit({ url: true }).nullable();
+const ScreenshotSummarySchema = ScreenshotViewSchema.pick({
+	name: true,
+	status: true,
+	decision: true,
+	fingerprint: true,
+	error: true,
+	changed_pixels: true,
+	changed_ratio: true,
+	size_changed: true
+}).extend({
+	head: summaryImage,
+	base: summaryImage,
+	regions: z.array(RegionSchema).max(5).optional(),
+	region_count: z.number().int().nonnegative().optional()
+});
+const BuildSummarySchema = z.object({
+	build: BuildSchema,
+	entries: z.array(ScreenshotSummarySchema).max(2 * LIMITS.screenshotsPerBuild)
+});
 const ScreenshotPageSchema = z.object({
 	build: BuildSchema,
 	/** False until the build has results; poll the build and ask again. */
@@ -764,6 +774,22 @@ const UsageTotalsSchema = z.object({
 /** A UTC calendar day, `YYYY-MM-DD`. */
 const DaySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const UsageDaySchema = UsageTotalsSchema.extend({ day: DaySchema });
+/** A repository of the organization, as organization-wide reads name it. */
+const OrgRepoRefSchema = z.object({
+	id: z.string(),
+	slug: z.string(),
+	full_name: z.string()
+});
+/** A build, as the overview names it: where it ran and when. */
+const OrgBuildRefSchema = z.object({
+	repo: OrgRepoRefSchema,
+	id: z.string(),
+	suite: z.string(),
+	/** Its pull request; null for a branch build. */
+	pr: z.number().int().positive().nullable(),
+	branch: z.string(),
+	created_at: z.number().int()
+});
 const OrgSummarySchema = z.object({
 	org: z.object({
 		id: z.string(),
@@ -771,8 +797,14 @@ const OrgSummarySchema = z.object({
 		name: z.string()
 	}),
 	repositories: z.number().int().nonnegative(),
-	/** This UTC calendar month so far; `start` is its first day. */
-	month: UsageTotalsSchema.extend({ start: DaySchema }),
+	/**
+	* This UTC calendar month so far; `start` is its first day. `repositories`: how many of the
+	* organization's repositories built this month.
+	*/
+	month: UsageTotalsSchema.extend({
+		start: DaySchema,
+		repositories: z.number().int().nonnegative()
+	}),
 	all_time: UsageTotalsSchema,
 	/** This month's screenshots against the free monthly allowance. */
 	free: z.object({
@@ -786,16 +818,19 @@ const OrgSummarySchema = z.object({
 	/** Slugs of repositories whose pull requests couldn't be read just now: not in `pulls_awaiting_review`. */
 	unavailable_repositories: z.array(z.string()),
 	/** The last `USAGE_SERIES_DAYS` UTC days, oldest first, today last; days without builds are zeros. */
-	daily: z.array(UsageDaySchema)
+	daily: z.array(UsageDaySchema),
+	/**
+	* The organization's newest build among the repositories that answered, of any branch or pull
+	* request; null before the first.
+	*/
+	last_build: OrgBuildRefSchema.nullable()
 });
 /** One pull request in the organization's inbox. */
 const OrgPullSchema = z.object({
-	repo: z.object({
-		id: z.string(),
-		slug: z.string(),
-		full_name: z.string()
-	}),
+	repo: OrgRepoRefSchema,
 	pr: z.number().int().positive(),
+	/** Its title on GitHub, when an upload or a webhook has said it; null until then. */
+	title: z.string().nullable(),
 	branch: z.string(),
 	commit: z.string(),
 	/** When its latest build was created. */
@@ -808,7 +843,14 @@ const OrgPullSchema = z.object({
 		number: z.number().int().positive(),
 		status: z.enum(BUILD_STATUSES)
 	})),
-	progress: ReviewProgressSchema
+	progress: ReviewProgressSchema,
+	/** Screenshots in its suites' latest builds, unchanged ones included. */
+	screenshots: z.number().int().nonnegative(),
+	/**
+	* When it was accepted: its latest builds are all accepted or passed, with at least one accepted,
+	* and this is when the last of them got there. Null otherwise.
+	*/
+	accepted_at: z.number().int().nullable()
 });
 const OrgPullPageSchema = z.object({
 	pulls: z.array(OrgPullSchema),
@@ -1218,27 +1260,6 @@ const RepositorySetupSchema = z.object({
 		last_build_day: z.string().nullable()
 	}))
 });
-const SetBillingSchema = z.object({
-	billing: BillingKindSchema,
-	/** The WorkOS organization holding this organization's SSO connections; null unlinks it. */
-	workos_org_id: z.string().regex(/^org_[0-9A-Za-z]{1,64}$/).nullable().optional()
-});
-const BillingResultSchema = z.object({
-	id: z.string(),
-	slug: z.string(),
-	billing: BillingKindSchema,
-	workos_org_id: z.string().nullable()
-});
-const SetEarlyAccessSchema = z.object({ 
-/** True approves the organization for early access; false withdraws it. */
-approved: z.boolean() });
-const EarlyAccessSchema = z.object({
-	id: z.string(),
-	slug: z.string(),
-	approved: z.boolean(),
-	/** When it was first approved (ISO 8601); null when it isn't. */
-	approved_at: z.string().nullable()
-});
 /** `/v1/repos/{org}/{repo}`: a repository a credential can't use is answered as if it didn't exist. */
 const SlugSchema = z.string().regex(/^[\w.-]{1,100}$/);
 const repositoryParams = {
@@ -1308,6 +1329,14 @@ const installation$1 = {
 		message: (raw) => `no installation ${raw}`
 	}
 };
+/** Days of usage a dev organization is given, as if its repository had built on them (`just seed`). */
+const DevUsageSchema = z.object({ days: z.array(UsageDaySchema.refine((row) => {
+	const at = Date.parse(`${row.day}T00:00:00Z`);
+	return !Number.isNaN(at) && new Date(at).toISOString().slice(0, 10) === row.day;
+}, {
+	message: "not a calendar day",
+	path: ["day"]
+})).max(60).refine((days) => new Set(days.map((row) => row.day)).size === days.length, "days must be unique") });
 const DevResetResultSchema = z.object({
 	repositories: z.number().int().nonnegative(),
 	objects: z.number().int().nonnegative()
@@ -1585,15 +1614,6 @@ const orgsBillingPortal = {
 		"billing_unavailable"
 	]
 };
-/** `/v1/admin/organizations/{org}`: staff name any organization, by its slug. */
-const adminOrganizationParams = { org: {
-	schema: SlugSchema,
-	description: "The organization's slug.",
-	invalid: {
-		code: "organization_not_found",
-		message: (raw) => `no organization ${raw}`
-	}
-} };
 /** The inbox's position: the last pull request of the previous page. */
 const INBOX_CURSOR_PATTERN = /^(\d{1,15}):([\w-]{1,64}):([1-9]\d{0,9})$/;
 const orgsSummary = {
@@ -1621,6 +1641,14 @@ const orgsPulls = {
 			invalid: {
 				code: "bad_request",
 				message: () => "awaiting is true or false"
+			}
+		},
+		accepted: {
+			schema: z.enum(["true", "false"]).optional().transform((value) => value === "true"),
+			description: "`true`: only accepted pull requests, whose latest builds are all accepted or passed, at least one accepted.",
+			invalid: {
+				code: "bad_request",
+				message: () => "accepted is true or false"
 			}
 		},
 		cursor: {
@@ -1673,6 +1701,28 @@ const annotations = {
 	]
 };
 const endpoints = {
+	"repos.builds.summary": {
+		id: "repos.builds.summary",
+		method: "GET",
+		path: "/v1/repos/{org}/{repo}/builds/{id}/summary",
+		access: "credential",
+		params: {
+			...repositoryParams,
+			id: buildId
+		},
+		summary: "Unsigned screenshot summaries in name order. Review includes changes, their decisions and largest regions. Comparison includes unchanged rows and omits review details.",
+		query: { view: {
+			schema: z.enum(["review", "comparison"]).default("review"),
+			description: "review (default) or comparison. Decision is always null for comparison.",
+			invalid: {
+				code: "bad_request",
+				message: () => "view must be review or comparison"
+			}
+		} },
+		response: BuildSummarySchema,
+		status: [200],
+		errors: ["results_not_ready", "build_not_found"]
+	},
 	"repos.annotations.list": {
 		...annotations,
 		id: "repos.annotations.list",
@@ -1715,7 +1765,8 @@ const endpoints = {
 			"nonce_conflict",
 			"pr_mismatch",
 			"ref_mismatch",
-			"credits_exhausted"
+			"credits_exhausted",
+			"organization_suspended"
 		]
 	},
 	"builds.list": buildsList,
@@ -1829,46 +1880,6 @@ const endpoints = {
 		response: MeSchema,
 		status: [200],
 		errors: []
-	},
-	"admin.organizations.billing": {
-		id: "admin.organizations.billing",
-		method: "PUT",
-		path: "/v1/admin/organizations/{org}/billing",
-		summary: "Staff only: set an organization's billing kind and its linked WorkOS organization.",
-		access: "session",
-		params: adminOrganizationParams,
-		body: SetBillingSchema,
-		response: BillingResultSchema,
-		status: [200],
-		errors: [
-			"forbidden",
-			"organization_not_found",
-			"workos_org_taken"
-		]
-	},
-	"admin.organizations.credits": {
-		id: "admin.organizations.credits",
-		method: "POST",
-		path: "/v1/admin/organizations/{org}/credits",
-		summary: "Staff only: grant an organization credits, with the reason, recorded in its ledger.",
-		access: "session",
-		params: adminOrganizationParams,
-		body: GrantCreditsSchema,
-		response: GrantResultSchema,
-		status: [201],
-		errors: ["forbidden", "organization_not_found"]
-	},
-	"admin.organizations.early_access": {
-		id: "admin.organizations.early_access",
-		method: "PUT",
-		path: "/v1/admin/organizations/{org}/early-access",
-		summary: "Staff only: approve an organization for early access, or withdraw it. Its members (as GitHub says at sign-in) may sign in.",
-		access: "session",
-		params: adminOrganizationParams,
-		body: SetEarlyAccessSchema,
-		response: EarlyAccessSchema,
-		status: [200],
-		errors: ["forbidden", "organization_not_found"]
 	},
 	"stripe.webhook": {
 		id: "stripe.webhook",
@@ -1992,6 +2003,18 @@ const endpoints = {
 		response: BuildSchema,
 		status: [200],
 		errors: ["build_closed"],
+		dev: true
+	},
+	"dev.usage.put": {
+		id: "dev.usage.put",
+		method: "PUT",
+		path: "/v1/dev/usage",
+		summary: "Record days of usage for the token's repository before today, as if it had built on them, so the overview has a history.",
+		access: "upload",
+		body: DevUsageSchema,
+		response: z.object({ days: z.number().int().nonnegative() }),
+		status: [200],
+		errors: [],
 		dev: true
 	},
 	"dev.github.log": {
@@ -2338,6 +2361,27 @@ async function mapLimit(items, limit, fn) {
 	return out;
 }
 // ../fixtures/src/dataset.ts
+const DAY_MS = 864e5;
+/**
+* `days` days of usage before `now`'s day, oldest first, with a weekday rhythm: busy midweek,
+* quiet weekends. `scale` sets the busiest day's builds; each build registers `screenshots`. A
+* day's counts depend on its date alone, so seeding on a later day gives the days already seeded
+* the same counts (what they were charged).
+*/
+function usageHistory(now, scale, screenshots, days = 29) {
+	return Array.from({ length: days }, (_, i) => {
+		const at = now - (days - i) * DAY_MS;
+		const date = Math.floor(at / DAY_MS);
+		const weekday = new Date(at).getUTCDay();
+		const builds = weekday === 0 || weekday === 6 ? date % 2 : Math.max(1, Math.round(scale * (.5 + date * 7 % 5 / 8)));
+		return {
+			day: new Date(at).toISOString().slice(0, 10),
+			builds,
+			screenshots: builds * screenshots,
+			changes: Math.floor(builds / 3)
+		};
+	});
+}
 /** Each organization's starting credits: acme pays past its free allowance; globex stays within it. */
 const STARTING_CREDITS = {
 	acme: 25e3,
@@ -2502,6 +2546,14 @@ function acmeWeb() {
 		reject: 0,
 		expect: "changes_requested"
 	});
+	pages.pullBuild(107, "footer-spacing", "footer spacing tightened on two pages", shots({
+		home: ["header", "footer"],
+		about: ["header", "footer"]
+	}), "complete", "changes_requested", 1, {
+		approve: 99,
+		reject: 0,
+		expect: "accepted"
+	});
 	pages.pullBuild(106, "new-nav", "new navigation header on every page", [webShots(everyPage(site, "header@2"))], "complete", "changes_requested");
 	const components = new History(repo, "components");
 	const library = (edited) => [
@@ -2553,7 +2605,17 @@ function acmeWeb() {
 			...pages.builds,
 			...components.builds,
 			...emails.builds
-		]
+		],
+		pull_titles: {
+			101: "Pricing plan cards and an FAQ",
+			102: "Remove the legacy login and signup pages",
+			103: "Fix a typo on the docs page",
+			104: "Dark mode for the dashboard",
+			105: "Welcome and receipt email templates",
+			106: "New navigation header on every page",
+			107: "Tighten the footer spacing"
+		},
+		usage: (now) => usageHistory(now, 6, 22)
 	};
 }
 const NOUNS = [
@@ -2629,7 +2691,9 @@ function acmeDesignSystem(large) {
 		repo: "acme/design-system",
 		installation: INSTALLATIONS.acme,
 		credits: STARTING_CREDITS.acme,
-		builds: history.builds
+		builds: history.builds,
+		pull_titles: { 7: "Spacing tokens v2 and a visible focus outline" },
+		usage: (now) => usageHistory(now, 1, 600)
 	};
 }
 function globexStorefront(tallHeight) {
@@ -2664,13 +2728,28 @@ function globexStorefront(tallHeight) {
 	const all = shots(site, ["footer"]);
 	history.pullBuild(22, "shard-split", "two shards that both took the cart page", [all.slice(0, 4), all.slice(3)], "failed", "failed");
 	history.pullBuild(23, "cancelled-run", "CI job cancelled before it finalized", [all], "expired", "expired");
+	history.pullBuild(25, "bigger-photos", "larger product photos, approved", [shots(edit(site, {
+		home: ["section:0"],
+		product: ["section:0", "section:2"]
+	}), ["footer"])], "complete", "changes_requested", 1, {
+		approve: 99,
+		reject: 0,
+		expect: "accepted"
+	});
 	history.pullBuild(24, "wishlist", "one of two shards uploaded; waiting for the other", [all.slice(0, 4), all.slice(4)], "pending", "pending");
 	return {
 		org: "globex",
 		repo,
 		installation: INSTALLATIONS.globex,
 		credits: STARTING_CREDITS.globex,
-		builds: history.builds
+		builds: history.builds,
+		pull_titles: {
+			21: "Checkout in one step",
+			22: "Split the page suite across two shards",
+			23: "Cache the product catalog",
+			24: "Wishlist",
+			25: "Larger product photos"
+		}
 	};
 }
 /** Two organizations, three repositories, and every build status the service can produce. */
@@ -2751,6 +2830,7 @@ function pull(overrides) {
 	return {
 		id: 0x59682f02,
 		number: 2,
+		title: "Faster checkout",
 		state: "closed",
 		merged: true,
 		merged_at: "2027-01-22T15:00:00Z",
@@ -2931,6 +3011,25 @@ const GITHUB_WEBHOOKS = {
 				state: "open",
 				closed_at: null,
 				updated_at: "2027-01-23T08:00:00Z"
+			}),
+			repository: storefront,
+			installation: { id: OCTO_SHOP.installation },
+			sender
+		}
+	},
+	"pull_request.edited": {
+		event: "pull_request",
+		payload: {
+			action: "edited",
+			number: 2,
+			changes: { title: { from: "Faster checkout" } },
+			pull_request: pull({
+				state: "open",
+				title: "Checkout in one step",
+				merged: false,
+				merged_at: null,
+				closed_at: null,
+				updated_at: "2027-01-21T10:00:00Z"
 			}),
 			repository: storefront,
 			installation: { id: OCTO_SHOP.installation },
@@ -3484,6 +3583,186 @@ var ApiClient = class {
 		throw new ApiError(response.status, error?.error?.code ?? "http_error", error?.error?.message ?? `${operation} failed with ${response.status}`, error?.error?.details, requestId);
 	}
 };
+// src/files.ts
+/**
+* The screenshots in a directory.
+*
+* Where `@visualtests/playwright` captured (any `<file>.png.visualtests.json` sidecar beside its
+* PNG under the directory): exactly the PNGs that have a sidecar, named by it. The fixture writes
+* into Playwright's `test-results`, whose other PNGs (failure screenshots, say) aren't screenshots
+* to compare. The sidecar adds ignore rectangles and capture metadata, and an `unstable` capture
+* is sent as `meta.unstable`. Sidecars are never uploaded, and one without its PNG is ignored.
+* When a name was taken more than once, see `pickScreenshots`.
+*
+* In Playwright output only captured or legacy-listed images count. Otherwise (another tool's PNGs): every `.png`, named by its path without the extension, so
+* `screens/pages/home/desktop.png` becomes `pages/home/desktop`. A `visualtests.json` there
+* (the shared sidecar earlier versions of the capture SDK wrote) adds ignore rectangles and
+* metadata to the screenshots next to and below it.
+*/
+async function scanScreenshots(dir, options = {}) {
+	const { requireSidecars, shareRerun } = typeof options === "boolean" ? { requireSidecars: options } : options;
+	const all = await readdir(dir, {
+		recursive: true,
+		withFileTypes: true
+	});
+	const paths = new Set(all.filter((file) => file.isFile()).map((file) => join(file.parentPath, file.name)));
+	const pngs = [...paths].filter((path) => path.toLowerCase().endsWith(".png")).sort();
+	const captured = pngs.filter((path) => paths.has(`${path}${SIDECAR_SUFFIX}`));
+	let candidates;
+	if (captured.length) {
+		candidates = [];
+		for (const path of captured) {
+			const sidecar = await readSidecar(`${path}${SIDECAR_SUFFIX}`);
+			candidates.push({
+				path,
+				name: sidecar.name ?? pathName(dir, path),
+				test: sidecar.test,
+				extra: sidecar,
+				source: "sidecar"
+			});
+		}
+	} else {
+		const legacy = await readLegacySidecars(dir, all.filter((file) => file.isFile() && file.name === "visualtests.json").map((file) => file.parentPath));
+		const playwrightRoots = all.filter((file) => file.isFile() && file.name === ".last-run.json").map((file) => relative(dir, file.parentPath));
+		candidates = pngs.filter((path) => {
+			if (legacy.has(pathName(dir, path))) return true;
+			const name = relative(dir, path);
+			if (requireSidecars || playwrightRoots.some((root) => !root || name.startsWith(root + sep))) return false;
+			return !(basename(dir) === "test-results" && /[/\\](?:test-(?:failed|finished)-\d+|[^/\\]+-(?:actual|expected|diff))\.png$/.test(name));
+		}).map((path) => {
+			const name = pathName(dir, path);
+			const extra = legacy.get(name);
+			return {
+				path,
+				name,
+				extra,
+				source: extra ? "legacy" : "raw"
+			};
+		});
+	}
+	const selected = pickScreenshots(candidates);
+	const source = {
+		sidecar: 0,
+		legacy: 0,
+		raw: 0,
+		skipped: pngs.length - selected.length
+	};
+	const screenshots = [];
+	for (const { path, name, extra, source: kind } of selected) {
+		source[kind]++;
+		const parsedName = ScreenshotNameSchema.safeParse(name);
+		if (!parsedName.success) throw new Error(`${path}: invalid screenshot name: ${parsedName.error.message}`);
+		const bytes = await readPngBytes(path);
+		const header = readPngHeader(bytes);
+		if (!header.ok) throw new Error(`${path}: ${header.error}`);
+		const sha256 = await sha256Hex(bytes);
+		if (extra?.sha256 !== void 0 && extra.sha256 !== sha256) throw new Error(`${path}${SIDECAR_SUFFIX} describes another image than ${path} (an interrupted capture?); capture again`);
+		const { width, height } = header.header;
+		const entry = {
+			name,
+			sha256,
+			width,
+			height,
+			ignore: []
+		};
+		if (extra) {
+			entry.ignore = extra.ignore;
+			entry.capture_evidence = extra.capture_evidence;
+			if (!captureSizeMatches(entry)) throw new Error(`${path}: capture evidence dimensions do not match the PNG`);
+			if (shareRerun && extra.rerun) {
+				const shared = SharedCaptureRerunSchema.safeParse(extra.rerun);
+				if (shared.success) entry.rerun_selector = shared.data;
+			}
+			const meta = extra.unstable ? {
+				...extra.meta,
+				unstable: true
+			} : extra.meta;
+			if (meta) entry.meta = meta;
+		}
+		screenshots.push({
+			entry,
+			size: bytes.length,
+			read: () => readAgain(path, sha256)
+		});
+	}
+	return {
+		screenshots,
+		source
+	};
+}
+/**
+* One PNG per screenshot name, sorted by name. Playwright keeps every attempt's output, so a test
+* can leave a name more than once: its last retry wins, and of `--repeat-each` repeats, the last
+* repeat. Refused: one name taken by two different tests (compared by title, which a test keeps
+* across retries and repeats), and names differing only in case, which macOS and Windows store as
+* one file. The capture SDK can't see these: each test writes into its own output folder, and
+* shards run on other machines.
+*/
+function pickScreenshots(candidates) {
+	const byName = /* @__PURE__ */ new Map();
+	for (const one of candidates) {
+		const key = one.name.toLowerCase();
+		const other = byName.get(key);
+		if (!other) {
+			byName.set(key, one);
+			continue;
+		}
+		const mine = one.test?.title ?? one.path;
+		const theirs = other.test?.title ?? other.path;
+		if (one.name !== other.name) throw new Error(`screenshots "${other.name}" (${theirs}) and "${one.name}" (${mine}) differ only in case: macOS and Windows store them as one file; give each its own name`);
+		if (mine !== theirs) throw new Error(`screenshot "${one.name}" was taken by two tests, ${theirs} and ${mine}; give each test's screenshots their own names`);
+		if (attempt(one) > attempt(other)) byName.set(key, one);
+	}
+	return [...byName.values()].sort((a, b) => a.name < b.name ? -1 : 1);
+}
+/** Later repeats win, then later retries. Only one test's candidates are compared. */
+function attempt(candidate) {
+	const test = candidate.test;
+	return test.repeat * 1e6 + test.retry;
+}
+/** A screenshot's own sidecar. */
+async function readSidecar(path) {
+	const parsed = ScreenshotSidecarSchema.safeParse(await readJson(path));
+	if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
+	return parsed.data;
+}
+async function readJson(path) {
+	try {
+		return JSON.parse(await readFile(path, "utf8"));
+	} catch (error) {
+		throw new Error(`${path}: ${error.message}`);
+	}
+}
+function pathName(dir, path) {
+	return slashed(relative(dir, path)).replace(/\.png$/i, "");
+}
+/** Read one byte beyond the limit to detect oversize files even if they grow during capture. */
+async function readPngBytes(path) {
+	const bytes = new Uint8Array(await arrayBuffer(createReadStream(path, { end: LIMITS.maxPngBytes })));
+	if (bytes.length > LIMITS.maxPngBytes) throw new Error(`${path}: an image is over ${LIMITS.maxPngBytes} bytes`);
+	return bytes;
+}
+/** A file's bytes once more, refused if they aren't the ones that were hashed. */
+async function readAgain(path, sha256) {
+	const bytes = await readPngBytes(path);
+	if (await sha256Hex(bytes) !== sha256) throw new Error(`${path} changed after it was read; capture again`);
+	return bytes;
+}
+/** Legacy `visualtests.json` entries by full screenshot name. */
+async function readLegacySidecars(dir, sidecarDirs) {
+	const entries = /* @__PURE__ */ new Map();
+	for (const sidecarDir of sidecarDirs.toSorted()) {
+		const path = join(sidecarDir, LEGACY_SIDECAR_FILE);
+		const parsed = LegacySidecarSchema.safeParse(await readJson(path));
+		if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
+		const prefix = slashed(relative(dir, sidecarDir));
+		for (const [name, entry] of Object.entries(parsed.data.screenshots)) entries.set(prefix ? `${prefix}/${name}` : name, entry);
+	}
+	return entries;
+}
+function slashed(path) {
+	return path.split(sep).join("/");
+}
 // src/rerun.ts
 /** Resolve the caller's own Playwright without importing its config or installing a package. */
 async function localRunner(file) {
@@ -3569,12 +3848,27 @@ async function localSidecar(png, read) {
 async function diagnose(file, json, deps) {
 	const independent = file.endsWith(SIDECAR_SUFFIX);
 	const png = independent ? file.slice(0, -17) : file;
+	let sidecar;
 	try {
-		const sidecar = await localSidecar(png, deps.readText);
-		if (!independent && sidecar.sha256 && await sha256Hex(new Uint8Array(await readFile(png))) !== sidecar.sha256) {
+		sidecar = await localSidecar(png, deps.readText);
+	} catch {
+		deps.err(`Could not read a supported capture sidecar at ${png}${SIDECAR_SUFFIX}. Check the path and capture again if the file is incomplete.`);
+		return 2;
+	}
+	if (!independent && sidecar.sha256) {
+		let digest;
+		try {
+			digest = await sha256Hex(await readPngBytes(png));
+		} catch (error) {
+			deps.err(`Could not verify PNG: ${error.message}`);
+			return 2;
+		}
+		if (digest !== sidecar.sha256) {
 			deps.err(`The capture sidecar describes different PNG bytes. Capture ${png} again.`);
 			return 2;
 		}
+	}
+	try {
 		const capture = captureReport(sidecar, basename(png, ".png"));
 		let rerun_note;
 		const rerun_argv = await prepareRerun(capture.rerun ?? void 0).catch(() => {
@@ -3602,7 +3896,7 @@ async function diagnose(file, json, deps) {
 		}
 		return 0;
 	} catch {
-		deps.err(`Could not read a supported capture sidecar at ${png}${SIDECAR_SUFFIX}. Check the path and capture again if the file is incomplete.`);
+		deps.err(`Could not produce the capture report for ${png}.`);
 		return 2;
 	}
 }
@@ -3638,7 +3932,10 @@ async function gitContext(run, env, readText) {
 		branch: env.GITHUB_HEAD_REF,
 		base_branch: env.GITHUB_BASE_REF || void 0,
 		pr: Number(prMatch[1]),
-		head_sha: (await pullRequestHead(env, readText))?.head_sha,
+		...await pullRequestHead(env, readText).then((head) => ({
+			head_sha: head?.head_sha,
+			...pullTitle(head)
+		})),
 		ancestors,
 		...extra
 	};
@@ -3679,14 +3976,27 @@ async function pullRequestHead(env, readText) {
 	} catch {
 		return;
 	}
+	const pull = event?.pull_request;
+	const title = typeof pull?.title === "string" ? pull.title.trim().slice(0, 256) : "";
+	const at = typeof pull?.updated_at === "string" ? Date.parse(pull.updated_at) : NaN;
 	const parsed = GitHubContextSchema.safeParse({
-		head_sha: event?.pull_request?.head?.sha,
-		pr: event?.pull_request?.number
+		head_sha: pull?.head?.sha,
+		pr: pull?.number,
+		...title ? { title } : {},
+		...title && at >= 0 ? { title_at: at } : {}
 	});
 	if (!parsed.success) return void 0;
 	const refPr = env.GITHUB_REF?.match(PR_REF)?.[1];
 	if (refPr !== void 0 && Number(refPr) !== parsed.data.pr) return void 0;
 	return parsed.data;
+}
+/** The title an event gave, and when, if it gave one: for `GitContext` and the build's `github`. */
+function pullTitle(event) {
+	const { title, title_at } = event ?? {};
+	return {
+		...title === void 0 ? {} : { title },
+		...title_at === void 0 ? {} : { title_at }
+	};
 }
 /**
 * Whether this run is for a pull request from a fork, from the event payload: GitHub gives such a
@@ -3936,13 +4246,15 @@ async function seedRepository(fixture, options) {
 		});
 		done.set(build.key, Promise.all(after).then(() => seedBuild(client, fixture, build, options)));
 	}
+	const builds = await Promise.all(done.values());
+	if (fixture.usage) await client.call("dev.usage.put", { body: { days: fixture.usage(Date.now()) } });
 	return {
 		org: fixture.org,
 		repo: fixture.repo,
 		org_id: created.org_id,
 		repo_id: created.repo_id,
 		token: created.token,
-		builds: await Promise.all(done.values())
+		builds
 	};
 }
 async function seedBuild(client, fixture, build, options) {
@@ -3957,7 +4269,8 @@ async function seedBuild(client, fixture, build, options) {
 		nonce: `seed:${build.key}`,
 		...build.head_sha && build.pr !== void 0 ? { github: {
 			head_sha: build.head_sha,
-			pr: build.pr
+			pr: build.pr,
+			...titleOf(fixture, build.pr)
 		} } : {}
 	};
 	const existing = await client.createBuild(input);
@@ -3991,6 +4304,11 @@ async function seedBuild(client, fixture, build, options) {
 		options.log?.(`${fixture.repo} ${build.key}: reviewed, now ${view.status}`);
 	}
 	return result(view, uploaded);
+}
+/** The pull request's title, as the CLI sends it from the event (no time: the seed has none). */
+function titleOf(fixture, pr) {
+	const title = fixture.pull_titles?.[pr];
+	return title === void 0 ? {} : { title };
 }
 /** A reviewer's first decisions on a build's changes, in name order: approvals, then rejections. */
 async function review(client, view, plan) {
@@ -4041,186 +4359,6 @@ function apiOrigin(option, environment, fallback = DEFAULT_API) {
 	if (!/^https?:\/\//i.test(raw) || !url || !(url.protocol === "https:" || url.protocol === "http:" && LOOPBACK.has(url.hostname))) throw new Error("the API URL must start with https:// (plain http is allowed only on loopback)");
 	if (url.username || url.password || url.pathname !== "/" || url.href.includes("?") || url.href.includes("#")) throw new Error("give only the API origin, such as https://api.visualtests.dev, without credentials, path, query or fragment");
 	return url.origin;
-}
-// src/files.ts
-/**
-* The screenshots in a directory.
-*
-* Where `@visualtests/playwright` captured (any `<file>.png.visualtests.json` sidecar beside its
-* PNG under the directory): exactly the PNGs that have a sidecar, named by it. The fixture writes
-* into Playwright's `test-results`, whose other PNGs (failure screenshots, say) aren't screenshots
-* to compare. The sidecar adds ignore rectangles and capture metadata, and an `unstable` capture
-* is sent as `meta.unstable`. Sidecars are never uploaded, and one without its PNG is ignored.
-* When a name was taken more than once, see `pickScreenshots`.
-*
-* In Playwright output only captured or legacy-listed images count. Otherwise (another tool's PNGs): every `.png`, named by its path without the extension, so
-* `screens/pages/home/desktop.png` becomes `pages/home/desktop`. A `visualtests.json` there
-* (the shared sidecar earlier versions of the capture SDK wrote) adds ignore rectangles and
-* metadata to the screenshots next to and below it.
-*/
-async function scanScreenshots(dir, options = {}) {
-	const { requireSidecars, shareRerun } = typeof options === "boolean" ? { requireSidecars: options } : options;
-	const all = await readdir(dir, {
-		recursive: true,
-		withFileTypes: true
-	});
-	const paths = new Set(all.filter((file) => file.isFile()).map((file) => join(file.parentPath, file.name)));
-	const pngs = [...paths].filter((path) => path.toLowerCase().endsWith(".png")).sort();
-	const captured = pngs.filter((path) => paths.has(`${path}${SIDECAR_SUFFIX}`));
-	let candidates;
-	if (captured.length) {
-		candidates = [];
-		for (const path of captured) {
-			const sidecar = await readSidecar(`${path}${SIDECAR_SUFFIX}`);
-			candidates.push({
-				path,
-				name: sidecar.name ?? pathName(dir, path),
-				test: sidecar.test,
-				extra: sidecar,
-				source: "sidecar"
-			});
-		}
-	} else {
-		const legacy = await readLegacySidecars(dir, all.filter((file) => file.isFile() && file.name === "visualtests.json").map((file) => file.parentPath));
-		const playwrightRoots = all.filter((file) => file.isFile() && file.name === ".last-run.json").map((file) => relative(dir, file.parentPath));
-		candidates = pngs.filter((path) => {
-			if (legacy.has(pathName(dir, path))) return true;
-			const name = relative(dir, path);
-			if (requireSidecars || playwrightRoots.some((root) => !root || name.startsWith(root + sep))) return false;
-			return !(basename(dir) === "test-results" && /[/\\](?:test-(?:failed|finished)-\d+|[^/\\]+-(?:actual|expected|diff))\.png$/.test(name));
-		}).map((path) => {
-			const name = pathName(dir, path);
-			const extra = legacy.get(name);
-			return {
-				path,
-				name,
-				extra,
-				source: extra ? "legacy" : "raw"
-			};
-		});
-	}
-	const selected = pickScreenshots(candidates);
-	const source = {
-		sidecar: 0,
-		legacy: 0,
-		raw: 0,
-		skipped: pngs.length - selected.length
-	};
-	const screenshots = [];
-	for (const { path, name, extra, source: kind } of selected) {
-		source[kind]++;
-		const parsedName = ScreenshotNameSchema.safeParse(name);
-		if (!parsedName.success) throw new Error(`${path}: invalid screenshot name: ${parsedName.error.message}`);
-		const bytes = await readPngBytes(path);
-		const header = readPngHeader(bytes);
-		if (!header.ok) throw new Error(`${path}: ${header.error}`);
-		const sha256 = await sha256Hex(bytes);
-		if (extra?.sha256 !== void 0 && extra.sha256 !== sha256) throw new Error(`${path}${SIDECAR_SUFFIX} describes another image than ${path} (an interrupted capture?); capture again`);
-		const { width, height } = header.header;
-		const entry = {
-			name,
-			sha256,
-			width,
-			height,
-			ignore: []
-		};
-		if (extra) {
-			entry.ignore = extra.ignore;
-			entry.capture_evidence = extra.capture_evidence;
-			if (!captureSizeMatches(entry)) throw new Error(`${path}: capture evidence dimensions do not match the PNG`);
-			if (shareRerun && extra.rerun) {
-				const shared = SharedCaptureRerunSchema.safeParse(extra.rerun);
-				if (shared.success) entry.rerun_selector = shared.data;
-			}
-			const meta = extra.unstable ? {
-				...extra.meta,
-				unstable: true
-			} : extra.meta;
-			if (meta) entry.meta = meta;
-		}
-		screenshots.push({
-			entry,
-			size: bytes.length,
-			read: () => readAgain(path, sha256)
-		});
-	}
-	return {
-		screenshots,
-		source
-	};
-}
-/**
-* One PNG per screenshot name, sorted by name. Playwright keeps every attempt's output, so a test
-* can leave a name more than once: its last retry wins, and of `--repeat-each` repeats, the last
-* repeat. Refused: one name taken by two different tests (compared by title, which a test keeps
-* across retries and repeats), and names differing only in case, which macOS and Windows store as
-* one file. The capture SDK can't see these: each test writes into its own output folder, and
-* shards run on other machines.
-*/
-function pickScreenshots(candidates) {
-	const byName = /* @__PURE__ */ new Map();
-	for (const one of candidates) {
-		const key = one.name.toLowerCase();
-		const other = byName.get(key);
-		if (!other) {
-			byName.set(key, one);
-			continue;
-		}
-		const mine = one.test?.title ?? one.path;
-		const theirs = other.test?.title ?? other.path;
-		if (one.name !== other.name) throw new Error(`screenshots "${other.name}" (${theirs}) and "${one.name}" (${mine}) differ only in case: macOS and Windows store them as one file; give each its own name`);
-		if (mine !== theirs) throw new Error(`screenshot "${one.name}" was taken by two tests, ${theirs} and ${mine}; give each test's screenshots their own names`);
-		if (attempt(one) > attempt(other)) byName.set(key, one);
-	}
-	return [...byName.values()].sort((a, b) => a.name < b.name ? -1 : 1);
-}
-/** Later repeats win, then later retries. Only one test's candidates are compared. */
-function attempt(candidate) {
-	const test = candidate.test;
-	return test.repeat * 1e6 + test.retry;
-}
-/** A screenshot's own sidecar. */
-async function readSidecar(path) {
-	const parsed = ScreenshotSidecarSchema.safeParse(await readJson(path));
-	if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
-	return parsed.data;
-}
-async function readJson(path) {
-	try {
-		return JSON.parse(await readFile(path, "utf8"));
-	} catch (error) {
-		throw new Error(`${path}: ${error.message}`);
-	}
-}
-function pathName(dir, path) {
-	return slashed(relative(dir, path)).replace(/\.png$/i, "");
-}
-/** Read one byte beyond the limit to detect oversize files even if they grow during capture. */
-async function readPngBytes(path) {
-	const bytes = new Uint8Array(await arrayBuffer(createReadStream(path, { end: LIMITS.maxPngBytes })));
-	if (bytes.length > LIMITS.maxPngBytes) throw new Error(`${path}: an image is over ${LIMITS.maxPngBytes} bytes`);
-	return bytes;
-}
-/** A file's bytes once more, refused if they aren't the ones that were hashed. */
-async function readAgain(path, sha256) {
-	const bytes = await readPngBytes(path);
-	if (await sha256Hex(bytes) !== sha256) throw new Error(`${path} changed after it was read; capture again`);
-	return bytes;
-}
-/** Legacy `visualtests.json` entries by full screenshot name. */
-async function readLegacySidecars(dir, sidecarDirs) {
-	const entries = /* @__PURE__ */ new Map();
-	for (const sidecarDir of sidecarDirs.toSorted()) {
-		const path = join(sidecarDir, LEGACY_SIDECAR_FILE);
-		const parsed = LegacySidecarSchema.safeParse(await readJson(path));
-		if (!parsed.success) throw new Error(`${path}: not a visualtests sidecar: ${parsed.error.message}`);
-		const prefix = slashed(relative(dir, sidecarDir));
-		for (const [name, entry] of Object.entries(parsed.data.screenshots)) entries.set(prefix ? `${prefix}/${name}` : name, entry);
-	}
-	return entries;
-}
-function slashed(path) {
-	return path.split(sep).join("/");
 }
 // src/oidc.ts
 /** The audience the service accepts (`OIDC_AUDIENCE` in the service's wrangler.jsonc). */
@@ -4365,7 +4503,8 @@ async function uploadCommand(dir, values, deps) {
 			pr,
 			...pr !== void 0 && headSha ? { github: {
 				head_sha: headSha,
-				pr
+				pr,
+				...event?.pr === pr ? pullTitle(event) : {}
 			} } : {},
 			ancestors: values.ancestor ?? git?.ancestors ?? [],
 			shards: flags.shards,
