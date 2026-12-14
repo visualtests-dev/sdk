@@ -12,7 +12,7 @@ the differences on the pull request.
 Capturing never touches the network, so Playwright's sharding and retries work as usual; uploading
 `test-results` is a separate step. Upload the whole suite: after a run of only some tests
 (`--last-failed`, say) `test-results` holds only their screenshots, and the build reports the rest as
-removed. In GitHub Actions, give the job `id-token: write` and
+removed. The service holds large removals for explicit review. In GitHub Actions, give the job `id-token: write` and
 `visualtests upload` authenticates with the job's OIDC token on its own; it uploads to
 `https://api.visualtests.dev` by default.
 
