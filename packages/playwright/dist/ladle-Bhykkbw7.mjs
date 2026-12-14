@@ -1,9 +1,10 @@
+import { chromium } from "@playwright/test";
+import { arch, platform, release } from "node:os";
+import { z } from "zod";
+import { inflateSync } from "node:zlib";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, extname, join, normalize, resolve, sep } from "node:path";
-import { chromium } from "@playwright/test";
-import { z } from "zod";
-import { arch, platform, release } from "node:os";
-import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 // ../shared/src/billing.ts
 /**
@@ -336,6 +337,39 @@ const CountsSchema = z.object({
 	removed: z.number().int().nonnegative()
 });
 const DECISIONS = ["approved", "rejected"];
+const CommentInput = {
+	id: z.uuid(),
+	text: z.string().trim().min(1).max(2e3)
+};
+z.discriminatedUnion("kind", [
+	z.strictObject({
+		kind: z.literal("start"),
+		rect: RectSchema,
+		...CommentInput
+	}),
+	z.strictObject({
+		kind: z.literal("reply"),
+		thread: z.uuid(),
+		...CommentInput
+	}),
+	z.strictObject({
+		kind: z.literal("resolve"),
+		thread: z.uuid(),
+		resolved: z.boolean()
+	})
+]);
+const AnnotationThreadSchema = z.object({
+	id: z.uuid(),
+	rect: RectSchema,
+	resolved: z.boolean(),
+	comments: z.array(z.object({
+		...CommentInput,
+		author: z.string(),
+		author_id: z.string(),
+		created_at: z.number().int()
+	})).min(1)
+});
+const AnnotationsSchema = z.array(AnnotationThreadSchema);
 const MAX_DECISIONS_PER_REVIEW = 1e3;
 const ReviewDecisionSchema = z.object({
 	name: ScreenshotNameSchema,
@@ -806,7 +840,7 @@ const RENDER_LIMITS = {
 	/** Images in one MCP tool result. */
 	imagesPerCall: 3
 };
-/** One rendered PNG, base64 in JSON so the same contract serves MCP over HTTP and stdio. */
+/** One rendered PNG, encoded as base64 for the MCP tool result. */
 const RenderSchema = z.object({
 	name: z.string(),
 	view: z.enum(RENDER_VIEWS),
@@ -902,6 +936,8 @@ const RoleSchema = z.enum([
 ]);
 const BillingKindSchema = z.enum(["self_serve", "enterprise"]);
 z.object({
+	/** The GitHub App for this environment, when configured. */
+	github_app_slug: z.string().optional(),
 	user: z.object({
 		id: z.string(),
 		login: z.string(),
@@ -924,6 +960,18 @@ z.object({
 			full_name: z.string(),
 			enabled: z.boolean()
 		}))
+	}))
+});
+z.object({
+	access_url: z.string().nullable(),
+	repositories: z.array(z.object({
+		slug: z.string(),
+		full_name: z.string(),
+		connected_at: z.number().int(),
+		/** GitHub's latest repository update, when available from the installation listing. */
+		updated_at: z.number().int().nullable(),
+		/** Last UTC day with a finalized upload containing screenshots. */
+		last_build_day: z.string().nullable()
 	}))
 });
 z.object({
@@ -1238,7 +1286,95 @@ function inRepository(endpoint, id) {
 		}
 	};
 }
-inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put");
+const annotations = {
+	path: "/v1/repos/{org}/{repo}/builds/{id}/annotations",
+	access: "session",
+	params: {
+		...repositoryParams,
+		id: buildId
+	},
+	query: { name: {
+		schema: ScreenshotNameSchema,
+		description: "The screenshot in this build.",
+		invalid: {
+			code: "bad_request",
+			message: () => "A valid screenshot name is required."
+		}
+	} },
+	response: AnnotationsSchema,
+	status: [200],
+	errors: [
+		"repository_disabled",
+		"wrong_object",
+		"forbidden"
+	]
+};
+({ ...annotations }), { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), z.string(), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put");
+// ../shared/src/bytes.ts
+function concat(parts) {
+	const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+	let offset = 0;
+	for (const part of parts) {
+		out.set(part, offset);
+		offset += part.length;
+	}
+	return out;
+}
+const SIGNATURE = [
+	137,
+	80,
+	78,
+	71,
+	13,
+	10,
+	26,
+	10
+];
+/**
+* Read and check a PNG's IHDR header from its first 33 bytes.
+*
+* This is the only parsing the upload path does: enough to reject anything that is not a PNG
+* the diff engine will accept, before any of it is stored.
+*/
+function readPngHeader(bytes) {
+	if (bytes.length < 33) return {
+		ok: false,
+		error: "too short to be a PNG"
+	};
+	for (const [i, byte] of SIGNATURE.entries()) if (bytes[i] !== byte) return {
+		ok: false,
+		error: "not a PNG"
+	};
+	const view = new DataView(bytes.buffer, bytes.byteOffset, 33);
+	const chunkType = new TextDecoder("latin1").decode(bytes.subarray(12, 16));
+	if (view.getUint32(8) !== 13 || chunkType !== "IHDR") return {
+		ok: false,
+		error: "missing IHDR"
+	};
+	const header = {
+		width: view.getUint32(16),
+		height: view.getUint32(20),
+		bitDepth: view.getUint8(24),
+		colorType: view.getUint8(25),
+		interlaced: view.getUint8(28) !== 0
+	};
+	const problem = headerProblem(header);
+	return problem === null ? {
+		ok: true,
+		header
+	} : {
+		ok: false,
+		error: problem
+	};
+}
+function headerProblem({ width, height, interlaced }) {
+	if (width === 0 || height === 0) return "empty image";
+	if (width > LIMITS.maxWidth) return `${width} px wide, over the ${LIMITS.maxWidth} px limit`;
+	if (height > LIMITS.maxHeight) return `${height} px tall, over the ${LIMITS.maxHeight} px limit`;
+	if (width * height > LIMITS.maxPixels) return `${width}x${height} is over the ${LIMITS.maxPixels} pixel limit`;
+	if (interlaced) return "interlaced PNGs are not supported";
+	return null;
+}
 Array.from({ length: 256 }, (_, n) => {
 	let c = n;
 	for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ c >>> 1 : c >>> 1;
@@ -1287,6 +1423,146 @@ z.object({
 	version: z.literal(1),
 	screenshots: z.record(ScreenshotNameSchema, SidecarEntrySchema)
 });
+// src/png.ts
+const CHANNELS = {
+	0: 1,
+	2: 3,
+	4: 2,
+	6: 4
+};
+/**
+* Decode an 8-bit non-interlaced PNG (grayscale, RGB, grayscale+alpha, or RGBA) to RGBA pixels.
+* Returns `null` for malformed or unsupported PNGs so callers can fail safe.
+*/
+function decodePng(bytes) {
+	const header = readPngHeader(bytes);
+	if (!header.ok) return null;
+	const { width, height, bitDepth, colorType } = header.header;
+	const bpp = CHANNELS[colorType];
+	if (bitDepth !== 8 || bpp === void 0) return null;
+	const idat = [];
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	let offset = 8;
+	while (offset + 12 <= bytes.byteLength) {
+		const length = view.getUint32(offset);
+		const end = offset + 12 + length;
+		if (end > bytes.byteLength) return null;
+		const type = view.getUint32(offset + 4);
+		if (type === 0x49444154) idat.push(bytes.subarray(offset + 8, offset + 8 + length));
+		offset = end;
+		if (type === 0x49454e44) break;
+	}
+	let raw;
+	try {
+		raw = inflateSync(concat(idat));
+	} catch {
+		return null;
+	}
+	const stride = width * bpp;
+	if (raw.byteLength !== height * (stride + 1)) return null;
+	const rgba = new Uint8Array(width * height * 4);
+	let prev = new Uint8Array(stride);
+	let curr = new Uint8Array(stride);
+	for (let y = 0; y < height; y++) {
+		const rowOffset = y * (stride + 1);
+		const filter = raw[rowOffset];
+		if (filter > 4) return null;
+		for (let i = 0; i < stride; i++) {
+			const x = raw[rowOffset + 1 + i];
+			const a = i >= bpp ? curr[i - bpp] : 0;
+			const b = prev[i];
+			const c = i >= bpp ? prev[i - bpp] : 0;
+			curr[i] = x + unfilter(filter, a, b, c) & 255;
+		}
+		writeRgbaRow(curr, rgba, y * width * 4, width, colorType);
+		const swap = prev;
+		prev = curr;
+		curr = swap;
+	}
+	return {
+		width,
+		height,
+		rgba
+	};
+}
+function unfilter(filter, a, b, c) {
+	if (filter === 0) return 0;
+	if (filter === 1) return a;
+	if (filter === 2) return b;
+	if (filter === 3) return a + b >>> 1;
+	const p = a + b - c;
+	const pa = Math.abs(p - a);
+	const pb = Math.abs(p - b);
+	const pc = Math.abs(p - c);
+	if (pa <= pb && pa <= pc) return a;
+	return pb <= pc ? b : c;
+}
+function writeRgbaRow(src, dst, offset, width, colorType) {
+	if (colorType === 6) {
+		dst.set(src, offset);
+		return;
+	}
+	for (let x = 0; x < width; x++) {
+		const out = offset + x * 4;
+		if (colorType === 2) {
+			const i = x * 3;
+			dst[out] = src[i];
+			dst[out + 1] = src[i + 1];
+			dst[out + 2] = src[i + 2];
+			dst[out + 3] = 255;
+		} else if (colorType === 0) {
+			const v = src[x];
+			dst[out] = v;
+			dst[out + 1] = v;
+			dst[out + 2] = v;
+			dst[out + 3] = 255;
+		} else {
+			const i = x * 2;
+			const v = src[i];
+			dst[out] = v;
+			dst[out + 1] = v;
+			dst[out + 2] = v;
+			dst[out + 3] = src[i + 1];
+		}
+	}
+}
+function sameBytes(a, b) {
+	return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+function sameRects(a, b) {
+	const keys = (rects) => rects.map((rect) => rect.join(",")).sort().join(";");
+	return keys(a) === keys(b);
+}
+/** Whether two decoded PNGs differ at any pixel outside `ignore` rectangles. */
+function pixelsDifferOutside(a, b, ignore) {
+	if (a.width !== b.width || a.height !== b.height) return true;
+	const { width, height } = a;
+	const regions = [...ignore].sort(([left], [right]) => left - right);
+	for (let y = 0; y < height; y++) {
+		const row = y * width * 4;
+		let cursor = row;
+		for (const [x, top, w, h] of regions) {
+			if (y < top || y >= top + h) continue;
+			const start = row + Math.min(x, width) * 4;
+			for (; cursor < start; cursor++) if (a.rgba[cursor] !== b.rgba[cursor]) return true;
+			cursor = Math.max(cursor, row + (x + w) * 4);
+		}
+		for (; cursor < row + width * 4; cursor++) if (a.rgba[cursor] !== b.rgba[cursor]) return true;
+	}
+	return false;
+}
+/**
+* Whether two captured PNGs differ outside `ignore` rectangles.
+* Keeps byte equality as a fast path so identical captures never decode.
+*/
+function pngsDifferOutside(first, second, ignore) {
+	if (sameBytes(first, second)) return false;
+	if (ignore.length === 0) return true;
+	const a = decodePng(first);
+	const b = decodePng(second);
+	if (!a || !b) return true;
+	return pixelsDifferOutside(a, b, ignore);
+}
 // src/rects.ts
 /**
 * Turn element boxes into ignore rectangles in image pixels: offset by the scroll position for a
@@ -1409,22 +1685,716 @@ const STABILIZE_CSS = `
 	scroll-behavior: auto !important;
 }
 `;
+/** Shared browser-side helper: walk a root and every nested open ShadowRoot. */
+const WALK_ROOTS = `
+const walkRoots = (root) => {
+	const roots = [root];
+	const elements = [];
+	const visit = (node) => {
+		const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+		let el = walker.nextNode();
+		while (el) {
+			elements.push(el);
+			if (el.shadowRoot) {
+				roots.push(el.shadowRoot);
+				visit(el.shadowRoot);
+			}
+			el = walker.nextNode();
+		}
+	};
+	if (root.shadowRoot) {
+		roots.push(root.shadowRoot);
+		visit(root.shadowRoot);
+	}
+	visit(root);
+	return { roots, elements };
+};
+`;
+/** Shared browser-side helper: initialize or fetch per-frame capture state. */
+const CAPTURE_STATE = `
+const getState = () => {
+	if (!window.__visualtestsCapture) {
+		window.__visualtestsCapture = {
+			id: captureId,
+			sheet: null,
+			roots: [],
+			webAnimations: new Map(),
+			loading: new Map(),
+			assets: new AbortController(),
+			media: new AbortController(),
+			svgs: new Map(),
+			videos: new Map(),
+			images: new Map(),
+			bgs: new Map(),
+			animated: new Map(),
+			observer: null,
+			readMutations: null,
+			arm: null,
+			mutations: 0,
+		};
+	}
+	return window.__visualtestsCapture;
+};
+`;
 /**
-* Resolves once web fonts are loaded and every image has loaded (or failed). Lazy images are made
-* eager first, or a full-page capture would wait for images that never load off-screen.
+* Pure ES2020 helper: parse SMIL clock values and decide the target seek time for an `<svg>`
+* given its SMIL element descriptors (`{ tag, begin, end, dur, repeatCount, repeatDur }`) and its
+* current time. Returns `null` when nothing should be sought (e.g. only event-triggered items).
+* Exported as source so unit tests exercise the exact code sent to the browser.
+*/
+const SMIL_TARGET_TIME = `(() => {
+	const parseSmilClock = (raw) => {
+		if (!raw) return null;
+		const s = raw.trim();
+		if (!s || s === "indefinite") return null;
+		const colon = /^([+-]?)(?:(\\d+):)?(\\d+):(\\d+(?:\\.\\d+)?)$/.exec(s);
+		if (colon) {
+			const sign = colon[1] === "-" ? -1 : 1;
+			const h = colon[2] ? Number(colon[2]) : 0;
+			const m = Number(colon[3]);
+			const sec = Number(colon[4]);
+			return sign * (h * 3600 + m * 60 + sec);
+		}
+		const unit = /^([+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+))(ms|s|min|h)?$/.exec(s);
+		if (!unit) return null;
+		const val = Number(unit[1]);
+		const u = unit[2] || "s";
+		if (u === "ms") return val / 1000;
+		if (u === "min") return val * 60;
+		if (u === "h") return val * 3600;
+		return val;
+	};
+	return (anims, originalTime) => {
+		let hasIndefinite = false;
+		let hasFinite = false;
+		let maxFiniteEnd = 0;
+		for (const anim of anims) {
+			const repeatCountAttr = (anim.repeatCount || "").trim();
+			const repeatDurAttr = (anim.repeatDur || "").trim();
+			const durAttr = (anim.dur || "").trim();
+			let begin = 0;
+			let hasNumericBegin = !anim.begin;
+			if (anim.begin) {
+				let found = null;
+				for (const part of anim.begin.split(";")) {
+					const parsed = parseSmilClock(part);
+					if (parsed !== null) found = found === null ? parsed : Math.max(found, parsed);
+				}
+				if (found !== null) {
+					begin = found;
+					hasNumericBegin = true;
+				}
+			}
+			if (!hasNumericBegin) continue;
+			const dur = durAttr === "indefinite" ? Infinity : parseSmilClock(durAttr) ?? (anim.tag === "set" ? 0 : null);
+			if (dur === null) continue;
+			const count = repeatCountAttr === "indefinite" ? Infinity : Number(repeatCountAttr);
+			if (repeatCountAttr && !(count > 0)) continue;
+			const repeatDur = repeatDurAttr === "indefinite" ? Infinity : parseSmilClock(repeatDurAttr);
+			// A repeat duration alone defines the active duration. With both constraints the shorter wins.
+			let total = repeatCountAttr ? dur * count : dur;
+			if (repeatDur !== null && repeatDur >= 0) total = repeatCountAttr ? Math.min(total, repeatDur) : repeatDur;
+			for (const part of (anim.end || "").split(";")) {
+				const end = parseSmilClock(part);
+				if (end !== null && end >= begin) total = Math.min(total, end - begin);
+			}
+			if (!Number.isFinite(total)) {
+				hasIndefinite = true;
+				continue;
+			}
+			const end = Math.max(0, begin + total);
+			hasFinite = true;
+			if (end > maxFiniteEnd) maxFiniteEnd = end;
+		}
+		if (hasIndefinite) return maxFiniteEnd;
+		if (hasFinite) return Math.max(originalTime, maxFiniteEnd);
+		return null;
+	};
+})()`;
+/**
+* Pure ES2020 helper: inspect raw image bytes for multi-frame GIF (87a/89a), APNG (`acTL` with
+* `num_frames > 1` before `IDAT`), or animated WebP (`VP8X` animation bit or `ANIM`/`ANMF`).
+* Returns the MIME type if animated, or `null` for static/unknown buffers.
+* Exported as source so unit tests exercise the exact code sent to the browser.
+*/
+const DETECT_ANIMATED_IMAGE = `(buf) => {
+	// GIF87a / GIF89a: animated if more than one image descriptor (0x2c)
+	if (buf.length >= 14 && buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38
+		&& (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61) {
+		let pos = 13;
+		if (buf[10] & 0x80) pos += 3 * (1 << ((buf[10] & 7) + 1));
+		let frames = 0;
+		const skipSubBlocks = () => {
+			while (pos < buf.length && buf[pos] > 0) pos += 1 + buf[pos];
+			pos++;
+		};
+		while (pos < buf.length) {
+			const b = buf[pos++];
+			if (b === 0x3b) break;
+			if (b === 0x21) { pos++; skipSubBlocks(); continue; }
+			if (b === 0x2c) {
+				frames++;
+				if (frames > 1) return "image/gif";
+				if (pos + 9 > buf.length) break;
+				const packed = buf[pos + 8];
+				pos += 9;
+				if (packed & 0x80) pos += 3 * (1 << ((packed & 7) + 1));
+				pos++; // LZW min code size
+				skipSubBlocks();
+				continue;
+			}
+			break;
+		}
+		return null;
+	}
+	// APNG: PNG signature with acTL chunk (num_frames > 1) before IDAT
+	if (buf.length >= 33 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+		const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+		let pos = 8;
+		while (pos + 12 <= buf.length) {
+			const len = view.getUint32(pos);
+			const type = view.getUint32(pos + 4);
+			if (type === 0x6163544c && len >= 8 && pos + 12 + len <= buf.length) {
+				if (view.getUint32(pos + 8) > 1) return "image/png";
+			}
+			if (type === 0x49444154 || type === 0x49454e44) break;
+			pos += 12 + len;
+		}
+		return null;
+	}
+	// Animated WebP: RIFF....WEBP with VP8X animation flag (0x02) or ANIM/ANMF chunks
+	if (buf.length >= 16 && buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46
+		&& buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50) {
+		const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+		let pos = 12;
+		while (pos + 8 <= buf.length) {
+			const fourcc = String.fromCharCode(buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]);
+			const size = view.getUint32(pos + 4, true);
+			if (fourcc === "VP8X" && size >= 1 && pos + 8 < buf.length && (buf[pos + 8] & 0x02)) return "image/webp";
+			if (fourcc === "ANIM" || fourcc === "ANMF") return "image/webp";
+			pos += 8 + size + (size & 1);
+		}
+		return null;
+	}
+	return null;
+}`;
+/** Track the selected resource, including a new source on a reused video element. */
+const VIDEO_STATE = `
+const videoSource = video => JSON.stringify([video.getAttribute("src"), ...Array.from(video.querySelectorAll("source"), s => s.getAttribute("src"))]);
+const sameVideo = (video, saved) => saved.source === videoSource(video) && saved.stream === video.srcObject &&
+	(!saved.currentSrc || saved.currentSrc === video.currentSrc);
+const pauseVideo = (video, state) => {
+	if (!state.videos.has(video)) {
+		state.videos.set(video, {
+			source: videoSource(video), currentSrc: video.currentSrc, stream: video.srcObject,
+			autoplay: video.autoplay, wasPaused: video.paused, currentTime: video.currentTime,
+		});
+	}
+	const saved = state.videos.get(video);
+	if (!sameVideo(video, saved)) return null;
+	video.autoplay = false;
+	video.pause();
+	return saved;
+};
+`;
+/**
+* Apply capture-only stabilisation in the current frame:
+* - Adopt `STABILIZE_CSS` into `document` and every open shadow root (nested and dynamically added).
+* - Handle Web Animations (`root.getAnimations()`) across `document` and open shadow roots with
+*   the same semantics as Playwright's `animations: "disabled"` (finish finite, cancel infinite
+*   and resume on restore, skip ScrollTimeline), so geometry matches the captured PNG even for
+*   `element.animate(...)`.
+* - Pause SVG SMIL animations: reproducible frame 0 for indefinite animations, intended end state
+*   for finite animations, recording each SVG's original time and paused state for restoration.
+* - Pause `<video>` elements and disable autoplay, recording their original state for restoration.
+*
+* Safe to call repeatedly: original states are captured once per element, while newly attached
+* shadow roots, animations, SVGs and videos are picked up on subsequent passes.
+*/
+const APPLY_CAPTURE_STATE = `(() => {
+	${WALK_ROOTS}
+	${CAPTURE_STATE}
+	${VIDEO_STATE}
+	const smilTargetTime = ${SMIL_TARGET_TIME};
+	const state = getState();
+	const { roots, elements } = walkRoots(document);
+
+	if (!state.sheet) {
+		const sheet = new CSSStyleSheet();
+		sheet.replaceSync(${JSON.stringify(STABILIZE_CSS)});
+		state.sheet = sheet;
+	}
+	for (const root of roots) {
+		if (!state.roots.includes(root)) {
+			root.adoptedStyleSheets = [...root.adoptedStyleSheets, state.sheet];
+			state.roots.push(root);
+		}
+		if (typeof root.getAnimations === "function") {
+			for (const animation of root.getAnimations()) {
+				if (!animation.effect || animation.playbackRate === 0 || state.webAnimations.has(animation)) continue;
+				if (typeof ScrollTimeline !== "undefined" && animation.timeline instanceof ScrollTimeline) continue;
+				const { playState, currentTime } = animation;
+				if (playState === "finished") continue;
+				state.webAnimations.set(animation, { playState, currentTime });
+				try {
+					if (Number.isFinite(animation.effect.getComputedTiming().endTime)) animation.finish();
+					else animation.cancel();
+				} catch {}
+			}
+		}
+	}
+
+	const smilSelector = "animate, animateTransform, animateMotion, set";
+	for (const el of elements) {
+		if (el instanceof SVGSVGElement && el.ownerSVGElement === null && typeof el.pauseAnimations === "function") {
+			const anims = el.querySelectorAll(smilSelector);
+			if (anims.length > 0 && !state.svgs.has(el)) {
+				const saved = { wasPaused: el.animationsPaused(), originalTime: el.getCurrentTime() };
+				state.svgs.set(el, saved);
+				const descriptors = Array.from(anims, (anim) => ({
+					tag: anim.tagName.toLowerCase(),
+					begin: anim.getAttribute("begin"),
+					end: anim.getAttribute("end"),
+					dur: anim.getAttribute("dur"),
+					repeatCount: anim.getAttribute("repeatCount"),
+					repeatDur: anim.getAttribute("repeatDur"),
+				}));
+				const targetTime = smilTargetTime(descriptors, saved.originalTime);
+				el.pauseAnimations();
+				if (targetTime !== null) el.setCurrentTime(targetTime);
+			}
+		} else if (el.tagName === "VIDEO") {
+			pauseVideo(el,state);
+		}
+	}
+	return true;
+})()`;
+/** Undo only the attributes we still own. The application may have updated its picture while we sampled it. */
+const RESTORE_IMAGE = `
+const restoreImage = (img, saved) => {
+	for (const [source, srcset] of saved.sources) {
+		if (!source.hasAttribute("srcset")) source.setAttribute("srcset", srcset);
+	}
+	if (saved.srcset !== null && !img.hasAttribute("srcset")) img.setAttribute("srcset", saved.srcset);
+	if (img.getAttribute("src") !== saved.installed) return;
+	if (saved.src === null) img.removeAttribute("src");
+	else img.setAttribute("src", saved.src);
+};
+`;
+/**
+* Restore everything `APPLY_CAPTURE_STATE`, `FREEZE_ANIMATED_IMAGES`, and the quiet observer
+* changed in this frame. Safe to call when nothing was applied or after partial failures.
+*/
+const RESTORE_CAPTURE_STATE = `(() => {
+	${RESTORE_IMAGE}
+	${VIDEO_STATE}
+	const state = window.__visualtestsCapture;
+	if (!state) return false;
+	delete window.__visualtestsCapture;
+	state.assets.abort();
+	state.media.abort();
+	if (state.arm) {
+		document.removeEventListener("__visualtests_settle_target", state.arm, { capture: true });
+		state.arm = null;
+	}
+	if (state.observer) {
+		state.observer.disconnect();
+		state.observer = null;
+		state.readMutations = null;
+	}
+	if (state.sheet) {
+		for (const root of state.roots) {
+			try {
+				root.adoptedStyleSheets = root.adoptedStyleSheets.filter((s) => s !== state.sheet);
+			} catch {}
+		}
+	}
+	for (const [animation, saved] of state.webAnimations) {
+		try {
+			if (saved.playState === "paused") animation.pause();
+			else animation.play();
+			animation.currentTime = saved.currentTime;
+		} catch {}
+	}
+	for (const [svg, saved] of state.svgs) {
+		try {
+			svg.setCurrentTime(saved.originalTime);
+			if (!saved.wasPaused) svg.unpauseAnimations();
+		} catch {}
+	}
+	for (const [video, saved] of state.videos) {
+		try {
+			const resume = sameVideo(video, saved) && video.paused && !video.autoplay;
+			if (saved.autoplay) video.autoplay = true;
+			if (!resume) continue;
+			if (!saved.stream && Number.isFinite(saved.currentTime)) video.currentTime = saved.currentTime;
+			if (!saved.wasPaused) video.play().catch(() => {});
+		} catch {}
+	}
+	for (const [image, loading] of state.loading) {
+		if (image.getAttribute("loading") === "eager") image.setAttribute("loading", loading);
+	}
+	for (const [img, saved] of state.images) {
+		try {
+			restoreImage(img, saved);
+		} catch {}
+	}
+	for (const [el, saved] of state.bgs) {
+		try {
+			if (el.style.getPropertyValue("background-image") !== saved.installed || el.style.getPropertyPriority("background-image") !== "important") continue;
+			if (saved.value) el.style.setProperty("background-image", saved.value, saved.priority);
+			else el.style.removeProperty("background-image");
+		} catch {}
+	}
+	return true;
+})()`;
+/**
+* Resolves once web fonts are loaded and every image (including inside open shadow roots) has
+* loaded (or failed). Lazy images are made eager first, or a full-page capture would wait for
+* images that never load off-screen.
 */
 const WAIT_FOR_ASSETS = `(async () => {
+	${WALK_ROOTS}
+	const state = window.__visualtestsCapture;
+	if (!state) return;
+	const { signal } = state.assets;
 	await document.fonts.ready;
-	const images = Array.from(document.images);
-	for (const image of images) if (image.loading === "lazy") image.loading = "eager";
+	if (signal.aborted) return;
+	const images = walkRoots(document).elements.filter((el) => el.tagName === "IMG");
+	for (const image of images) {
+		if (image.loading !== "lazy") continue;
+		state.loading.set(image, image.getAttribute("loading"));
+		image.loading = "eager";
+	}
 	await Promise.all(images.map((image) => image.complete
 		? Promise.resolve()
 		: new Promise((resolve) => {
-			image.addEventListener("load", resolve, { once: true });
-			image.addEventListener("error", resolve, { once: true });
+			image.addEventListener("load", resolve, { once: true, signal });
+			image.addEventListener("error", resolve, { once: true, signal });
+			signal.addEventListener("abort", resolve, { once: true });
 		})));
+	if (signal.aborted) return;
 	await Promise.all(images.map((image) => image.decode ? image.decode().catch(() => {}) : undefined));
 	return true;
+})()`;
+/**
+* Pause every `<video>` (including in open shadow roots), seek to frame 0 (unless it is a paused,
+* non-autoplaying video that hasn't loaded because of `preload="none"` or `poster`), and wait for
+* `seeked` and `readyState >= 2` (HAVE_CURRENT_DATA) so frame 0 is decoded.
+*/
+const WAIT_FOR_MEDIA = `(async () => {
+	const { signal } = state.media;
+	const videos = walkRoots(document).elements.filter((el) => el.tagName === "VIDEO");
+	const waitEvent = (el, events) => new Promise((resolve) => {
+		const done = () => {
+			signal.removeEventListener("abort", done);
+			for (const name of events) el.removeEventListener(name, done);
+			resolve();
+		};
+		signal.addEventListener("abort", done, { once: true });
+		for (const name of events) el.addEventListener(name, done, { once: true });
+	});
+	const ready = await Promise.all(videos.map(async (video) => {
+		const saved = pauseVideo(video, state);
+		if (!saved) return false;
+		// A live stream has no frame zero to seek. It needs a decoded frame at its paused position.
+		if (video.srcObject) return video.paused && !video.error && video.readyState >= 2;
+		const hasSource = Boolean(video.currentSrc || video.getAttribute("src") || video.querySelector("source[src]"));
+		if (!hasSource) return true;
+		if (video.error) return false;
+		if (saved.wasPaused && !saved.autoplay && video.readyState === 0 && (video.preload === "none" || Boolean(video.poster))) return true;
+		if (video.readyState === 0) {
+			await waitEvent(video, ["loadedmetadata", "loadeddata", "canplay", "error", "emptied"]);
+		}
+		if (signal.aborted || !sameVideo(video,saved) || video.error || video.readyState === 0) return false;
+		if (video.readyState >= 1 && video.currentTime !== 0) {
+			const seeked = waitEvent(video, ["seeked", "error", "emptied"]);
+			video.currentTime = 0;
+			await seeked;
+		}
+		if (!signal.aborted && !video.error && video.readyState < 2) {
+			await waitEvent(video, ["loadeddata", "canplay", "seeked", "error", "emptied"]);
+		}
+		return sameVideo(video,saved) && !video.error && !video.seeking && video.readyState >= 2;
+	}));
+	return ready.every(Boolean);
+})()`;
+/**
+* Detect animated images (GIF, APNG, animated WebP) in `<img>` elements and CSS `background-image`
+* (including inside open shadow roots). Fetchable animated images are temporarily frozen to frame 0
+* via `ImageDecoder` / `createImageBitmap` + canvas, and restored by `RESTORE_CAPTURE_STATE`.
+* Unfetchable cross-origin `.gif`/`.apng` URLs are reported with `frozen: false`.
+* Node's `sanitizeUrl` strips credentials, query strings and fragments from returned URLs;
+* `data:` URLs are truncated to their header here so payloads aren't sent across CDP.
+*/
+const FREEZE_ANIMATED_IMAGES = `(async () => {
+	${RESTORE_IMAGE}
+	const detectAnimated = ${DETECT_ANIMATED_IMAGE};
+	const { signal } = state.media;
+	const active = () => !signal.aborted && window.__visualtestsCapture === state;
+	const { elements } = walkRoots(document);
+
+	const trimData = (raw) => {
+		if (!/^data:/i.test(raw)) return raw;
+		const comma = raw.indexOf(",");
+		return comma > 0 ? raw.slice(0, Math.min(comma, 48)) : "data:";
+	};
+
+	const decodeFirstFrame = async (buf, type) => {
+		if (typeof ImageDecoder === "function") {
+			try {
+				const decoder = new ImageDecoder({ data: buf, type });
+				await decoder.tracks.ready;
+				const { image } = await decoder.decode({ frameIndex: 0 });
+				const canvas = document.createElement("canvas");
+				canvas.width = image.displayWidth;
+				canvas.height = image.displayHeight;
+				canvas.getContext("2d").drawImage(image, 0, 0);
+				image.close();
+				decoder.close();
+				return canvas.toDataURL("image/png");
+			} catch {}
+		}
+		try {
+			const bitmap = await createImageBitmap(new Blob([buf], { type }));
+			const canvas = document.createElement("canvas");
+			canvas.width = bitmap.width;
+			canvas.height = bitmap.height;
+			canvas.getContext("2d").drawImage(bitmap, 0, 0);
+			bitmap.close();
+			return canvas.toDataURL("image/png");
+		} catch {
+			return null;
+		}
+	};
+
+	// Limit unique inspections and streamed bytes, including responses without Content-Length.
+	const read = async (url) => {
+		if (!active() || requestsLeft <= 0 || bytesLeft <= 0) return null;
+		requestsLeft--;
+		const res = await fetch(url, { signal });
+		if (!res.ok || Number(res.headers.get("content-length")) > bytesLeft) {
+			await res.body?.cancel();
+			return null;
+		}
+		if (!res.body) return null;
+		const reader = res.body.getReader();
+		const chunks = [];
+		let size = 0;
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			if (!active() || value.byteLength > bytesLeft) {
+				await reader.cancel();
+				return null;
+			}
+			bytesLeft -= value.byteLength;
+			size += value.byteLength;
+			chunks.push(value);
+		}
+		const result = new Uint8Array(size);
+		let offset = 0;
+		for (const chunk of chunks) {
+			result.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		return result;
+	};
+
+	const cache = new Map();
+	const inspect = (url) => {
+		if (cache.has(url)) return cache.get(url);
+		const promise = (async () => {
+			const src = trimData(url);
+			const unknown = /\\.(gif|apng)$/i.test(src.split(/[?#]/)[0]) ? { src, dataUrl: null } : null;
+			const buf = await read(url).catch(() => null);
+			if (!buf || !active()) return unknown;
+			const type = detectAnimated(buf);
+			if (!type) return null;
+			const dataUrl = await decodeFirstFrame(buf, type);
+			if (!dataUrl || !active()) return { src, dataUrl: null };
+			// A page can load the original but disallow data: images. Check in this document.
+			const probe = new Image();
+			probe.src = dataUrl;
+			try {
+				await probe.decode();
+				return { src, dataUrl, width: probe.naturalWidth, height: probe.naturalHeight };
+			} catch {
+				return { src, dataUrl: null };
+			}
+		})();
+		cache.set(url, promise);
+		return promise;
+	};
+	const report = (src, frozen) => state.animated.set(src + "|" + frozen, { src, frozen });
+
+	const tasks = [];
+	for (const el of elements) {
+		if (el.tagName === "IMG" && el.complete && el.naturalWidth > 0 && el.currentSrc && !state.images.has(el)) {
+			tasks.push((async () => {
+				const current = el.currentSrc;
+				const src = el.getAttribute("src");
+				const srcset = el.getAttribute("srcset");
+				const picture = el.closest("picture");
+				const sources = Array.from(picture?.querySelectorAll("source[srcset]") ?? [],
+					source => [source, source.getAttribute("srcset")]);
+				const info = await inspect(current);
+				if (!info || !active() || !el.isConnected || el.currentSrc !== current ||
+					el.getAttribute("src") !== src || el.getAttribute("srcset") !== srcset ||
+					el.closest("picture") !== picture || sources.some(([source, value]) => source.getAttribute("srcset") !== value)) return;
+				// A density descriptor can give the selected resource a different intrinsic CSS size.
+				if (!info.dataUrl || el.naturalWidth !== info.width || el.naturalHeight !== info.height) return report(info.src, false);
+				const saved = { src, srcset, sources, installed: info.dataUrl };
+				state.images.set(el, saved);
+				for (const [source] of sources) source.removeAttribute("srcset");
+				el.removeAttribute("srcset");
+				el.src = info.dataUrl;
+				try {
+					await el.decode();
+					if (active() && el.currentSrc === info.dataUrl) report(info.src, true);
+				} catch {
+					if (!active()) return;
+					restoreImage(el, saved);
+					state.images.delete(el);
+					report(info.src, false);
+				}
+			})());
+		}
+		if (!state.bgs.has(el)) {
+			const bg = getComputedStyle(el).backgroundImage;
+			if (bg && bg !== "none" && bg.includes("url(")) {
+				const urls = [];
+				const re = /url\\((?:"([^"]+)"|'([^']+)'|([^)]+))\\)/g;
+				let m;
+				while ((m = re.exec(bg)) !== null) {
+					const raw = m[1] || m[2] || m[3];
+					if (raw) urls.push({ token: m[0], raw });
+				}
+				if (urls.length > 0) {
+					tasks.push((async () => {
+						const layers = await Promise.all(urls.map(async item => ({...item, info: await inspect(item.raw)})));
+						if (!active() || !el.isConnected) return;
+						const current = getComputedStyle(el).backgroundImage;
+						let nextBg = bg;
+						for (const {token,info} of layers) {
+							if (info?.dataUrl) nextBg = nextBg.replace(token, 'url("' + info.dataUrl + '")');
+						}
+						const install = current === bg && nextBg !== bg;
+						if (install) {
+							const saved = {
+								value: el.style.getPropertyValue("background-image"),
+								priority: el.style.getPropertyPriority("background-image"),
+							};
+							el.style.setProperty("background-image", nextBg, "important");
+							saved.installed = el.style.getPropertyValue("background-image");
+							state.bgs.set(el, saved);
+						}
+						for (const {token, info} of layers) {
+							if (info && current.includes(token)) report(info.src, install && Boolean(info.dataUrl));
+						}
+					})());
+				}
+			}
+		}
+	}
+	await Promise.all(tasks);
+	return Array.from(state.animated.values());
+})()`;
+/** An evaluation queued on a slow frame may execute during a later capture. */
+function forCapture(id, script) {
+	return `(() => {
+		const captureId = ${JSON.stringify(id)};
+		if (window.__visualtestsCapture?.id !== captureId) throw new Error("Capture no longer active");
+		return ${script};
+	})()`;
+}
+function applyCapture(id) {
+	return `(() => {
+		const captureId = ${JSON.stringify(id)};
+		if (window.__visualtestsCapture && window.__visualtestsCapture.id !== captureId) return false;
+		return ${APPLY_CAPTURE_STATE};
+	})()`;
+}
+const PREPARE_VIDEO = `(async () => {
+	${WALK_ROOTS}
+	${VIDEO_STATE}
+	const state = window.__visualtestsCapture;
+	return ${WAIT_FOR_MEDIA};
+})()`;
+function prepareImages(requests, bytes) {
+	return `(async () => {
+		${WALK_ROOTS}
+		const state = window.__visualtestsCapture;
+		let requestsLeft = ${requests};
+		let bytesLeft = ${bytes};
+		return ${FREEZE_ANIMATED_IMAGES};
+	})()`;
+}
+const STOP_ASSETS = "window.__visualtestsCapture.assets.abort()";
+/**
+* Start a DOM mutation counter for the bounded quiet wait (`settleMs`).
+* When `waitForEvent` is true, arms a one-time capture listener on `document` so Playwright's
+* `locator.dispatchEvent("__visualtests_settle_target", { bubbles: true, composed: true })`
+* can hand us any target element (even inside nested open shadow roots) without evaluating a function.
+*/
+function startQuietObserver(waitForEvent) {
+	return `(() => {
+	${WALK_ROOTS}
+	const state = window.__visualtestsCapture;
+	if (!state) return;
+	if (state.arm) {
+		document.removeEventListener("__visualtests_settle_target", state.arm, { capture: true });
+		state.arm = null;
+	}
+	if (state.observer) {
+		state.observer.disconnect();
+		state.observer = null;
+		state.readMutations = null;
+	}
+	state.mutations = 0;
+	const attach = (root) => {
+		const observed = new WeakSet();
+		const config = { attributes: true, childList: true, subtree: true, characterData: true };
+		const observer = new MutationObserver(() => { state.mutations++; });
+		// attachShadow() on an existing host emits no childList mutation. Each poll discovers
+		// new open roots and restarts the quiet window when the observed tree expands.
+		state.readMutations = () => {
+			if (!root.isConnected) return null;
+			for (const node of walkRoots(root).roots) {
+				if (observed.has(node)) continue;
+				observed.add(node);
+				observer.observe(node, config);
+				state.mutations++;
+			}
+			return state.mutations;
+		};
+		state.observer = observer;
+		state.readMutations();
+	};
+	${waitForEvent ? `state.arm = (e) => {
+		state.arm = null;
+		const target = (e.composedPath && e.composedPath()[0]) || e.target;
+		attach(target);
+	};
+	document.addEventListener("__visualtests_settle_target", state.arm, { once: true, capture: true });` : `attach(document.documentElement || document);`}
+	return state.mutations;
+})()`;
+}
+/** A detached target can no longer tell us whether its replacement is quiet. */
+const READ_QUIET_MUTATIONS = `window.__visualtestsCapture?.readMutations?.() ?? null`;
+/** Stop the quiet observer and remove any pending target-arm listener. */
+const STOP_QUIET_OBSERVER = `(() => {
+	const state = window.__visualtestsCapture;
+	if (!state) return;
+	if (state.arm) {
+		document.removeEventListener("__visualtests_settle_target", state.arm, { capture: true });
+		state.arm = null;
+	}
+	if (state.observer) {
+		state.observer.disconnect();
+		state.observer = null;
+		state.readMutations = null;
+	}
 })()`;
 /** `[scrollWidth, scrollHeight, innerWidth, innerHeight, devicePixelRatio, scrollX, scrollY]`. */
 const PAGE_GEOMETRY = `(() => {
@@ -1536,16 +2506,53 @@ const WATCH_PAGE = `(() => {
 const FIRST_ERROR = `(window.__visualtestsUncaught || [])[0] || (window.__visualtestsErrors || [])[0] || ""`;
 // src/stabilize.ts
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const ignoreError = () => {};
+/** Strip credentials, query strings, fragments and data payloads from a URL before reporting it. */
+function sanitizeUrl(raw) {
+	try {
+		const parsed = new URL(raw);
+		if (parsed.protocol === "data:") return `data:${parsed.pathname.split(/[;,]/, 1)[0].slice(0, 43)}`;
+		return parsed.origin === "null" ? `${parsed.protocol}${parsed.pathname}` : `${parsed.origin}${parsed.pathname}`;
+	} catch {
+		return raw.split(/[?#]/)[0];
+	}
+}
+const active = /* @__PURE__ */ new WeakMap();
+const CLEANUP_MS = 250;
 /**
-* Get a page ready for a deterministic screenshot: animations, transitions and the caret off;
-* the network idle; fonts and images loaded; and the layout the same size twice in a row.
-* Waits that time out don't fail the capture: the result says which, and the double capture
-* catches what they missed.
+* Get a page ready for a deterministic screenshot: animations, transitions and the caret off
+* (in the document, open shadow roots and reachable child frames); SVG SMIL paused (frame 0 for
+* indefinite loaders, end state for finite animations); videos paused at frame 0; animated images
+* frozen to frame 0 or reported; network idle; fonts and images loaded; layout settled; and an
+* optional target-scoped DOM quiet wait.
+*
+* Waits that time out don't fail the capture: the result says which (`timedOut`), and the double
+* capture catches what they missed. Call `restore(page)` afterwards (`screenshot` does in `finally`)
+* to remove temporary styles and resume paused media/timelines.
 */
 async function stabilize(page, options = {}) {
-	await page.addStyleTag({ content: STABILIZE_CSS });
+	if (active.has(page)) throw new Error("This page already has an active capture. Finish it or restore the page first.");
+	const id = randomUUID();
+	active.set(page, id);
+	try {
+		return await prepare(page, id, options);
+	} catch (error) {
+		await restore(page);
+		throw error;
+	}
+}
+async function prepare(page, id, options) {
+	const failedFrames = /* @__PURE__ */ new Set();
+	const assetTimeout = options.assetTimeout ?? 1e4;
+	const apply = () => runOnFrames(page, failedFrames, async (frame) => {
+		if (!await withinValue(frame.evaluate(applyCapture(id)), Math.max(CLEANUP_MS, assetTimeout))) throw new Error("Could not prepare the frame for capture");
+	});
+	const stop = async (script) => Promise.all(page.frames().map((frame) => withinValue(frame.evaluate(forCapture(id, script)), CLEANUP_MS).catch(ignoreError)));
+	await apply();
 	const networkIdle = await page.waitForLoadState("networkidle", { timeout: options.networkIdleTimeout ?? 5e3 }).then(() => true).catch(() => false);
-	const assetsLoaded = await within(page.evaluate(WAIT_FOR_ASSETS), options.assetTimeout ?? 1e4);
+	await apply();
+	const assetsLoaded = await within(runOnFrames(page, failedFrames, (frame) => frame.evaluate(forCapture(id, WAIT_FOR_ASSETS))), assetTimeout);
+	if (!assetsLoaded) await stop(STOP_ASSETS);
 	let previous = "";
 	let layoutSettled = false;
 	for (let check = 0; check < (options.layoutChecks ?? 20); check++) {
@@ -1558,25 +2565,153 @@ async function stabilize(page, options = {}) {
 		previous = size;
 		await sleep(options.layoutInterval ?? 50);
 	}
+	const settleMs = options.settleMs ?? 0;
+	const quiet = settleMs > 0 ? await waitForDomSettle(page, id, settleMs, options.settleTimeout ?? 5e3, options.settleTarget) : true;
+	await apply();
+	const frames = page.frames();
+	const deadline = performance.now() + assetTimeout;
+	const video = await withinValue(runOnFrames(page, failedFrames, (frame) => frame.evaluate(forCapture(id, PREPARE_VIDEO)), frames), assetTimeout);
+	const mediaSettled = video?.every(Boolean) ?? false;
+	const images = prepareImages(Math.floor(64 / frames.length), Math.floor(33554432 / frames.length));
+	const mediaReports = video && await withinValue(runOnFrames(page, failedFrames, (frame) => frame.evaluate(forCapture(id, images)), frames), Math.max(0, deadline - performance.now()));
+	const reports = mediaReports ?? await stop("(() => {\n	const state = window.__visualtestsCapture;\n	state.media.abort();\n	return Array.from(state.animated.values());\n})()");
+	const animatedByKey = /* @__PURE__ */ new Map();
+	for (const list of reports) {
+		if (!list) continue;
+		for (const item of list) {
+			const src = sanitizeUrl(item.src);
+			animatedByKey.set(`${src}|${item.frozen}`, {
+				src,
+				frozen: item.frozen
+			});
+		}
+	}
+	const animatedImages = [...animatedByKey.values()].sort((a, b) => a.src.localeCompare(b.src));
+	const timedOut = [];
+	if (!networkIdle) timedOut.push("networkIdle");
+	if (!assetsLoaded) timedOut.push("assets");
+	if (!mediaReports) timedOut.push("media");
+	if (!layoutSettled) timedOut.push("layout");
+	if (quiet === void 0) timedOut.push("domSettle");
 	return {
 		networkIdle,
 		assetsLoaded,
-		layoutSettled
+		mediaSettled,
+		layoutSettled,
+		domSettled: quiet === true,
+		animatedImages,
+		unstabilizedFrames: [...failedFrames].sort(),
+		timedOut
 	};
+}
+/**
+* Restore temporary capture-only changes applied by `stabilize`: adopted stylesheets in the
+* document, open shadow roots and child frames; SVG SMIL timelines and paused state; videos;
+* frozen animated images; and any active quiet-wait observer.
+*/
+async function restore(page) {
+	try {
+		const id = active.get(page);
+		if (!id) return;
+		const script = forCapture(id, RESTORE_CAPTURE_STATE);
+		await within(Promise.all(page.frames().map((frame) => frame.evaluate(script).catch(ignoreError))), CLEANUP_MS);
+	} finally {
+		active.delete(page);
+	}
 }
 function geometry(page) {
 	return page.evaluate(PAGE_GEOMETRY);
 }
+async function runOnFrames(page, failed, run, frames = page.frames()) {
+	const main = page.mainFrame();
+	const results = [];
+	await Promise.all(frames.map(async (frame) => {
+		if (frame === main) {
+			results.push(await run(frame));
+			return;
+		}
+		try {
+			results.push(await run(frame));
+		} catch {
+			failed.add(sanitizeUrl(frame.url()));
+		}
+	}));
+	return results;
+}
+/**
+* Wait until the target (or document) and its open shadow roots have no DOM mutations for
+* `settleMs`, bounded by `settleTimeout`. Timed from Node so it still works when page timers are
+* frozen (`freeze(page, { timers: true })`).
+*/
+async function waitForDomSettle(page, id, settleMs, settleTimeout, settleTarget) {
+	if (settleTimeout <= 0) return void 0;
+	const deadline = performance.now() + settleTimeout;
+	let stopped = false;
+	let frame = page.mainFrame();
+	const expired = () => stopped || performance.now() >= deadline;
+	const observe = async () => {
+		if (settleTarget === void 0) await frame.evaluate(forCapture(id, startQuietObserver(false)));
+		else {
+			const element = await (typeof settleTarget === "string" ? page.locator(settleTarget) : settleTarget).first().elementHandle({ timeout: settleTimeout });
+			try {
+				const owner = await element.ownerFrame();
+				if (!owner || owner.page() !== page || expired()) return false;
+				frame = owner;
+				await frame.evaluate(forCapture(id, startQuietObserver(true)));
+				if (expired()) return false;
+				await element.dispatchEvent("__visualtests_settle_target", {
+					bubbles: true,
+					composed: true
+				});
+			} finally {
+				await element.dispose();
+			}
+		}
+		let lastCount = null;
+		let lastChange = 0;
+		const pollMs = Math.max(10, Math.min(25, Math.floor(settleMs / 2)));
+		while (!expired()) {
+			const count = await frame.evaluate(forCapture(id, READ_QUIET_MUTATIONS));
+			const now = performance.now();
+			if (count == null || expired()) return false;
+			if (count !== lastCount) {
+				lastCount = count;
+				lastChange = now;
+			}
+			if (now - lastChange >= settleMs) return true;
+			await sleep(Math.min(pollMs, settleMs - (now - lastChange)));
+		}
+		return false;
+	};
+	const result = await withinValue(observe().catch((error) => error.name === "TimeoutError" ? void 0 : false), settleTimeout);
+	stopped = true;
+	const cleanup = frame.evaluate(forCapture(id, STOP_QUIET_OBSERVER)).catch(ignoreError);
+	if (result === false && performance.now() < deadline) return false;
+	if (result && await within(cleanup, Math.max(0, deadline - performance.now())) && performance.now() <= deadline) return true;
+}
 /** Whether `promise` resolves within `ms`; it rejecting (the page closed, say) still throws. */
 async function within(promise, ms) {
+	return await withinValue(promise.then(() => true), ms) === true;
+}
+/**
+* `promise`'s value if it resolves within `ms`, or `undefined` on timeout; rejections before the
+* deadline still throw, while late rejections after timeout are swallowed so they don't become
+* unhandled rejections when the page closes.
+*/
+async function withinValue(promise, ms) {
 	let timer;
+	let timedOut = false;
 	const timeout = new Promise((resolve) => {
-		timer = setTimeout(() => resolve(false), ms);
+		timer = setTimeout(() => {
+			timedOut = true;
+			resolve(void 0);
+		}, ms);
 	});
 	try {
-		return await Promise.race([promise.then(() => true), timeout]);
+		return await Promise.race([promise, timeout]);
 	} finally {
 		clearTimeout(timer);
+		if (timedOut) promise.catch(ignoreError);
 	}
 }
 const FROZEN_TIME = "2026-01-01T00:00:00Z";
@@ -1597,9 +2732,10 @@ async function freeze(page, options = {}) {
 /** Characters Windows doesn't allow in a file name; `/` separates folders everywhere. */
 const NOT_ON_WINDOWS = /[:*?<>|\\"]/;
 /**
-* Take a deterministic screenshot: stabilise the page, turn `mask` and `ignore` elements into
-* ignore rectangles, capture twice to detect instability, and write `<outDir>/<name>.png` plus
-* its sidecar `<outDir>/<name>.png.visualtests.json`, which `visualtests upload <outDir>` reads.
+* Take a deterministic screenshot: establish capture state before reading geometry, turn `mask`
+* and `ignore` elements into ignore rectangles, capture twice to detect instability outside
+* declared ignore regions, restore temporary capture-only changes, and write `<outDir>/<name>.png`
+* plus its sidecar `<outDir>/<name>.png.visualtests.json`.
 */
 async function screenshot(page, name, options = {}) {
 	if (!ScreenshotNameSchema.safeParse(name).success || name.split("/").some((part) => part === "." || part === "..")) throw new Error(`invalid screenshot name ${JSON.stringify(name)}: use printable path segments like "pages/home"`);
@@ -1608,33 +2744,82 @@ async function screenshot(page, name, options = {}) {
 	const outDir = options.outDir ?? "visualtests";
 	const fullPage = options.fullPage ?? false;
 	const stabilized = await stabilize(page, options);
-	const mask = (options.mask ?? []).map((target) => locate(page, target));
-	const boxes = await boxesOf([...mask, ...(options.ignore ?? []).map((target) => locate(page, target))]);
-	const [, , innerWidth, innerHeight, scale, scrollX, scrollY] = await geometry(page);
-	const capture = () => page.screenshot({
-		fullPage,
-		animations: "disabled",
-		caret: "hide",
-		scale: "device",
-		mask
-	});
-	const first = await capture();
-	const bytes = options.checkStability === false ? first : await capture();
-	const unstable = !sameBytes(first, bytes);
-	const ihdr = new DataView(bytes.buffer, bytes.byteOffset + 16, 8);
-	const width = ihdr.getUint32(0);
-	const height = ihdr.getUint32(4);
-	const ignore = toIgnoreRects(boxes, {
-		fullPage,
-		scrollX,
-		scrollY,
-		scale,
-		width,
-		height
-	});
-	if (ignore.length > LIMITS.ignoreRectsPerScreenshot) throw new Error(`${name}: ${ignore.length} ignore rectangles; the service accepts ${LIMITS.ignoreRectsPerScreenshot}. Mask a common parent instead`);
+	let saved;
+	let unstable;
+	try {
+		const mask = (options.mask ?? []).map((target) => locate(page, target));
+		const ignored = (options.ignore ?? []).map((target) => locate(page, target));
+		const measure = async () => {
+			const masks = await boxesOf(mask);
+			const boxes = await boxesOf(ignored);
+			const [, , iw, ih, dpr, scrollX, scrollY] = await geometry(page);
+			return {
+				masks,
+				boxes,
+				iw,
+				ih,
+				dpr,
+				scrollX,
+				scrollY
+			};
+		};
+		const sample = async () => {
+			const before = await measure();
+			const bytes = await page.screenshot({
+				fullPage,
+				animations: "disabled",
+				caret: "hide",
+				scale: "device",
+				mask
+			});
+			const [width, height] = pngDimensions(bytes);
+			const rects = (measurement) => {
+				const { masks, boxes, scrollX, scrollY, dpr } = measurement;
+				const frame = {
+					fullPage,
+					scrollX,
+					scrollY,
+					scale: dpr,
+					width,
+					height
+				};
+				const painted = toIgnoreRects(masks, frame);
+				const ignore = [...painted, ...toIgnoreRects(boxes, frame)];
+				checkIgnoreLimit(name, ignore);
+				return {
+					masks: painted,
+					ignore
+				};
+			};
+			const { masks, ignore } = rects(before);
+			const after = mask.length + ignored.length > 0 ? rects(await measure()) : {
+				masks,
+				ignore
+			};
+			const moved = !sameRects(masks, after.masks) || !sameRects(ignore, after.ignore);
+			return {
+				bytes,
+				width,
+				height,
+				masks,
+				ignore: moved ? [] : ignore,
+				moved,
+				innerWidth: before.iw,
+				innerHeight: before.ih,
+				scale: before.dpr
+			};
+		};
+		const first = await sample();
+		saved = options.checkStability === false ? first : await sample();
+		unstable = first.moved || saved.moved || !sameRects(first.masks, saved.masks) || !sameRects(first.ignore, saved.ignore) || first !== saved && pngsDifferOutside(first.bytes, saved.bytes, saved.ignore);
+	} finally {
+		await restore(page);
+	}
+	const { bytes, width, height, ignore, innerWidth, innerHeight, scale } = saved;
+	const animatedMeta = formatAnimatedImagesMeta(stabilized.animatedImages);
 	const meta = {
 		...await captureMeta(page, innerWidth, innerHeight, scale),
+		...animatedMeta ? { animated_images: animatedMeta } : {},
 		...options.meta
 	};
 	return {
@@ -1652,6 +2837,20 @@ async function screenshot(page, name, options = {}) {
 		stabilized
 	};
 }
+function checkIgnoreLimit(name, ignore) {
+	if (ignore.length > LIMITS.ignoreRectsPerScreenshot) throw new Error(`${name}: ${ignore.length} ignore rectangles; the service accepts ${LIMITS.ignoreRectsPerScreenshot}. Mask a common parent instead`);
+}
+/** Playwright returns a PNG, whose IHDR chunk always starts at byte 16: width, then height. */
+function pngDimensions(bytes) {
+	const ihdr = new DataView(bytes.buffer, bytes.byteOffset + 16, 8);
+	return [ihdr.getUint32(0), ihdr.getUint32(4)];
+}
+/** Format unfrozen animated images for sidecar metadata, advising the caller to mask them. */
+function formatAnimatedImagesMeta(images) {
+	const unfrozen = images.filter((image) => !image.frozen);
+	if (unfrozen.length === 0) return void 0;
+	return `mask: ${unfrozen.length} unfrozen animated image(s)`;
+}
 function locate(page, target) {
 	return typeof target === "string" ? page.locator(target) : target;
 }
@@ -1663,9 +2862,6 @@ async function boxesOf(locators) {
 		if (box) boxes.push(box);
 	}
 	return boxes;
-}
-function sameBytes(a, b) {
-	return a.length === b.length && a.every((byte, i) => byte === b[i]);
 }
 /**
 * What the comparison shows next to a changed screenshot when it differs from the reference's:
@@ -1693,7 +2889,10 @@ const TYPES = {
 	".svg": "image/svg+xml",
 	".png": "image/png",
 	".jpg": "image/jpeg",
+	".gif": "image/gif",
 	".webp": "image/webp",
+	".webm": "video/webm",
+	".mp4": "video/mp4",
 	".woff2": "font/woff2",
 	".woff": "font/woff",
 	".webmanifest": "application/manifest+json"
@@ -1769,7 +2968,11 @@ const StoryOptionsSchema = z.object({
 	/** A selector that must be present before capture, for stories that load something themselves. */
 	waitFor: z.string().optional(),
 	/** Capture the viewport only, rather than the whole page. */
-	fullPage: z.boolean().optional()
+	fullPage: z.boolean().optional(),
+	/** Fallback DOM-quiescence window in milliseconds for JS-driven animations (default 0: off). */
+	settleMs: z.number().int().nonnegative().optional(),
+	/** Maximum wait for `settleMs` in milliseconds (default 5000). */
+	settleTimeout: z.number().int().positive().optional()
 }).strict();
 const MetaJsonSchema = z.object({ stories: z.record(z.string(), z.object({ meta: z.record(z.string(), z.unknown()).optional() })) });
 /**
@@ -1909,6 +3112,8 @@ async function captureStory(browser, base, name, id, story, viewport, options) {
 			fullPage: story.fullPage ?? true,
 			mask: story.mask,
 			ignore: story.ignore,
+			settleMs: story.settleMs,
+			settleTimeout: story.settleTimeout,
 			checkStability: options.checkStability,
 			meta: {
 				story: id,
@@ -1966,4 +3171,4 @@ async function pool(items, limit, work) {
 	};
 	await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
 }
-export { sidecarPath as _, selected as a, watchStoryPage as c, screenshot as d, FROZEN_TIME as f, readSidecarFile as g, stabilize as h, listStories as i, serveStatic as l, geometry as m, StoryOptionsSchema as n, storyViewports as o, freeze as p, captureLadle as r, waitForStory as s, DEFAULT_VIEWPORTS as t, captureMeta as u, writeScreenshot as v, toIgnoreRects as y };
+export { toIgnoreRects as S, sanitizeUrl as _, selected as a, sidecarPath as b, watchStoryPage as c, formatAnimatedImagesMeta as d, screenshot as f, restore as g, geometry as h, listStories as i, serveStatic as l, freeze as m, StoryOptionsSchema as n, storyViewports as o, FROZEN_TIME as p, captureLadle as r, waitForStory as s, DEFAULT_VIEWPORTS as t, captureMeta as u, stabilize as v, writeScreenshot as x, readSidecarFile as y };
