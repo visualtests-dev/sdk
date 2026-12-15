@@ -1,7 +1,7 @@
 {
 	"name": "@visualtests/playwright",
 	"version": "0.1.1",
-	"description": "Deterministic screenshots for visualtests from Playwright tests and Ladle stories.",
+	"description": "Deterministic screenshots for visualtests from Playwright tests.",
 	"license": "MIT",
 	"homepage": "https://github.com/visualtests-dev/sdk/tree/main/packages/playwright#readme",
 	"repository": {
@@ -18,9 +18,6 @@
 			"types": "./dist/index.d.mts",
 			"default": "./dist/index.mjs"
 		}
-	},
-	"bin": {
-		"visualtests-capture": "bin/visualtests-capture.js"
 	},
 	"files": [
 		"bin",

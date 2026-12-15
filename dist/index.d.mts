@@ -1,5 +1,5 @@
-import { z } from "zod";
 import { Browser, Fixtures, Locator, Page, PlaywrightTestArgs, PlaywrightTestOptions, PlaywrightWorkerArgs, PlaywrightWorkerOptions, TestInfo, expect } from "@playwright/test";
+import { z } from "zod";
 declare const RendererEnvironmentSchema: z.ZodObject<{
   os: z.ZodString;
   os_release: z.ZodOptional<z.ZodString>;
@@ -175,55 +175,13 @@ interface CaptureResult {
   stabilized: Stabilized;
   evidence: CaptureEvidence;
 }
-type CaptureTestInfo = Pick<TestInfo, "attach" | "outputDir" | "file" | "line" | "tags" | "titlePath" | "testId" | "retry" | "repeatEachIndex"> & {
-  config: {
-    configFile?: string;
-    projects: readonly unknown[];
-  };
-  project: {
-    name: string;
-  };
-};
-interface ScreenshotOptions extends CaptureOptions {
-  /** Uses the test's output directory and records its project, retry and rerun metadata. */
-  testInfo?: CaptureTestInfo;
-  /** Attach sampled frames with warnings in the Playwright report. Defaults to true. */
-  reportImages?: boolean;
-}
-interface Visualtests {
-  /** `screenshot(page, name, options)` for this test's page, into the test's output folder. */
-  screenshot(name: string, options?: Omit<CaptureOptions, "outDir">): Promise<CaptureResult>;
-}
-interface VisualtestsOptions {
-  /** Attach warning frames to the Playwright report. False keeps the diagnostic record only. */
-  visualtestsReportImages?: boolean;
-}
-interface VisualtestsFixtures extends VisualtestsOptions {
-  visualtests: Visualtests;
-}
-/** Capture with Playwright's metadata when called from a test, or to a local directory from a script. */
-export declare function screenshot(page: Page, name: string, { testInfo, reportImages, ...options }?: ScreenshotOptions): Promise<CaptureResult>;
-/**
- * `@playwright/test`'s `test` with a `visualtests` fixture:
- *
- * ```ts
- * import { test } from "@visualtests/playwright";
- * test("home", async ({ page, visualtests }) => {
- *   await page.goto("/");
- *   await visualtests.screenshot("pages/home", { mask: [".clock"] });
- * });
- * ```
- */
-export declare const test: import("@playwright/test").TestType<PlaywrightTestArgs & PlaywrightTestOptions & VisualtestsFixtures, PlaywrightWorkerArgs & PlaywrightWorkerOptions>;
-/** The fixture definitions `test` is extended with, for composing into another `test.extend`. */
-export declare function fixtures(): Fixtures<VisualtestsFixtures, object, PlaywrightTestArgs & PlaywrightTestOptions, PlaywrightWorkerArgs & PlaywrightWorkerOptions>;
-interface Viewport {
-  name: string;
-  width: number;
-  height: number;
-  /** Device pixels per CSS pixel (default 1). */
-  deviceScaleFactor?: number;
-}
+declare const ViewportSchema: z.ZodObject<{
+  name: z.ZodString;
+  width: z.ZodNumber;
+  height: z.ZodNumber;
+  deviceScaleFactor: z.ZodOptional<z.ZodNumber>;
+}, z.core.$strip>;
+type Viewport = z.infer<typeof ViewportSchema>;
 interface LadleShard {
   /** One-based index, as in Playwright's --shard. */
   index: number;
@@ -271,12 +229,48 @@ interface CaptureLadleResult {
   skipped: string[];
   failed: StoryFailure[];
 }
+type CaptureTestInfo = Pick<TestInfo, "attach" | "outputDir" | "file" | "line" | "tags" | "titlePath" | "testId" | "retry" | "repeatEachIndex"> & {
+  config: {
+    configFile?: string;
+    projects: readonly unknown[];
+  };
+  project: {
+    name: string;
+  };
+};
+interface ScreenshotOptions extends CaptureOptions {
+  /** Uses the test's output directory and records its project, retry and rerun metadata. */
+  testInfo?: CaptureTestInfo;
+  /** Attach sampled frames with warnings in the Playwright report. Defaults to true. */
+  reportImages?: boolean;
+}
+interface Visualtests {
+  /** `screenshot(page, name, options)` for this test's page, into the test's output folder. */
+  screenshot(name: string, options?: Omit<CaptureOptions, "outDir">): Promise<CaptureResult>;
+}
+interface VisualtestsOptions {
+  /** Attach warning frames to the Playwright report. False keeps the diagnostic record only. */
+  visualtestsReportImages?: boolean;
+}
+interface VisualtestsFixtures extends VisualtestsOptions {
+  visualtests: Visualtests;
+}
+/** Capture with Playwright's metadata when called from a test, or to a local directory from a script. */
+export declare function screenshot(page: Page, name: string, { testInfo, reportImages, ...options }?: ScreenshotOptions): Promise<CaptureResult>;
 /**
- * Capture every Ladle story at every viewport into `<outDir>/stories/<story id>/<viewport>.png`,
- * with the same stabilisation as `screenshot`, each with its sidecar `<viewport>.png.visualtests.json`.
+ * `@playwright/test`'s `test` with a `visualtests` fixture:
  *
- * A story that throws, renders nothing, can't be found or never finishes rendering is reported in
- * `failed` with the reason. A failed refresh preserves the old suite. A first capture keeps successful stories.
+ * ```ts
+ * import { test } from "@visualtests/playwright";
+ * test("home", async ({ page, visualtests }) => {
+ *   await page.goto("/");
+ *   await visualtests.screenshot("pages/home", { mask: [".clock"] });
+ * });
+ * ```
  */
+export declare const test: import("@playwright/test").TestType<PlaywrightTestArgs & PlaywrightTestOptions & VisualtestsFixtures, PlaywrightWorkerArgs & PlaywrightWorkerOptions>;
+/** The fixture definitions `test` is extended with, for composing into another `test.extend`. */
+export declare function fixtures(): Fixtures<VisualtestsFixtures, object, PlaywrightTestArgs & PlaywrightTestOptions, PlaywrightWorkerArgs & PlaywrightWorkerOptions>;
+/** Capture Ladle stories from an existing Playwright project. */
 export declare function captureLadle(options: CaptureLadleOptions): Promise<CaptureLadleResult>;
 export { type CaptureLadleOptions, type CaptureLadleResult, type CaptureResult, type FreezeOptions, type LadleShard, type RendererEnvironment, type ScreenshotOptions, type Target, type Visualtests, type VisualtestsOptions, expect };
