@@ -92,8 +92,10 @@ Frame files and traces stay local. The JSON dry run shows the selectors that wou
 
 Give the job `id-token: write` and the CLI uploads with the job's GitHub OIDC token, which it asks
 GitHub for itself: no secret to store, and no token step. The repository must be enrolled in
-visualtests through its GitHub App. Elsewhere, set `VISUALTESTS_TOKEN` (or `--token`) to an API
-token.
+visualtests through its GitHub App. If upload reports `this repository is not enrolled`, look for
+the repository at `/setup` on the app for the workflow's API environment. For production, use
+[Visualtests setup](https://app.visualtests.dev/setup). Rerun after enrollment. Elsewhere, set
+`VISUALTESTS_TOKEN` (or `--token`) to an API token.
 
 ```yaml
 permissions:
@@ -109,11 +111,23 @@ steps:
 ```
 
 With less history (`actions/checkout` fetches one commit by default) the CLI warns that the clone is
-shallow, and the build may find no reference to compare with. When there is no reference,
+shallow, and the build may find no reference to compare with. If the warning persists with a depth
+of 201, set `fetch-depth: 0` to fetch the full history. When there is no reference,
 the upload, Action job summary and GitHub check report why. A first recorded build counts its
 screenshots as added. If this repository has other suites, the message names a few and suggests a
 close spelling. For an existing suite, check how many ancestors were supplied and whether a usable
 build exists on that history. Older builds can lack this diagnostic.
+
+Upload the first full baseline from a push or manual run on the baseline branch. For a non-`main`
+baseline, pass `--base-branch` with the branch name on every upload from that branch. The flag
+applies to the current upload. Before verifying PR runs, check that Baselines shows a passed or
+accepted build on the intended branch.
+
+If the suite already has a different base branch set, or another branch also uploads its own
+baseline to the suite, set the suite's `base_branch` to the intended branch. An organization owner
+or admin can send a same-origin `PUT /v1/repos/{org}/{repo}/suites/{suite}/settings` from their
+signed-in app session (`https://app.visualtests.dev` in production). Use `Content-Type: application/json`
+and a body such as `{"base_branch":"trunk"}`. A signed-in member gets `403 Forbidden`.
 
 On a pull request the CLI reads the pull request and its head commit from the event, so the check
 run and comment land on the pull request. A pull request from a fork gets no OIDC token from
