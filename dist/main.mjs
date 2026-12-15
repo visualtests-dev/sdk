@@ -997,7 +997,9 @@ const OrgPullSchema = z.object({
 	* When it was accepted: its latest builds are all accepted or passed, with at least one accepted,
 	* and this is when the last of them got there. Null otherwise.
 	*/
-	accepted_at: z.number().int().nullable()
+	accepted_at: z.number().int().nullable(),
+	/** When the last decision was made on fully reviewed latest builds. Returned for completed reviews. */
+	review_finished_at: z.number().int().optional()
 });
 const OrgPullPageSchema = z.object({
 	pulls: z.array(OrgPullSchema),
@@ -1006,6 +1008,7 @@ const OrgPullPageSchema = z.object({
 	/** Slugs of repositories whose pull requests couldn't be read just now: missing from this page. */
 	unavailable_repositories: z.array(z.string())
 });
+OrgPullPageSchema.extend({ pulls: z.array(OrgPullSchema.required({ review_finished_at: true })) });
 /** Who a credential is, for the UI's header and links. */
 const SessionViewSchema = z.object({
 	org: z.object({
@@ -2016,7 +2019,7 @@ const orgsPulls = {
 	id: "orgs.pulls",
 	method: "GET",
 	path: "/v1/orgs/{org}/pulls",
-	summary: "The organization's inbox: pull requests built in the last 30 days across its repositories, newest build first.",
+	summary: "The organization's inbox: recent pull requests across its repositories, newest build first by default.",
 	access: "session",
 	permission: readBuilds,
 	params: organizationParams,
@@ -2035,6 +2038,22 @@ const orgsPulls = {
 			invalid: {
 				code: "bad_request",
 				message: () => "accepted is true or false"
+			}
+		},
+		completed: {
+			schema: z.enum(["true", "false"]).optional().transform((value) => value === "true"),
+			description: "`true`: only fully decided reviews from the last 30 days, newest decision first. Use the same filters on every page.",
+			invalid: {
+				code: "bad_request",
+				message: () => "completed is true or false"
+			}
+		},
+		repo: {
+			schema: SlugSchema.optional(),
+			description: "Limit the list to a listed, enabled repository by its slug within this organization.",
+			invalid: {
+				code: "bad_request",
+				message: () => "repo must be a repository slug"
 			}
 		},
 		cursor: {
