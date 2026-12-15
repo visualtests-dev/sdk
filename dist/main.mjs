@@ -2452,6 +2452,37 @@ const endpoints = {
 		dev: true
 	}
 };
+// ../shared/src/api/request.ts
+function buildEndpointRequest(endpoint, input) {
+	const { params, query, body, headers } = input ?? {};
+	const search = new URLSearchParams();
+	for (const [name, value] of Object.entries(query ?? {})) if (value !== void 0) search.set(name, String(value));
+	const path = endpointPath(endpoint, params) + (search.size ? `?${search}` : "");
+	const { method } = endpoint;
+	if (endpoint.upload) return {
+		path,
+		init: {
+			method,
+			headers: {
+				...headers,
+				"content-type": endpoint.upload.contentType
+			},
+			body
+		}
+	};
+	if (endpoint.body && body !== void 0) return {
+		path,
+		init: {
+			method,
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify(body)
+		}
+	};
+	return {
+		path,
+		init: { method }
+	};
+}
 // ../shared/src/api/throttling.ts
 function httpDate(value, now) {
 	let canonical = value;
@@ -2882,20 +2913,9 @@ var ApiClient = class {
 	* `client.call("builds.get", { params: { id } })`. The named methods below are shorthands.
 	*/
 	call(id, ...[input]) {
-		const endpoint = endpoints[id];
-		const { params, query, body, headers } = input ?? {};
-		const search = new URLSearchParams();
-		for (const [name, value] of Object.entries(query ?? {})) if (value !== void 0) search.set(name, String(value));
-		const path = endpointPath(endpoint, params) + (search.size ? `?${search}` : "");
-		if ("upload" in endpoint) return this.request(endpoint.method, path, {
-			body,
-			headers: {
-				...headers,
-				"content-type": endpoint.upload.contentType
-			}
-		});
-		const repeatable = endpoint.method === "GET" || endpoint.method === "PUT" || id === "shards.register" || id === "shards.finalize" || id === "builds.create" && body.nonce !== void 0;
-		return this.request(endpoint.method, path, "body" in endpoint ? { json: body } : {}, repeatable);
+		const { path, init } = buildEndpointRequest(endpoints[id], input);
+		const repeatable = init.method === "GET" || init.method === "PUT" || id === "shards.register" || id === "shards.finalize" || id === "builds.create" && input.body.nonce !== void 0;
+		return this.request(path, init, repeatable);
 	}
 	createBuild(body) {
 		return this.call("builds.create", { body });
@@ -2949,19 +2969,14 @@ var ApiClient = class {
 	pull(pr) {
 		return this.call("pulls.get", { params: { pr } });
 	}
-	async request(method, path, options, repeatable = true) {
+	async request(path, { method, headers: contractHeaders, body }, repeatable) {
 		const headers = {
-			...options.headers,
+			...contractHeaders,
 			...accessHeaders(this.access),
 			...this.sdk
 		};
 		const token = this.token;
 		if (typeof token === "string" && token) headers.authorization = `Bearer ${token}`;
-		let body = options.body;
-		if (options.json !== void 0) {
-			headers["content-type"] = "application/json";
-			body = JSON.stringify(options.json);
-		}
 		const target = URL.parse(`${this.baseUrl}${path}`);
 		const origin = target?.origin ?? "the configured API";
 		const operation = `${method} ${path.split("?")[0]}`;
