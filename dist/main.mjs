@@ -5001,6 +5001,7 @@ async function uploadCommand(dir, values, deps) {
 			sdk: deps.sdk
 		});
 		const failOnChanges = values["fail-on-changes"] === true;
+		let polledForResult = false;
 		let build;
 		try {
 			build = await uploadShard({
@@ -5013,6 +5014,7 @@ async function uploadCommand(dir, values, deps) {
 				sleep: deps.sleep,
 				log: deps.out,
 				onBuild: (latest) => {
+					polledForResult = true;
 					seen.build = latest;
 				},
 				onFinalized: (finalized) => {
@@ -5033,8 +5035,10 @@ async function uploadCommand(dir, values, deps) {
 			};
 		}
 		const changes = await report(client, build, seen.reviewUrl, deps);
+		const resultUnknown = failOnChanges && polledForResult && build.status === "pending";
+		if (resultUnknown) deps.err("error: its result isn't known yet, so --fail-on-changes can't pass it");
 		return {
-			code: exitCode(build, failOnChanges),
+			code: resultUnknown ? 2 : exitCode(build, failOnChanges),
 			build,
 			...seen.reviewUrl && { reviewUrl: seen.reviewUrl },
 			...changes && { changes }
