@@ -1,6 +1,6 @@
 {
 	"name": "@visualtests/capture",
-	"version": "0.0.1-dev.g0ff2471c0b3c",
+	"version": "0.0.1-dev.g1d79063028a1",
 	"description": "Capture Ladle stories for visualtests: the `visualtests-capture` command.",
 	"license": "MIT",
 	"homepage": "https://github.com/visualtests-dev/sdk/tree/main/packages/capture#readme",

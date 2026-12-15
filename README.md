@@ -11,9 +11,14 @@ the differences on the pull request.
 | [`@visualtests/cli`](packages/cli)               | The `visualtests` command: uploads screenshots from CI |
 
 Capturing never touches the network, so Playwright's sharding and retries work as usual. Uploading
-the capture output directory is a separate step. Start each full run with empty capture output.
-Keep focused reruns, such as `--last-failed`, in separate output to avoid including old screenshots
-or reporting omitted screenshots as removed. The service holds large removals for explicit review.
+the capture output directory is a separate step. Playwright clears output for the projects it
+runs. For `--last-failed`, keep the previous run's `.last-run.json` so Playwright can select the
+failed tests first. If projects use separate output directories, upload only the selected projects'
+output to keep stale captures out. Use `visualtests upload --subset` with the regular suite name to
+review a focused run. Check `visualtests upload --help` for `--subset`. If your npm version lacks
+the flag, [install the CLI preview](#install) from `github:visualtests-dev/sdk#cli`. The subset has
+its own review and compares only the submitted screenshots.
+Keep full uploads on your default branch for baselines.
 In GitHub Actions, give the job `id-token: write` and
 `visualtests upload` authenticates with the job's OIDC token on its own; it uploads to
 `https://api.visualtests.dev` by default.

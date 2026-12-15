@@ -414,6 +414,7 @@ const GitHubContextSchema = z.object({
 });
 z.object({
 	suite: SuiteSchema,
+	mode: z.enum(["full", "subset"]).optional(),
 	allow_mass_removal: z.boolean().optional(),
 	commit: CommitShaSchema,
 	branch: BranchSchema,
@@ -445,6 +446,9 @@ z.object({
 }).refine((build) => build.rerun_of === void 0 || build.nonce !== void 0 && build.nonce !== build.rerun_of, {
 	message: "rerun_of needs a nonce of this build's own, other than the one it names",
 	path: ["rerun_of"]
+}).refine((build) => build.mode !== "subset" || !build.allow_mass_removal, {
+	message: "allow_mass_removal is only available for full builds",
+	path: ["allow_mass_removal"]
 });
 /**
 * A screenshot as registered: within the pixel limit too, which is refused here rather than when
@@ -695,6 +699,10 @@ const BuildSchema = z.object({
 	/** The SDK that created the build, when it identified itself. */
 	client: SdkClientSchema.optional(),
 	status: z.enum(BUILD_STATUSES),
+	/** Present only for an explicitly selected upload. */
+	mode: z.literal("subset").optional(),
+	/** Full reference size for a completed subset, when it had a reference. */
+	reference_screenshots: z.number().int().nonnegative().optional(),
 	/** Why a build failed, when it did. */
 	error: z.string().nullable(),
 	reference_build_id: z.string().nullable(),
@@ -875,7 +883,8 @@ const OrgBuildRefSchema = z.object({
 	/** Its pull request; null for a branch build. */
 	pr: z.number().int().positive().nullable(),
 	branch: z.string(),
-	created_at: z.number().int()
+	created_at: z.number().int(),
+	mode: BuildSchema.shape.mode
 });
 z.object({
 	org: z.object({
