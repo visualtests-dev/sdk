@@ -1206,6 +1206,87 @@ function parseRect(raw) {
 		h
 	] : null;
 }
+// ../shared/src/api/organization-management.ts
+const AssignableRoleSchema = z.enum([
+	"viewer",
+	"member",
+	"admin"
+]);
+const RoleSchema = z.enum([
+	"viewer",
+	"member",
+	"admin",
+	"owner"
+]);
+const Id = z.string().min(1).max(128);
+z.object({
+	mode: z.enum([
+		"invite",
+		"directory",
+		"unavailable"
+	]),
+	roles: z.array(AssignableRoleSchema),
+	members: z.array(z.object({
+		id: Id,
+		name: z.string().nullable(),
+		email: z.email(),
+		role: RoleSchema.nullable(),
+		directory_managed: z.boolean(),
+		editable: z.boolean()
+	})),
+	invitations: z.array(z.object({
+		id: Id,
+		email: z.email(),
+		role: RoleSchema.nullable(),
+		state: z.enum(["pending", "expired"]),
+		editable: z.boolean()
+	}))
+});
+z.discriminatedUnion("action", [
+	z.object({
+		action: z.literal("invite"),
+		email: z.email().max(254),
+		role: AssignableRoleSchema
+	}),
+	z.object({
+		action: z.literal("resend"),
+		id: Id
+	}),
+	z.object({
+		action: z.literal("cancel"),
+		id: Id
+	}),
+	z.object({
+		action: z.literal("role"),
+		id: Id,
+		role: AssignableRoleSchema
+	}),
+	z.object({
+		action: z.literal("remove"),
+		id: Id
+	})
+]);
+const ApiKeyScopeSchema = z.enum(["upload", "review"]);
+z.object({
+	name: z.string().trim().min(1).max(80),
+	repository: z.string().min(1).max(128),
+	scopes: z.array(ApiKeyScopeSchema).min(1).max(2)
+});
+const ApiKeySchema = z.object({
+	id: Id,
+	name: z.string().nullable(),
+	repository: z.string(),
+	creator: z.string(),
+	scopes: z.array(ApiKeyScopeSchema),
+	created_at: z.number().int(),
+	last_used_at: z.number().int().nullable()
+});
+z.object({ keys: z.array(ApiKeySchema) });
+z.object({
+	key: ApiKeySchema,
+	secret: z.string()
+});
+z.object({ ok: z.literal(true) });
 const buildId = {
 	schema: z.string().regex(/^b_[0-9a-f]{32}$/, "a build id: b_ and 32 hex digits"),
 	description: "The build's id, `b_` and 32 hex digits.",
@@ -1259,12 +1340,6 @@ z.object({
 	review_url: z.url().optional()
 });
 z.object({ signed_out: z.literal(true) });
-const RoleSchema = z.enum([
-	"viewer",
-	"member",
-	"admin",
-	"owner"
-]);
 const BillingKindSchema = z.enum(["self_serve", "enterprise"]);
 z.object({
 	/** The GitHub App for this environment, when configured. */
@@ -1601,6 +1676,24 @@ const suitesSettingsPut = {
 	status: [200],
 	errors: []
 };
+/** `/v1/orgs/{org}`: an organization the signed-in person isn't a member of is answered as if it didn't exist. */
+const organizationParams = { org: {
+	schema: SlugSchema,
+	description: "The organization's slug.",
+	invalid: {
+		code: "organization_not_found",
+		message: (raw) => `no organization ${raw}`
+	}
+} };
+const organizationManagementErrors = [
+	"organization_not_found",
+	"organization_suspended",
+	"forbidden",
+	"management_unavailable"
+];
+[...organizationManagementErrors];
+[...organizationManagementErrors];
+({ ...organizationParams }), z.string().regex(/^tok[a-z0-9]+$/), [...organizationManagementErrors];
 z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.string().regex(/^(\d{1,15}):([\w-]{1,64}):([1-9]\d{0,9})$/).optional(), lenientInteger("Pull requests per page, 1 to 50 (default 20).", (n) => n >= 1 && n <= 50);
 /** The same endpoint under `/v1/repos/{org}/{repo}`, which a person's session can call. */
 function inRepository(endpoint, id) {
