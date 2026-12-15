@@ -18,6 +18,16 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      package:
+        description: Package to publish
+        type: choice
+        default: all
+        options:
+          - all
+          - capture
+          - cli
+          - playwright
 
 permissions:
   contents: read
@@ -45,6 +55,8 @@ jobs:
       - id: check
         # bash with pipefail: a failed lookup of main fails the run rather than read as superseded.
         shell: bash
+        env:
+          RELEASE_PACKAGE: ${{ inputs.package }}
         run: |
           # Only main's newest build is published: a run for a build that a newer one has replaced
           # (both can carry the same unpublished version) publishes nothing.
@@ -55,9 +67,13 @@ jobs:
             exit 0
           fi
           echo "Build of visualtests-dev/visualtests@$(cut -c1-12 SOURCE) (${GITHUB_SHA:0:12} here)." | tee -a "$GITHUB_STEP_SUMMARY"
+          release_package="${RELEASE_PACKAGE:-all}"
           new=()
           for dir in packages/*/; do
             dir="${dir%/}"
+            if [ "$release_package" != all ] && [ "${dir##*/}" != "$release_package" ]; then
+              continue
+            fi
             name="$(jq -r .name "$dir/package.json")"
             version="$(jq -r .version "$dir/package.json")"
             if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then

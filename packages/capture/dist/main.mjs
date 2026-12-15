@@ -1051,6 +1051,82 @@ z.object({
 	mask_sha256: Sha256Schema.nullable(),
 	error: z.string().nullable()
 });
+// ../shared/src/api/organization-management.ts
+const AssignableRoleSchema = z.enum([
+	"viewer",
+	"member",
+	"admin"
+]);
+const RoleSchema = z.enum([...AssignableRoleSchema.options, "owner"]);
+const Id = z.string().min(1).max(128);
+z.object({
+	mode: z.enum([
+		"invite",
+		"directory",
+		"unavailable"
+	]),
+	roles: z.array(AssignableRoleSchema),
+	members: z.array(z.object({
+		id: Id,
+		name: z.string().nullable(),
+		email: z.email(),
+		role: RoleSchema.nullable(),
+		directory_managed: z.boolean(),
+		editable: z.boolean()
+	})),
+	invitations: z.array(z.object({
+		id: Id,
+		email: z.email(),
+		role: RoleSchema.nullable(),
+		state: z.enum(["pending", "expired"]),
+		editable: z.boolean()
+	}))
+});
+z.discriminatedUnion("action", [
+	z.object({
+		action: z.literal("invite"),
+		email: z.email().max(254),
+		role: AssignableRoleSchema
+	}),
+	z.object({
+		action: z.literal("resend"),
+		id: Id
+	}),
+	z.object({
+		action: z.literal("cancel"),
+		id: Id
+	}),
+	z.object({
+		action: z.literal("role"),
+		id: Id,
+		role: AssignableRoleSchema
+	}),
+	z.object({
+		action: z.literal("remove"),
+		id: Id
+	})
+]);
+const ApiKeyScopeSchema = z.enum(["upload", "review"]);
+z.object({
+	name: z.string().trim().min(1).max(80),
+	repository: z.string().min(1).max(128),
+	scopes: z.array(ApiKeyScopeSchema).min(1).max(2)
+});
+const ApiKeySchema = z.object({
+	id: Id,
+	name: z.string().nullable(),
+	repository: z.string(),
+	creator: z.string(),
+	scopes: z.array(ApiKeyScopeSchema),
+	created_at: z.number().int(),
+	last_used_at: z.number().int().nullable()
+});
+z.object({ keys: z.array(ApiKeySchema) });
+z.object({
+	key: ApiKeySchema,
+	secret: z.string()
+});
+z.object({ ok: z.literal(true) });
 // ../shared/src/github.ts
 /** A GitHub id (installation, account, repository), as a decimal string. */
 const GitHubIdSchema = z.string().regex(/^[1-9][0-9]{0,19}$/, "a GitHub id: decimal digits");
@@ -1085,7 +1161,7 @@ const InstallationRepositorySchema = z.object({
 const LinkableOrganizationSchema = z.object({
 	slug: z.string(),
 	name: z.string(),
-	role: z.enum(["owner", "admin"])
+	role: RoleSchema
 });
 /** What the enrolment page shows for one installation. */
 const InstallationViewSchema = z.object({
@@ -1225,87 +1301,19 @@ function parseRect(raw) {
 		h
 	] : null;
 }
-// ../shared/src/api/organization-management.ts
-const AssignableRoleSchema = z.enum([
-	"viewer",
-	"member",
-	"admin"
+// ../shared/src/api/permissions.ts
+/** Stable product permissions for a person's membership in an organization. */
+const PermissionSchema = z.enum([
+	"builds:read",
+	"reviews:decide",
+	"comments:write",
+	"suites:configure",
+	"members:manage",
+	"api-keys:manage",
+	"billing:manage",
+	"sso:configure",
+	"installations:link"
 ]);
-const RoleSchema = z.enum([
-	"viewer",
-	"member",
-	"admin",
-	"owner"
-]);
-const Id = z.string().min(1).max(128);
-z.object({
-	mode: z.enum([
-		"invite",
-		"directory",
-		"unavailable"
-	]),
-	roles: z.array(AssignableRoleSchema),
-	members: z.array(z.object({
-		id: Id,
-		name: z.string().nullable(),
-		email: z.email(),
-		role: RoleSchema.nullable(),
-		directory_managed: z.boolean(),
-		editable: z.boolean()
-	})),
-	invitations: z.array(z.object({
-		id: Id,
-		email: z.email(),
-		role: RoleSchema.nullable(),
-		state: z.enum(["pending", "expired"]),
-		editable: z.boolean()
-	}))
-});
-z.discriminatedUnion("action", [
-	z.object({
-		action: z.literal("invite"),
-		email: z.email().max(254),
-		role: AssignableRoleSchema
-	}),
-	z.object({
-		action: z.literal("resend"),
-		id: Id
-	}),
-	z.object({
-		action: z.literal("cancel"),
-		id: Id
-	}),
-	z.object({
-		action: z.literal("role"),
-		id: Id,
-		role: AssignableRoleSchema
-	}),
-	z.object({
-		action: z.literal("remove"),
-		id: Id
-	})
-]);
-const ApiKeyScopeSchema = z.enum(["upload", "review"]);
-z.object({
-	name: z.string().trim().min(1).max(80),
-	repository: z.string().min(1).max(128),
-	scopes: z.array(ApiKeyScopeSchema).min(1).max(2)
-});
-const ApiKeySchema = z.object({
-	id: Id,
-	name: z.string().nullable(),
-	repository: z.string(),
-	creator: z.string(),
-	scopes: z.array(ApiKeyScopeSchema),
-	created_at: z.number().int(),
-	last_used_at: z.number().int().nullable()
-});
-z.object({ keys: z.array(ApiKeySchema) });
-z.object({
-	key: ApiKeySchema,
-	secret: z.string()
-});
-z.object({ ok: z.literal(true) });
 const buildId = {
 	schema: z.string().regex(/^b_[0-9a-f]{32}$/, "a build id: b_ and 32 hex digits"),
 	description: "The build's id, `b_` and 32 hex digits.",
@@ -1381,6 +1389,7 @@ z.object({
 		/** The WorkOS organization holding this organization's SSO connections. */
 		workos_org_id: z.string().nullable(),
 		role: RoleSchema,
+		permissions: PermissionSchema.array().optional(),
 		repositories: z.array(z.object({
 			id: z.string(),
 			slug: z.string(),
@@ -1474,12 +1483,14 @@ z.object({
 	repositories: z.number().int().nonnegative(),
 	objects: z.number().int().nonnegative()
 });
+const readBuilds = { name: "builds:read" };
 const buildsList = {
 	id: "builds.list",
 	method: "GET",
 	path: "/v1/builds",
 	summary: "Builds, newest first.",
 	access: "credential",
+	permission: readBuilds,
 	query: {
 		suite: queryString("Only this suite."),
 		branch: queryString("Only this branch."),
@@ -1496,6 +1507,7 @@ const buildsGet = {
 	path: "/v1/builds/{id}",
 	summary: "One build.",
 	access: "credential",
+	permission: readBuilds,
 	params: { id: buildId },
 	response: BuildSchema,
 	status: [200],
@@ -1507,6 +1519,7 @@ const buildsResults = {
 	path: "/v1/builds/{id}/results",
 	summary: "Every screenshot of a completed build and how it compares with the reference.",
 	access: "credential",
+	permission: readBuilds,
 	params: { id: buildId },
 	response: ResultsSchema,
 	status: [200],
@@ -1526,6 +1539,7 @@ const buildsScreenshots = {
 	path: "/v1/builds/{id}/screenshots",
 	summary: "A page of a build's screenshots for review: results entries, their decisions and signed image URLs. Not ready (`ready: false`) until the build has results.",
 	access: "credential",
+	permission: readBuilds,
 	params: { id: buildId },
 	query: {
 		cursor: queryString("The `next_cursor` of the previous page."),
@@ -1562,6 +1576,7 @@ const buildsReview = {
 	path: "/v1/builds/{id}/review",
 	summary: "Approve, reject or clear (null) decisions in one batch. Supply if_review_revision to match and advance the build's review_revision (zero if absent), even when the verdict is unchanged.",
 	access: "review",
+	permission: { name: "reviews:decide" },
 	params: { id: buildId },
 	body: ReviewRequestSchema,
 	response: ReviewResultSchema,
@@ -1584,6 +1599,7 @@ const buildsRender = {
 	path: "/v1/builds/{id}/render",
 	summary: `One screenshot of a completed build drawn for an agent: cropped to \`rect\` and scaled to fit \`max_edge\` (at most ${RENDER_LIMITS.maxEdge} px), as a base64 PNG.`,
 	access: "credential",
+	permission: readBuilds,
 	params: { id: buildId },
 	query: {
 		name: {
@@ -1630,6 +1646,7 @@ const sessionGet = {
 	path: "/v1/session",
 	summary: "Who this credential is, for the UI: its organization and repository by name, and its scopes.",
 	access: "credential",
+	permission: readBuilds,
 	response: SessionViewSchema,
 	status: [200],
 	errors: ["repository_not_found"]
@@ -1640,6 +1657,7 @@ const pullsList = {
 	path: "/v1/pulls",
 	summary: "Pull requests with builds, most recently built first.",
 	access: "credential",
+	permission: readBuilds,
 	response: z.array(PullViewSchema),
 	status: [200],
 	errors: []
@@ -1650,6 +1668,7 @@ const baselinesList = {
 	path: "/v1/baselines",
 	summary: "Each suite's base branch: the build pull requests compare with, and its newest builds.",
 	access: "credential",
+	permission: readBuilds,
 	response: z.array(BaselineViewSchema),
 	status: [200],
 	errors: []
@@ -1660,6 +1679,7 @@ const pullsGet = {
 	path: "/v1/pulls/{pr}",
 	summary: "One pull request: the latest build of each suite and the review's progress.",
 	access: "credential",
+	permission: readBuilds,
 	params: { pr: {
 		schema: z.string().regex(/^[1-9][0-9]{0,9}$/).transform(Number),
 		description: "The pull request's number.",
@@ -1678,6 +1698,7 @@ const suitesSettingsGet = {
 	path: "/v1/suites/{suite}/settings",
 	summary: "A suite's comparison settings: the defaults until someone changes them.",
 	access: "credential",
+	permission: readBuilds,
 	params: { suite },
 	response: SuiteSettingsSchema,
 	status: [200],
@@ -1689,6 +1710,7 @@ const suitesSettingsPut = {
 	path: "/v1/suites/{suite}/settings",
 	summary: "Change some of a suite's comparison settings. New builds use them; builds already created keep theirs. A person must own or administer the organization; only a person changes agent_reviews, never a token or an agent.",
 	access: "review",
+	permission: { name: "suites:configure" },
 	params: { suite },
 	body: SuiteSettingsPatchSchema,
 	response: SuiteSettingsSchema,

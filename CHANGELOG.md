@@ -3,6 +3,17 @@
 Each release of the SDK's packages on npm, newest first. Builds between releases carry a
 prerelease version (`0.1.1-dev.g<commit>`) and install only from this repository's branches.
 
+## @visualtests/capture 0.1.0 (2026-12-15)
+
+- First npm release of the standalone Ladle capture CLI. Capture a static Ladle build or a running
+  Ladle instance and write PNGs and Visualtests sidecars at desktop and mobile sizes. Run `visualtests-capture install`
+  to set up matching Chromium. Capture runs without `@playwright/test`.
+- Use `--list --json` to check the screenshot names before capture. Filter by story or split the
+  suite across CI jobs with `--shard`. Set story-specific viewports, masks, and readiness selectors
+  in Ladle metadata.
+- A failed refresh preserves the previous complete capture so you can diagnose the failure before
+  uploading again.
+
 ## @visualtests/cli 0.1.1 (2026-12-14)
 
 - **Empty shards finish cleanly.** In a sharded run (`--shards` above 1), a shard that took no screenshots now finalizes its part of the build, free, instead of leaving the build waiting. A single-shard run with no screenshots still stops with an error. `--require-sidecars` uploads only screenshots the SDK captured, so Playwright's own failure screenshots are never uploaded by mistake.
