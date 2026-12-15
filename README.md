@@ -8,7 +8,7 @@ pnpm add -D @visualtests/cli   # or: npm install -D @visualtests/cli
 pnpm exec visualtests upload test-results --suite pages
 ```
 
-Where `@visualtests/playwright` captured, each screenshot is a PNG with a
+With `@visualtests/playwright` or `@visualtests/capture`, each screenshot is a PNG with a
 `<file>.png.visualtests.json` sidecar beside it, giving its name, ignore regions and browser
 details; only those PNGs are uploaded, so Playwright's own failure screenshots in `test-results`
 aren't. A name two different tests took (or names differing only in case) fails the upload, naming
@@ -66,8 +66,10 @@ selected config and test file belong to your trusted checkout before running the
 Diagnosing a capture reads the sidecar and local package manifest without executing project code.
 
 For a Ladle capture, the report identifies the story and its source line relative to the Ladle
-project. Run diagnosis from the original working directory with the capture SDK installed. Its
-rerun command selects the story recorded in the sidecar and writes its viewports to fresh temporary output.
+project. For replay with the standalone capture preview, install this CLI from
+`github:visualtests-dev/sdk#cli`. Run diagnosis from the original working directory with the
+capture SDK installed. The rerun command selects the story recorded in the sidecar and writes
+its viewports to fresh temporary output.
 It uses the current contents of the build or server. When using a shared artifact, check its recorded source before executing the command. A command
 uses a checkout-relative build path (including local filesystem links) or a loopback server at its root URL.
 The text report escapes terminal control characters. A Ladle story or build selector containing
