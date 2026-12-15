@@ -5001,7 +5001,6 @@ async function uploadCommand(dir, values, deps) {
 			sdk: deps.sdk
 		});
 		const failOnChanges = values["fail-on-changes"] === true;
-		let polledForResult = false;
 		let build;
 		try {
 			build = await uploadShard({
@@ -5014,7 +5013,6 @@ async function uploadCommand(dir, values, deps) {
 				sleep: deps.sleep,
 				log: deps.out,
 				onBuild: (latest) => {
-					polledForResult = true;
 					seen.build = latest;
 				},
 				onFinalized: (finalized) => {
@@ -5034,11 +5032,14 @@ async function uploadCommand(dir, values, deps) {
 				timedOut: true
 			};
 		}
+		const refusal = build.rerun?.refused;
+		if (failOnChanges && !values["no-wait"] && build.status === "pending" && refusal) return {
+			...failed(`error: build #${build.number} could not reuse shards (${refusal}). Re-run all jobs to get a comparison result. Until then, --fail-on-changes can't pass it.`),
+			...seen
+		};
 		const changes = await report(client, build, seen.reviewUrl, deps);
-		const resultUnknown = failOnChanges && polledForResult && build.status === "pending";
-		if (resultUnknown) deps.err("error: its result isn't known yet, so --fail-on-changes can't pass it");
 		return {
-			code: resultUnknown ? 2 : exitCode(build, failOnChanges),
+			code: exitCode(build, failOnChanges),
 			build,
 			...seen.reviewUrl && { reviewUrl: seen.reviewUrl },
 			...changes && { changes }
