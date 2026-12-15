@@ -32,7 +32,7 @@ jobs:
         if: >-
           success() && github.actor != 'dependabot[bot]' &&
           (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: visualtests-dev/action@8e143e8f10ba6c5b48717f43f5ddf568dc523d63
+        uses: visualtests-dev/action@5c1b229deea0b72409518329d771d665c1c42f06
         with:
           suite: cards
           require-sidecars: true
