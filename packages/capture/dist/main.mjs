@@ -893,6 +893,8 @@ z.object({
 		repositories: z.number().int().nonnegative()
 	}),
 	all_time: UsageTotalsSchema,
+	/** A completed upload included screenshots, even if the usage copy is still being retried. */
+	has_screenshot_history: z.boolean().optional(),
 	/** This month's screenshots against the free monthly allowance. */
 	free: z.object({
 		allowance: z.number().int().nonnegative(),
@@ -900,6 +902,8 @@ z.object({
 		remaining: z.number().int().nonnegative(),
 		over: z.number().int().nonnegative()
 	}),
+	/** The paid credit ledger balance, excluding free screenshots. Older services omit it. */
+	credit_balance: z.number().int().optional(),
 	/** Pull requests built in the last `INBOX_DAYS` whose latest build of some suite awaits review. */
 	pulls_awaiting_review: z.number().int().nonnegative(),
 	/** Slugs of repositories whose pull requests couldn't be read just now: not in `pulls_awaiting_review`. */
