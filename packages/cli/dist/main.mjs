@@ -1750,6 +1750,22 @@ const orgsBillingPortal = {
 		"billing_unavailable"
 	]
 };
+const orgsSsoPortal = {
+	id: "orgs.sso.portal",
+	method: "POST",
+	path: "/v1/orgs/{org}/sso/portal",
+	summary: "Open WorkOS SSO setup for a linked Enterprise organization. Owners and admins only.",
+	access: "session",
+	params: organizationParams,
+	response: RedirectSchema,
+	status: [200],
+	errors: [
+		"organization_not_found",
+		"forbidden",
+		"sso_not_configured",
+		"sso_unavailable"
+	]
+};
 const orgsBillingAutoTopUp = {
 	id: "orgs.billing.auto-top-up",
 	method: "POST",
@@ -2160,6 +2176,7 @@ const endpoints = {
 	"orgs.billing": orgsBilling,
 	"orgs.billing.checkout": orgsBillingCheckout,
 	"orgs.billing.portal": orgsBillingPortal,
+	"orgs.sso.portal": orgsSsoPortal,
 	"orgs.billing.auto-top-up": orgsBillingAutoTopUp,
 	"suites.settings.get": suitesSettingsGet,
 	"repos.suites.settings.get": inRepository(suitesSettingsGet, "repos.suites.settings.get"),
