@@ -950,7 +950,9 @@ const OrgPullSchema = z.object({
 	* When it was accepted: its latest builds are all accepted or passed, with at least one accepted,
 	* and this is when the last of them got there. Null otherwise.
 	*/
-	accepted_at: z.number().int().nullable()
+	accepted_at: z.number().int().nullable(),
+	/** When the last decision was made on fully reviewed latest builds. Returned for completed reviews. */
+	review_finished_at: z.number().int().optional()
 });
 z.object({
 	pulls: z.array(OrgPullSchema),
@@ -958,7 +960,7 @@ z.object({
 	next_cursor: z.string().nullable(),
 	/** Slugs of repositories whose pull requests couldn't be read just now: missing from this page. */
 	unavailable_repositories: z.array(z.string())
-});
+}).extend({ pulls: z.array(OrgPullSchema.required({ review_finished_at: true })) });
 /** Who a credential is, for the UI's header and links. */
 const SessionViewSchema = z.object({
 	org: z.object({
@@ -1735,7 +1737,7 @@ const organizationManagementErrors = [
 [...organizationManagementErrors];
 [...organizationManagementErrors];
 ({ ...organizationParams }), z.string().regex(/^tok[a-z0-9]+$/), [...organizationManagementErrors];
-z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.string().regex(/^(\d{1,15}):([\w-]{1,64}):([1-9]\d{0,9})$/).optional(), lenientInteger("Pull requests per page, 1 to 50 (default 20).", (n) => n >= 1 && n <= 50);
+z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.enum(["true", "false"]).optional().transform((value) => value === "true"), SlugSchema.optional(), z.string().regex(/^(\d{1,15}):([\w-]{1,64}):([1-9]\d{0,9})$/).optional(), lenientInteger("Pull requests per page, 1 to 50 (default 20).", (n) => n >= 1 && n <= 50);
 /** The same endpoint under `/v1/repos/{org}/{repo}`, which a person's session can call. */
 function inRepository(endpoint, id) {
 	return {
