@@ -2298,7 +2298,8 @@ const endpoints = {
 		errors: [
 			"github_identity_required",
 			"installation_not_found",
-			"installation_not_yours"
+			"installation_not_yours",
+			"github_unavailable"
 		]
 	},
 	"github.installations.link": {
@@ -2317,6 +2318,7 @@ const endpoints = {
 			"installation_not_yours",
 			"installation_inactive",
 			"installation_linked",
+			"github_unavailable",
 			"intake_paused",
 			"forbidden",
 			"organization_not_found",
