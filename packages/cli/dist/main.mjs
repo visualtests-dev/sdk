@@ -1280,6 +1280,87 @@ function parseRect(raw) {
 		h
 	] : null;
 }
+// ../shared/src/api/organization-management.ts
+const AssignableRoleSchema = z.enum([
+	"viewer",
+	"member",
+	"admin"
+]);
+const RoleSchema = z.enum([
+	"viewer",
+	"member",
+	"admin",
+	"owner"
+]);
+const Id = z.string().min(1).max(128);
+const OrganizationMembersSchema = z.object({
+	mode: z.enum([
+		"invite",
+		"directory",
+		"unavailable"
+	]),
+	roles: z.array(AssignableRoleSchema),
+	members: z.array(z.object({
+		id: Id,
+		name: z.string().nullable(),
+		email: z.email(),
+		role: RoleSchema.nullable(),
+		directory_managed: z.boolean(),
+		editable: z.boolean()
+	})),
+	invitations: z.array(z.object({
+		id: Id,
+		email: z.email(),
+		role: RoleSchema.nullable(),
+		state: z.enum(["pending", "expired"]),
+		editable: z.boolean()
+	}))
+});
+const MembershipChangeSchema = z.discriminatedUnion("action", [
+	z.object({
+		action: z.literal("invite"),
+		email: z.email().max(254),
+		role: AssignableRoleSchema
+	}),
+	z.object({
+		action: z.literal("resend"),
+		id: Id
+	}),
+	z.object({
+		action: z.literal("cancel"),
+		id: Id
+	}),
+	z.object({
+		action: z.literal("role"),
+		id: Id,
+		role: AssignableRoleSchema
+	}),
+	z.object({
+		action: z.literal("remove"),
+		id: Id
+	})
+]);
+const ApiKeyScopeSchema = z.enum(["upload", "review"]);
+const CreateApiKeySchema = z.object({
+	name: z.string().trim().min(1).max(80),
+	repository: z.string().min(1).max(128),
+	scopes: z.array(ApiKeyScopeSchema).min(1).max(2)
+});
+const ApiKeySchema = z.object({
+	id: Id,
+	name: z.string().nullable(),
+	repository: z.string(),
+	creator: z.string(),
+	scopes: z.array(ApiKeyScopeSchema),
+	created_at: z.number().int(),
+	last_used_at: z.number().int().nullable()
+});
+const ApiKeysSchema = z.object({ keys: z.array(ApiKeySchema) });
+const CreatedApiKeySchema = z.object({
+	key: ApiKeySchema,
+	secret: z.string()
+});
+const ManagementResultSchema = z.object({ ok: z.literal(true) });
 const buildId = {
 	schema: z.string().regex(/^b_[0-9a-f]{32}$/, "a build id: b_ and 32 hex digits"),
 	description: "The build's id, `b_` and 32 hex digits.",
@@ -1348,12 +1429,6 @@ const FinalizeResultSchema = z.object({
 	review_url: z.url().optional()
 });
 const LogoutResultSchema = z.object({ signed_out: z.literal(true) });
-const RoleSchema = z.enum([
-	"viewer",
-	"member",
-	"admin",
-	"owner"
-]);
 const BillingKindSchema = z.enum(["self_serve", "enterprise"]);
 /** The signed-in person: who they are, their organizations and roles, and each one's repositories. */
 const MeSchema = z.object({
@@ -1752,6 +1827,87 @@ const orgsBillingPortal = {
 		"no_billing_customer",
 		"billing_unavailable"
 	]
+};
+const organizationManagementErrors = [
+	"organization_not_found",
+	"organization_suspended",
+	"forbidden",
+	"management_unavailable"
+];
+const orgsMembers = {
+	id: "orgs.members",
+	method: "GET",
+	path: "/v1/orgs/{org}/members",
+	summary: "List an organization's managed members and outstanding invitations. Owners and admins only.",
+	access: "session",
+	params: organizationParams,
+	response: OrganizationMembersSchema,
+	status: [200],
+	errors: organizationManagementErrors
+};
+const orgsMembersChange = {
+	id: "orgs.members.change",
+	method: "POST",
+	path: "/v1/orgs/{org}/members",
+	summary: "Manage an organization's invitations, member roles, and access. Owners and admins only.",
+	access: "session",
+	params: organizationParams,
+	body: MembershipChangeSchema,
+	response: ManagementResultSchema,
+	status: [200],
+	errors: [
+		...organizationManagementErrors,
+		"not_found",
+		"membership_conflict"
+	]
+};
+const orgsApiKeys = {
+	id: "orgs.api-keys",
+	method: "GET",
+	path: "/v1/orgs/{org}/api-keys",
+	summary: "List active repository API keys without secrets. Owners and admins only.",
+	access: "session",
+	params: organizationParams,
+	response: ApiKeysSchema,
+	status: [200],
+	errors: organizationManagementErrors
+};
+const orgsApiKeysCreate = {
+	id: "orgs.api-keys.create",
+	method: "POST",
+	path: "/v1/orgs/{org}/api-keys",
+	summary: "Create a repository API key and return its secret once. Owners and admins only.",
+	access: "session",
+	params: organizationParams,
+	body: CreateApiKeySchema,
+	response: CreatedApiKeySchema,
+	status: [201],
+	errors: [
+		...organizationManagementErrors,
+		"repository_not_found",
+		"repository_disabled"
+	]
+};
+const orgsApiKeysRevoke = {
+	id: "orgs.api-keys.revoke",
+	method: "DELETE",
+	path: "/v1/orgs/{org}/api-keys/{key}",
+	summary: "Revoke a repository API key. Owners and admins only.",
+	access: "session",
+	params: {
+		...organizationParams,
+		key: {
+			schema: z.string().regex(/^tok[a-z0-9]+$/),
+			description: "API key identifier.",
+			invalid: {
+				code: "not_found",
+				message: () => "No such API key."
+			}
+		}
+	},
+	response: ManagementResultSchema,
+	status: [200],
+	errors: [...organizationManagementErrors, "not_found"]
 };
 const orgsSsoPortal = {
 	id: "orgs.sso.portal",
@@ -2179,6 +2335,11 @@ const endpoints = {
 	"orgs.billing": orgsBilling,
 	"orgs.billing.checkout": orgsBillingCheckout,
 	"orgs.billing.portal": orgsBillingPortal,
+	"orgs.members": orgsMembers,
+	"orgs.members.change": orgsMembersChange,
+	"orgs.api-keys": orgsApiKeys,
+	"orgs.api-keys.create": orgsApiKeysCreate,
+	"orgs.api-keys.revoke": orgsApiKeysRevoke,
 	"orgs.sso.portal": orgsSsoPortal,
 	"orgs.billing.auto-top-up": orgsBillingAutoTopUp,
 	"suites.settings.get": suitesSettingsGet,
