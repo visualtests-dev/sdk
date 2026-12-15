@@ -5,15 +5,21 @@ writes each screenshot as a PNG with a small sidecar file beside it (its name, i
 browser details); `visualtests upload <dir>` sends them. Capture writes locally. It can fetch images
 again to detect animation. Playwright's sharding and retries work as usual.
 
-Upload the whole suite, though: a build is the suite's complete set. Playwright empties
-`test-results` at the start of every run, so after a run of only some tests (`--last-failed`,
-`--grep`) it holds only their screenshots, and a build uploaded from it reports every other
-screenshot as removed. Re-run the whole suite before uploading. An empty first build always fails.
-An entirely empty sharded build fails pending review if it would remove even one screenshot.
-It passes against an already empty baseline.
-By default, partial runs that remove at least 20 screenshots and more than 10% of the reference
-also require approval. For a deliberate cleanup, pass `--allow-removals` on every shard to skip
-the removal hold.
+A full upload describes the entire suite. Playwright clears the default `test-results` directory
+when a filtered run starts. If projects set separate `outputDir` values, upload only the selected
+projects' output. If you selected several projects, collect their captures and sidecars in a fresh
+directory. For `--last-failed`, keep the previous run's `.last-run.json` in place.
+To review a filtered run on a pull request, add `--subset` to the upload and use the usual suite
+name. Check `visualtests upload --help` for `--subset`. If your npm version lacks the flag, install
+the CLI preview from `github:visualtests-dev/sdk#cli`. The subset compares the screenshots you
+submitted with the same reference a full upload would use.
+Names outside the selection are skipped, and new names still appear as additions.
+
+Keep the full test run and upload on the default branch to maintain the suite's baseline.
+If you require a full-suite check on pull requests, keep running that full job there too. Subset
+reviews have their own link and GitHub check. When sharding, use the same mode on every shard.
+An empty subset fails. Use `--allow-removals` only for intentional removals from a full suite.
+See the [subset builds guide](https://visualtests.dev/docs/#subset-builds) for examples and review coverage.
 
 Every screenshot is:
 
