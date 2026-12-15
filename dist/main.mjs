@@ -424,6 +424,7 @@ const GitHubContextSchema = z.object({
 });
 const CreateBuildSchema = z.object({
 	suite: SuiteSchema,
+	mode: z.enum(["full", "subset"]).optional(),
 	allow_mass_removal: z.boolean().optional(),
 	commit: CommitShaSchema,
 	branch: BranchSchema,
@@ -455,6 +456,9 @@ const CreateBuildSchema = z.object({
 }).refine((build) => build.rerun_of === void 0 || build.nonce !== void 0 && build.nonce !== build.rerun_of, {
 	message: "rerun_of needs a nonce of this build's own, other than the one it names",
 	path: ["rerun_of"]
+}).refine((build) => build.mode !== "subset" || !build.allow_mass_removal, {
+	message: "allow_mass_removal is only available for full builds",
+	path: ["allow_mass_removal"]
 });
 /**
 * A screenshot as registered: within the pixel limit too, which is refused here rather than when
@@ -698,7 +702,7 @@ const ReferenceReasonSchema = z.discriminatedUnion("code", [
 function referenceExplanation(suite, reason) {
 	switch (reason.code) {
 		case "first_build_of_suite": {
-			const first = `First recorded build of suite "${suite}". Screenshots are counted as added.`;
+			const first = `No full build recorded for suite "${suite}". Screenshots are counted as added.`;
 			if (!reason.other_suites.length) return first;
 			return `${first} Other suites in this repository include ${reason.other_suites.map((name) => `"${name}"`).join(", ")}. ${reason.suggested_suite ? `Did you mean --suite ${reason.suggested_suite}?` : "Check the suite name and repository if you expected a reference."}`;
 		}
@@ -722,6 +726,10 @@ const BuildSchema = z.object({
 	/** The SDK that created the build, when it identified itself. */
 	client: SdkClientSchema.optional(),
 	status: z.enum(BUILD_STATUSES),
+	/** Present only for an explicitly selected upload. */
+	mode: z.literal("subset").optional(),
+	/** Full reference size for a completed subset, when it had a reference. */
+	reference_screenshots: z.number().int().nonnegative().optional(),
 	/** Why a build failed, when it did. */
 	error: z.string().nullable(),
 	reference_build_id: z.string().nullable(),
@@ -747,12 +755,25 @@ const BuildSchema = z.object({
 	finalized_at: z.number().int().nullable(),
 	completed_at: z.number().int().nullable()
 });
+/** Number of screenshots submitted by the build. */
+function screenshotTotal(counts) {
+	return counts.unchanged + counts.changed + counts.added;
+}
 /** Number of names present in the reference, including names absent from this build. */
 function referenceSize(counts) {
 	return counts.removed + counts.changed + counts.unchanged;
 }
 function removalWarning(counts) {
 	return `${counts.removed} of ${referenceSize(counts)} screenshots would be removed. Check for a filtered or incomplete run. If intended, approve the changes in the review or upload a new build with --allow-removals.`;
+}
+/** Describe subset coverage without treating new names as matches or skipped names as results. */
+function subsetCoverage(build) {
+	if (build.mode !== "subset") return void 0;
+	if (build.completed_at === null) return "Subset build";
+	const matched = build.counts.changed + build.counts.unchanged;
+	const selected = screenshotTotal(build.counts);
+	if (selected === 0) return "Subset build";
+	return build.reference_screenshots === void 0 ? `Subset build · ${selected} selected` : `Subset build · ${selected} selected · ${matched} of ${build.reference_screenshots} reference names matched`;
 }
 /** One screenshot's current decision. */
 const DecisionViewSchema = z.object({
@@ -909,7 +930,8 @@ const OrgBuildRefSchema = z.object({
 	/** Its pull request; null for a branch build. */
 	pr: z.number().int().positive().nullable(),
 	branch: z.string(),
-	created_at: z.number().int()
+	created_at: z.number().int(),
+	mode: BuildSchema.shape.mode
 });
 const OrgSummarySchema = z.object({
 	org: z.object({
@@ -2181,7 +2203,9 @@ const endpoints = {
 			"too_many_screenshots",
 			"manifest_budget_exceeded",
 			"credits_exhausted",
-			"registration_unavailable"
+			"registration_unavailable",
+			"pr_mismatch",
+			"ref_mismatch"
 		]
 	},
 	"packs.upload": {
@@ -2213,7 +2237,9 @@ const endpoints = {
 			"build_closed",
 			"bad_pack",
 			"build_upload_budget_exceeded",
-			"registration_required"
+			"registration_required",
+			"pr_mismatch",
+			"ref_mismatch"
 		]
 	},
 	"shards.finalize": {
@@ -2232,7 +2258,9 @@ const endpoints = {
 			"build_closed",
 			"shard_finalized",
 			"shard_not_registered",
-			"images_missing"
+			"images_missing",
+			"pr_mismatch",
+			"ref_mismatch"
 		]
 	},
 	"auth.logout": {
@@ -4584,9 +4612,11 @@ async function uploadShard(options) {
 		nonce: options.build.nonce ?? crypto.randomUUID(),
 		screenshots: entries.length || void 0
 	});
+	const mode = options.build.mode ?? "full";
+	if ((created.mode ?? "full") !== mode) throw new Error(`The service did not confirm the requested ${mode} upload mode`);
 	options.onBuild?.(created);
 	const reference = created.reference_reason ? referenceExplanation(created.suite, created.reference_reason) : `reference ${created.reference_build_id ?? "none"}`;
-	log(`Build #${created.number} (${created.id}), ${reference}`);
+	log(`${created.mode === "subset" ? "Subset build" : "Build"} #${created.number} (${created.id}), ${reference}`);
 	const { missing } = await client.register(created.id, shard, entries);
 	try {
 		await uploadMissing(client, created.id, screenshots, missing, log);
@@ -4890,6 +4920,7 @@ function printUploadPreview(scan, input, shard, json, out) {
 		return;
 	}
 	out(`Suite ${build.suite} on ${build.branch} at ${build.commit}, PR ${build.pr ?? "none"}, ${ancestors.length} ancestors`);
+	if (build.mode === "subset") out("Subset build · only these screenshots will be compared");
 	out(`Shard ${shard} (0-based, ${build.shards} total), nonce ${build.nonce}`);
 	out(`${screenshots.length} screenshots (${preview.unstable} unstable), ${source.sidecar} from sidecars, ${source.raw} raw PNGs, ${source.skipped} skipped`);
 	out(`Up to ${preview.maxPacks} pack(s) and ${preview.imageBytes} bytes of PNG data if all ${images.length} distinct images are missing`);
@@ -4905,6 +4936,7 @@ async function uploadCommand(dir, values, deps) {
 			error
 		};
 	};
+	if (values.subset && values["allow-removals"]) return failed("--allow-removals is only available for full builds");
 	let api;
 	try {
 		api = apiOrigin(values.api, deps.env.VISUALTESTS_API);
@@ -4950,6 +4982,7 @@ async function uploadCommand(dir, values, deps) {
 			} } : {},
 			ancestors: values.ancestor ?? git?.ancestors ?? [],
 			shards: flags.shards,
+			...values.subset && { mode: "subset" },
 			...values["allow-removals"] && { allow_mass_removal: true },
 			nonce: flags.nonce,
 			...flags.rerunOf === void 0 ? {} : { rerun_of: flags.rerunOf }
@@ -5086,7 +5119,7 @@ function stillRunning(build, reviewUrl, minutes, failOnChanges, deps) {
 function summary(build) {
 	const { unchanged, changed, added, removed } = build.counts;
 	const detail = build.error ? `: ${build.error}` : "";
-	return `Build #${build.number} ${build.status}${detail} (${changed} changed, ${added} added, ${removed} removed, ${unchanged} unchanged)`;
+	return `${build.mode === "subset" ? "Subset build" : "Build"} #${build.number} ${build.status}${detail} (${changed} changed, ${added} added, ${removed} removed, ${unchanged} unchanged)`;
 }
 /** One line per changed screenshot: how many pixels changed, where, or why it wasn't compared. */
 function changeLines(results) {
@@ -5109,6 +5142,8 @@ function changedEntries(results) {
 */
 async function report(client, build, reviewUrl, deps) {
 	deps.out(reviewUrl ? `Review: ${reviewUrl}` : `Build ID: ${build.id}`);
+	const coverage = subsetCoverage(build);
+	if (coverage) deps.out(coverage);
 	deps.out(summary(build));
 	const inherited = build.rerun?.inherited_shards ?? [];
 	if (inherited.length) deps.out(`Reused ${shardList(inherited)} from build #${build.rerun?.build_number}, the previous attempt`);
@@ -5193,6 +5228,7 @@ Upload options:
   --share-rerun          include the local Playwright test selector in the upload
   --dry-run              preview the upload locally; add --json for its machine-readable manifest
   --require-sidecars     upload only screenshots identified by visualtests metadata
+  --subset              compare only the screenshots in this upload
   --allow-removals       allow this build to remove a large part of its reference suite
   --fail-on-changes      exit 1 when the build needs review
 
@@ -5316,6 +5352,7 @@ function parse(argv) {
 			timeout: { type: "string" },
 			"no-wait": { type: "boolean" },
 			"fail-on-changes": { type: "boolean" },
+			subset: { type: "boolean" },
 			"allow-removals": { type: "boolean" },
 			"require-sidecars": { type: "boolean" },
 			"dry-run": { type: "boolean" },
