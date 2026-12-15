@@ -65,8 +65,12 @@ jobs:
               continue
             fi
             if ! versions="$(npm view "$name" versions --json)"; then
-              echo "::error::Couldn't ask npm which versions of $name are published."
-              exit 1
+              if jq -e '.error.code == "E404"' <<<"$versions" >/dev/null; then
+                versions='[]'
+              else
+                echo "::error::Couldn't ask npm which versions of $name are published."
+                exit 1
+              fi
             fi
             if jq -e --arg v "$version" '[.] | flatten | index($v) != null' <<<"$versions" >/dev/null; then
               echo "$name@$version is already on npm."
@@ -124,6 +128,11 @@ jobs:
             # Checked again: an earlier attempt of this run may have published it.
             if npm view "$name" versions --json | jq -e --arg v "$version" '[.] | flatten | index($v) != null' >/dev/null; then
               echo "$name@$version is already on npm."
+            elif [ "$name" = '@visualtests/playwright' ] &&
+              ! npm view @visualtests/capture@latest version --json |
+                jq -e 'strings | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")' >/dev/null; then
+              echo "::error::Publish @visualtests/capture before releasing the Playwright SDK without the capture executable."
+              failed=1
             elif ! current; then
               break
             elif (cd "$dir" && npm publish --access public --provenance); then

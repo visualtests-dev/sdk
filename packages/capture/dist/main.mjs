@@ -1,15 +1,17 @@
+import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
-import { chromium } from "@playwright/test";
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { parseArgs, toUSVString } from "node:util";
 import { z } from "zod";
+import { caseFold } from "unicode-case-folding";
+import { lstatSync } from "node:fs";
 import { arch, platform, release } from "node:os";
 import { decode } from "@jimp/pngjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { clearTimeout, setTimeout } from "node:timers";
-import { toUSVString } from "node:util";
-import { caseFold } from "unicode-case-folding";
-import { lstatSync } from "node:fs";
 import { createServer } from "node:http";
+import { chromium } from "playwright";
 const AutoTopUpAmount = z.number().int().min(2500).max(99999999);
 const AutoTopUpSetupSchema = z.object({
 	amount: AutoTopUpAmount,
@@ -1273,6 +1275,8 @@ const BillingKindSchema = z.enum(["self_serve", "enterprise"]);
 z.object({
 	/** The GitHub App for this environment, when configured. */
 	github_app_slug: z.string().optional(),
+	/** The upload origin when it is configured separately from the browser app. */
+	api_url: z.url().optional(),
 	user: z.object({
 		id: z.string(),
 		login: z.string(),
@@ -1332,7 +1336,7 @@ const repositoryParams = {
 z.object({
 	org: z.string().regex(/^[a-z0-9-]{1,40}$/),
 	/** "owner/name", as GitHub would report it. */
-	repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+	repo: z.string().regex(/^[\w.-]+\/(?!\.{1,2}$)[\w.-]+$/),
 	/** The GitHub repository id an OIDC token's `repository_id` claim would carry. */
 	github_repository_id: z.string().regex(/^[0-9]{1,20}$/).optional(),
 	scopes: z.array(z.enum(["upload", "review"])).default(["upload", "review"]),
@@ -1367,6 +1371,7 @@ z.object({
 	org_id: z.string(),
 	repo_id: z.string(),
 	github_repository_id: z.string(),
+	review_url: z.url(),
 	/** The only place the token's secret ever appears. */
 	token: z.string()
 });
@@ -1764,7 +1769,7 @@ SidecarEntrySchema.extend({
 	/** Local Ladle story identity and capture settings. Never uploaded. */
 	ladle: LadleCaptureSchema.optional().catch(void 0)
 });
-// src/agent.ts
+// ../playwright/src/agent.ts
 /** Bounded origins for media intersecting the captured surface. */
 function externalMediaSource(crop, fullPage, limit) {
 	return `(({ crop, fullPage, limit }) => {
@@ -2740,7 +2745,67 @@ const WATCH_PAGE = `(() => {
 })();`;
 /** The first error `WATCH_PAGE` recorded, uncaught ones first, or "". */
 const FIRST_ERROR = `(window.__visualtestsUncaught || [])[0] || (window.__visualtestsErrors || [])[0] || ""`;
-// src/png.ts
+// ../playwright/src/ladle-output.ts
+/** Stage on the destination volume. Both ".vt/new" and ".vt/old" are as short as "stories",
+* including the separator, so a suite that fits at its final path also fits while it is moved. */
+async function publishLadleSuite(outDir, render) {
+	const live = join(outDir, "stories");
+	const work = join(outDir, ".vt");
+	const stage = join(work, "new");
+	const backup = join(work, "old");
+	await mkdir(dirname(live), { recursive: true });
+	await mkdir(work);
+	let state = "staging";
+	try {
+		await writeFile(join(work, LADLE_CAPTURE_MARKER), "");
+		await mkdir(stage);
+		const complete = await render(stage);
+		const previous = lstatSync(live, { throwIfNoEntry: false });
+		if (!complete && previous) return { published: false };
+		if (previous) {
+			await rename(live, backup);
+			state = "backed-up";
+		}
+		try {
+			await rename(stage, live);
+		} catch (error) {
+			if (previous) {
+				await rename(backup, live);
+				state = "staging";
+			}
+			throw error;
+		}
+		state = "published";
+	} finally {
+		if (state === "staging") {
+			await rm(stage, {
+				recursive: true,
+				force: true
+			});
+			await rm(work, {
+				recursive: true,
+				force: true
+			});
+		}
+	}
+	try {
+		await rm(backup, {
+			recursive: true,
+			force: true
+		});
+		await rm(work, {
+			recursive: true,
+			force: true
+		});
+		return { published: true };
+	} catch (error) {
+		return {
+			published: true,
+			cleanupWarning: `Published ${live}. Cleanup of ${work} failed: ${error.message}. Move the remaining workspace outside the output before retrying or uploading.`
+		};
+	}
+}
+// ../playwright/src/png.ts
 /** Restrict @jimp/pngjs to the bounded, non-interlaced 8-bit formats used for screenshots.
 * Its synchronous decoder caps inflation at the scanline size for non-interlaced images. */
 function decodePng(bytes) {
@@ -2839,7 +2904,7 @@ function frameMotion(first, second, ignore) {
 	if (pixelsDifferOutside(a, b, ignore)) return "outside_ignore";
 	return pixelsDifferOutside(a, b, []) ? "ignored_only" : "none";
 }
-// src/rects.ts
+// ../playwright/src/rects.ts
 /** Top-left corner of the PNG in document CSS pixels. Playwright snaps locator edges
 * within 0.001 CSS px of an integer and encloses the rest in whole CSS pixels. */
 function documentOrigin(frame) {
@@ -2870,7 +2935,7 @@ function toIgnoreRects(boxes, frame) {
 	}
 	return rects;
 }
-// src/sidecar.ts
+// ../playwright/src/sidecar.ts
 /** The sidecar beside a screenshot: `<outDir>/<name>.png.visualtests.json`. */
 function sidecarPath(outDir, name) {
 	return join(outDir, `${name}.png${SIDECAR_SUFFIX}`);
@@ -2940,7 +3005,7 @@ async function namesLike(outDir, name) {
 function screenshotStem(file) {
 	return /^(.+)\.png(\.visualtests\.json)?$/.exec(file)?.[1];
 }
-// src/stabilize.ts
+// ../playwright/src/stabilize.ts
 const ignoreError = () => {};
 /** Strip credentials, query strings, fragments and data payloads from a URL before reporting it. */
 function sanitizeUrl(raw) {
@@ -3201,7 +3266,7 @@ async function freeze(page, options = {}) {
 	} else await page.clock.setFixedTime(time);
 	if (options.random !== false) await page.addInitScript({ content: seededRandom(options.random ?? 1) });
 }
-// src/screenshot.ts
+// ../playwright/src/screenshot.ts
 /** Characters Windows doesn't allow in a file name; `/` separates folders everywhere. */
 const NOT_ON_WINDOWS = /[:*?<>|\\"]/;
 function screenshotNameError(name) {
@@ -3260,7 +3325,17 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 			const before = await measure(true);
 			const externalMedia = await externalMediaInCapture(page, before.crop ?? null, fullPage);
 			const bytes = await surface.screenshot(mask);
-			const [width, height] = pngDimensions(bytes);
+			const png = readPngHeader(bytes);
+			if (!png.ok) {
+				const fix = fullPage ? "Set fullPage: false to capture the viewport (for Ladle, set it in the story's meta.visualtests), or reduce the viewport or device scale." : "Reduce the viewport, target size or device scale.";
+				await writeCapture(outDir, diskName, bytes, { ignore: [] }, options.test, name);
+				throw new Error(`${name}: ${png.error}. ${fix}`);
+			}
+			const { width, height } = png.header;
+			if (bytes.length > LIMITS.maxPngBytes) {
+				await writeCapture(outDir, diskName, bytes, { ignore: [] }, options.test, name);
+				throw new Error(`${name}: ${width}x${height} PNG is ${bytes.length} bytes, over the ${LIMITS.maxPngBytes} byte limit. Capture a smaller area or reduce the device scale.`);
+			}
 			const rects = (measurement) => {
 				const { masks, boxes, scrollX, scrollY, dpr } = measurement;
 				const frame = {
@@ -3395,11 +3470,6 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 function checkIgnoreLimit(name, ignore) {
 	if (ignore.length > LIMITS.ignoreRectsPerScreenshot) throw new Error(`${name}: ${ignore.length} ignore rectangles; the service accepts ${LIMITS.ignoreRectsPerScreenshot}. Mask a common parent instead`);
 }
-/** Playwright returns a PNG, whose IHDR chunk always starts at byte 16: width, then height. */
-function pngDimensions(bytes) {
-	const ihdr = new DataView(bytes.buffer, bytes.byteOffset + 16, 8);
-	return [ihdr.getUint32(0), ihdr.getUint32(4)];
-}
 /** Format unfrozen animated images for sidecar metadata, advising the caller to mask them. */
 function formatAnimatedImagesMeta(images) {
 	const unfrozen = images.filter((image) => !image.frozen);
@@ -3483,67 +3553,7 @@ function captureEnvironment(page, width, height, scale, renderer) {
 		renderer
 	};
 }
-// src/ladle-output.ts
-/** Stage on the destination volume. Both ".vt/new" and ".vt/old" are as short as "stories",
-* including the separator, so a suite that fits at its final path also fits while it is moved. */
-async function publishLadleSuite(outDir, render) {
-	const live = join(outDir, "stories");
-	const work = join(outDir, ".vt");
-	const stage = join(work, "new");
-	const backup = join(work, "old");
-	await mkdir(dirname(live), { recursive: true });
-	await mkdir(work);
-	let state = "staging";
-	try {
-		await writeFile(join(work, LADLE_CAPTURE_MARKER), "");
-		await mkdir(stage);
-		const complete = await render(stage);
-		const previous = lstatSync(live, { throwIfNoEntry: false });
-		if (!complete && previous) return { published: false };
-		if (previous) {
-			await rename(live, backup);
-			state = "backed-up";
-		}
-		try {
-			await rename(stage, live);
-		} catch (error) {
-			if (previous) {
-				await rename(backup, live);
-				state = "staging";
-			}
-			throw error;
-		}
-		state = "published";
-	} finally {
-		if (state === "staging") {
-			await rm(stage, {
-				recursive: true,
-				force: true
-			});
-			await rm(work, {
-				recursive: true,
-				force: true
-			});
-		}
-	}
-	try {
-		await rm(backup, {
-			recursive: true,
-			force: true
-		});
-		await rm(work, {
-			recursive: true,
-			force: true
-		});
-		return { published: true };
-	} catch (error) {
-		return {
-			published: true,
-			cleanupWarning: `Published ${live}. Cleanup of ${work} failed: ${error.message}. Move the remaining workspace outside the output before retrying or uploading.`
-		};
-	}
-}
-// src/serve.ts
+// ../playwright/src/serve.ts
 const TYPES = {
 	".html": "text/html; charset=utf-8",
 	".js": "text/javascript; charset=utf-8",
@@ -3613,7 +3623,14 @@ async function respond(root, request, response, refuse) {
 		response.end("not found");
 	}
 }
-// src/ladle.ts
+// ../playwright/src/ladle.ts
+const ViewportSchema = z.object({
+	name: z.string().regex(/^[\w.-]+$/),
+	width: z.number().int().positive(),
+	height: z.number().int().positive(),
+	/** Device pixels per CSS pixel (default 1). */
+	deviceScaleFactor: z.number().positive().optional()
+});
 const DEFAULT_VIEWPORTS = [{
 	name: "desktop",
 	width: 1280,
@@ -3638,12 +3655,7 @@ const StoryOptionsSchema = z.object({
 	/** Don't capture this story; a string says why. */
 	skip: z.union([z.boolean(), z.string()]).optional(),
 	/** Viewport names from the capture's list, or viewports of the story's own. */
-	viewports: z.array(z.union([z.string(), z.object({
-		name: z.string().regex(/^[\w.-]+$/),
-		width: z.number().int().positive(),
-		height: z.number().int().positive(),
-		deviceScaleFactor: z.number().positive().optional()
-	})])).min(1).optional(),
+	viewports: z.array(z.union([z.string(), ViewportSchema])).min(1).optional(),
 	/** Selectors painted over and ignored by the comparison. */
 	mask: z.array(z.string()).optional(),
 	/** Selectors ignored by the comparison but left visible. */
@@ -3665,10 +3677,10 @@ const MetaJsonSchema = z.object({ stories: z.record(z.string(), z.object({
 * A story that throws, renders nothing, can't be found or never finishes rendering is reported in
 * `failed` with the reason. A failed refresh preserves the old suite. A first capture keeps successful stories.
 */
-async function captureLadle(options) {
+async function runLadleCapture(options, launchBrowser) {
 	const log = options.log ?? (() => {});
 	checkSource(options);
-	const browser = options.browser ?? await chromium.launch();
+	const browser = options.browser ?? await launchBrowser();
 	let server;
 	try {
 		server = options.buildDir ? await serveStatic(options.buildDir) : void 0;
@@ -4014,4 +4026,206 @@ async function pool(items, limit, work) {
 	const results = await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
 	for (const result of results) if (result.status === "rejected") throw result.reason;
 }
-export { freeze as a, captureScreenshot as i, listLadleCaptures as n, ReportableCaptureRerunSchema as o, validateLadleShard as r, displayLine as s, captureLadle as t };
+// src/cli.ts
+const CAPTURE_USAGE = `Usage:
+  visualtests-capture ladle <url|build dir> --out <dir> [options]
+  visualtests-capture ladle <url|build dir> --list [--json] [options]
+  visualtests-capture install [--with-deps]
+
+Install the bundled Playwright version's Chromium headless shell before capturing.
+Use --with-deps to also install its system dependencies on CI.
+
+Captures every Ladle story at every viewport into <dir>/stories/<story id>/<viewport>.png, each
+with a <viewport>.png.visualtests.json sidecar. Upload the directory with
+\`visualtests upload <dir> --suite <name>\`.
+
+  <url>                  a running Ladle (ladle serve / ladle preview)
+  <build dir>            the output of \`ladle build\`, served locally for the capture
+
+Options:
+  --out <dir>            capture output directory; its stories/ folder is replaced
+  --list                 preview selected screenshot names without capturing or writing files
+  --json                 print the list as JSON (with --list)
+  --viewport <spec>      name=WIDTHxHEIGHT[@SCALE], repeatable
+                         (default desktop=1280x800 and mobile=390x844)
+  --include <pattern>    story ids to capture, * matches anything; repeatable
+  --exclude <pattern>    story ids to leave out; repeatable
+  --shard <i>/<n>        capture one 1-based shard of the selected stories
+  --concurrency <n>      pages captured at once (default 4)
+  --timeout <ms>         how long a story may take to render (default 15000)
+  --no-stability-check   capture once instead of twice
+
+Exit codes: 0 every story captured, 1 a story failed, 2 bad usage or error.
+`;
+/** `name=WIDTHxHEIGHT[@SCALE]`, e.g. `tablet=768x1024@2`. */
+function parseViewport(spec) {
+	const match = /^([\w.-]+)=(\d+)x(\d+)(?:@(\d+(?:\.\d+)?))?$/.exec(spec);
+	if (!match) throw new Error(`bad --viewport ${JSON.stringify(spec)}: expected name=WIDTHxHEIGHT[@SCALE]`);
+	const [, name, width, height, scale] = match;
+	const viewport = ViewportSchema.safeParse({
+		name,
+		width: Number(width),
+		height: Number(height),
+		...scale ? { deviceScaleFactor: Number(scale) } : {}
+	});
+	if (!viewport.success) throw new Error(`bad --viewport ${JSON.stringify(spec)}: viewport dimensions and scale must be positive and finite`);
+	return viewport.data;
+}
+function parseShard(spec) {
+	const match = /^(\d+)\/(\d+)$/.exec(spec);
+	if (!match) throw new Error("expected --shard <index>/<total>");
+	const shard = {
+		index: Number(match[1]),
+		total: Number(match[2])
+	};
+	validateLadleShard(shard);
+	return shard;
+}
+const MAX_TIMER_DELAY_MS = 0x7fffffff;
+function parseLadleArgs(argv) {
+	const { values, positionals } = parseArgs({
+		args: [...argv],
+		allowPositionals: true,
+		options: {
+			out: { type: "string" },
+			list: { type: "boolean" },
+			json: { type: "boolean" },
+			viewport: {
+				type: "string",
+				multiple: true
+			},
+			include: {
+				type: "string",
+				multiple: true
+			},
+			exclude: {
+				type: "string",
+				multiple: true
+			},
+			shard: { type: "string" },
+			concurrency: {
+				type: "string",
+				default: "4"
+			},
+			timeout: {
+				type: "string",
+				default: "15000"
+			},
+			"no-stability-check": { type: "boolean" },
+			help: {
+				type: "boolean",
+				short: "h"
+			}
+		}
+	});
+	if (values.help) return null;
+	const [command, source] = positionals;
+	if (command !== "ladle" || !source || !values.out && !values.list) throw new Error("expected `ladle <url|build dir>` with --out or --list");
+	if (positionals.length !== 2) throw new Error("expected one Ladle URL or build directory");
+	if (values.json && !values.list) throw new Error("--json requires --list");
+	const concurrency = Number(values.concurrency);
+	const timeout = Number(values.timeout);
+	if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new Error("--concurrency must be a positive integer");
+	if (!(timeout >= 1 && timeout <= MAX_TIMER_DELAY_MS)) throw new Error(`--timeout must be between 1 and ${MAX_TIMER_DELAY_MS} ms`);
+	const isUrl = /^https?:\/\//i.test(source);
+	if (isUrl && !URL.canParse(source)) throw new Error("invalid Ladle URL: expected an absolute HTTP or HTTPS URL");
+	return {
+		options: {
+			...isUrl ? { url: new URL(source).href } : { buildDir: source },
+			...values.viewport ? { viewports: values.viewport.map(parseViewport) } : {},
+			include: values.include,
+			exclude: values.exclude,
+			...values.shard === void 0 ? {} : { shard: parseShard(values.shard) },
+			concurrency,
+			timeout,
+			checkStability: !values["no-stability-check"]
+		},
+		outDir: values.list ? void 0 : values.out,
+		json: values.json === true
+	};
+}
+async function runCaptureCli(argv, deps) {
+	let ladle;
+	try {
+		if (argv[0] === "install") {
+			const { values } = parseArgs({
+				args: argv.slice(1),
+				options: {
+					"with-deps": { type: "boolean" },
+					help: {
+						type: "boolean",
+						short: "h"
+					}
+				}
+			});
+			if (values.help) {
+				deps.out(CAPTURE_USAGE);
+				return 0;
+			}
+			return deps.installChromium(values["with-deps"] === true);
+		}
+		const parsed = parseLadleArgs(argv);
+		if (!parsed) {
+			deps.out(CAPTURE_USAGE);
+			return 0;
+		}
+		ladle = parsed;
+	} catch (error) {
+		deps.err(`${error.message}\n\n${CAPTURE_USAGE}`);
+		return 2;
+	}
+	const { json, outDir } = ladle;
+	const options = {
+		...ladle.options,
+		log: deps.out
+	};
+	let result;
+	try {
+		if (outDir === void 0) {
+			const plan = await listLadleCaptures(options);
+			if (json) deps.out(JSON.stringify(plan));
+			else {
+				for (const name of plan.screenshots) deps.out(displayLine(name));
+				for (const id of plan.skipped) deps.err(`skipped ${displayLine(id)}`);
+				for (const failure of plan.failed) deps.err(displayLine(`failed ${failure.name}: ${failure.error}`));
+			}
+			return plan.failed.length ? 1 : 0;
+		}
+		result = await deps.captureLadle({
+			...options,
+			outDir
+		});
+	} catch (error) {
+		const message = error.message;
+		if (json) deps.out(JSON.stringify({ error: message }));
+		else deps.err(displayLine(`error: ${message}`));
+		return 2;
+	}
+	const unstable = result.captured.filter((shot) => shot.unstable).length;
+	deps.out(`Captured ${result.captured.length} screenshot(s) into ${outDir} (${unstable} unstable, ${result.skipped.length} stories skipped, ${result.failed.length} failed)`);
+	if (result.cleanupWarning) deps.err(displayLine(`warning: ${result.cleanupWarning}`));
+	for (const failure of result.failed) deps.err(displayLine(`failed ${failure.name}: ${failure.error}`));
+	return result.failed.length ? 1 : 0;
+}
+// src/main.ts
+process.exitCode = await runCaptureCli(process.argv.slice(2), {
+	captureLadle: (options) => runLadleCapture(options, () => chromium.launch()),
+	installChromium: (withDeps) => {
+		const require = createRequire(import.meta.url);
+		const manifest = require.resolve("playwright/package.json");
+		const { bin } = require(manifest);
+		const args = [
+			join(dirname(manifest), bin.playwright),
+			"install",
+			"--only-shell",
+			"chromium"
+		];
+		if (withDeps) args.push("--with-deps");
+		const result = spawnSync(process.execPath, args, { stdio: "inherit" });
+		if (result.error) throw result.error;
+		return result.status ?? 1;
+	},
+	out: (line) => console.log(line),
+	err: (line) => console.error(line)
+});
+export {};

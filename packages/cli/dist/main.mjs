@@ -1359,6 +1359,8 @@ const BillingKindSchema = z.enum(["self_serve", "enterprise"]);
 const MeSchema = z.object({
 	/** The GitHub App for this environment, when configured. */
 	github_app_slug: z.string().optional(),
+	/** The upload origin when it is configured separately from the browser app. */
+	api_url: z.url().optional(),
 	user: z.object({
 		id: z.string(),
 		login: z.string(),
@@ -1418,7 +1420,7 @@ const repositoryParams = {
 const DevRepositorySchema = z.object({
 	org: z.string().regex(/^[a-z0-9-]{1,40}$/),
 	/** "owner/name", as GitHub would report it. */
-	repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/),
+	repo: z.string().regex(/^[\w.-]+\/(?!\.{1,2}$)[\w.-]+$/),
 	/** The GitHub repository id an OIDC token's `repository_id` claim would carry. */
 	github_repository_id: z.string().regex(/^[0-9]{1,20}$/).optional(),
 	scopes: z.array(z.enum(["upload", "review"])).default(["upload", "review"]),
@@ -1453,6 +1455,7 @@ const DevRepositoryCreatedSchema = z.object({
 	org_id: z.string(),
 	repo_id: z.string(),
 	github_repository_id: z.string(),
+	review_url: z.url(),
 	/** The only place the token's secret ever appears. */
 	token: z.string()
 });
@@ -4031,12 +4034,18 @@ async function localRunner(file) {
 /** Use the CLI bundled with the project's installed capture SDK, in fresh output each time. */
 async function prepareLadleRerun(ladle) {
 	if (!ladle.replay || [ladle.story, ladle.replay.source].some((value) => displayLine(value) !== value)) return null;
+	const fromProject = createRequire(join(process.cwd(), "package.json"));
 	let bin;
 	try {
-		const entry = createRequire(join(process.cwd(), "package.json")).resolve("@visualtests/playwright");
-		bin = createRequire(entry).resolve("../bin/visualtests-capture.js");
+		const manifest = fromProject.resolve("@visualtests/capture/package.json");
+		bin = createRequire(manifest).resolve("./bin/visualtests-capture.js");
 	} catch {
-		return null;
+		try {
+			const entry = fromProject.resolve("@visualtests/playwright");
+			bin = createRequire(entry).resolve("../bin/visualtests-capture.js");
+		} catch {
+			return null;
+		}
 	}
 	const { source, viewports, timeout, single_frame } = ladle.replay;
 	const output = await mkdtemp(join(tmpdir(), "visualtests-ladle-"));
@@ -4492,12 +4501,13 @@ async function seedRepository(fixture, options) {
 		sleep: options.sleep,
 		sdk: options.sdk
 	};
-	const created = await new ApiClient(optionsForClient).call("dev.repositories.create", { body: {
+	const anonymous = new ApiClient(optionsForClient);
+	const created = DevRepositoryCreatedSchema.parse(await anonymous.call("dev.repositories.create", { body: {
 		org: fixture.org,
 		repo: fixture.repo,
 		installation: fixture.installation,
 		credits: fixture.credits
-	} });
+	} }));
 	const client = new ApiClient({
 		...optionsForClient,
 		token: created.token
@@ -4518,6 +4528,7 @@ async function seedRepository(fixture, options) {
 		repo: fixture.repo,
 		org_id: created.org_id,
 		repo_id: created.repo_id,
+		review_url: created.review_url,
 		token: created.token,
 		builds
 	};
@@ -4596,11 +4607,10 @@ function formatSeedReport(report, elapsedMs) {
 	const surprises = builds.filter((build) => build.build.status !== build.expected);
 	for (const repository of report.repositories) {
 		lines.push("", `${repository.repo}  (org ${repository.org})`, `  export VISUALTESTS_TOKEN=${repository.token}`);
-		const page = `${report.api}/${repository.org}/${repository.repo.split("/")[1]}`;
 		for (const { build, title } of repository.builds) {
 			const where = build.pr === null ? build.branch : `PR #${build.pr}`;
 			const { changed, added, removed, unchanged } = build.counts;
-			lines.push(`  #${String(build.number).padEnd(3)} ${build.suite.padEnd(11)} ${where.padEnd(10)} ${build.status.padEnd(18)} ${changed}~ ${added}+ ${removed}- ${unchanged}=  ${title}`, `       ${page}/builds/${build.id}`);
+			lines.push(`  #${String(build.number).padEnd(3)} ${build.suite.padEnd(11)} ${where.padEnd(10)} ${build.status.padEnd(18)} ${changed}~ ${added}+ ${removed}- ${unchanged}=  ${title}`, `       ${repository.review_url}/builds/${build.id}`);
 		}
 	}
 	lines.push("", "Open a link and sign in with your account (the user `dev` owns every organization here). The token is for the API.", "", "Try:", `  curl -s -H "authorization: Bearer $VISUALTESTS_TOKEN" ${report.api}/v1/builds | jq '.[0]'`, `  curl -s -H "authorization: Bearer $VISUALTESTS_TOKEN" ${report.api}/v1/builds/<id>/results | jq '.entries[0]'`);

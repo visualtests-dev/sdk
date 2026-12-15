@@ -1,0 +1,29 @@
+{
+	"name": "@visualtests/capture",
+	"version": "0.0.1-dev.gb265981402fd",
+	"description": "Capture Ladle stories for visualtests: the `visualtests-capture` command.",
+	"license": "MIT",
+	"homepage": "https://github.com/visualtests-dev/sdk/tree/main/packages/capture#readme",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/visualtests-dev/sdk.git",
+		"directory": "packages/capture"
+	},
+	"type": "module",
+	"engines": {
+		"node": ">=22"
+	},
+	"bin": {
+		"visualtests-capture": "bin/visualtests-capture.js"
+	},
+	"files": [
+		"bin",
+		"dist"
+	],
+	"dependencies": {
+		"@jimp/pngjs": "2.3.1",
+		"playwright": "1.66.0",
+		"unicode-case-folding": "2.1.0",
+		"zod": "4.6.7"
+	}
+}

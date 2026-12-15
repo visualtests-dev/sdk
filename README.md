@@ -6,7 +6,8 @@ the differences on the pull request.
 
 | Package                                          | What it is                                             |
 | ------------------------------------------------ | ------------------------------------------------------ |
-| [`@visualtests/playwright`](packages/playwright) | Screenshots from Playwright tests and Ladle stories    |
+| [`@visualtests/playwright`](packages/playwright) | Screenshots from Playwright tests                      |
+| [`@visualtests/capture`](packages/capture)       | The `visualtests-capture` command for Ladle stories    |
 | [`@visualtests/cli`](packages/cli)               | The `visualtests` command: uploads screenshots from CI |
 
 Capturing never touches the network, so Playwright's sharding and retries work as usual. Uploading
@@ -32,6 +33,7 @@ pnpm add -D @visualtests/playwright @visualtests/cli
 ```
 
 Node 22 or later. `@playwright/test` 1.50 or later is a peer dependency of the Playwright SDK.
+For a Ladle project, see the [Ladle capture quickstart](packages/capture).
 Every release has a [provenance attestation](https://docs.npmjs.com/generating-provenance-statements)
 from this repository's Publish workflow; [CHANGELOG.md](CHANGELOG.md) lists what changed.
 
@@ -41,6 +43,10 @@ holds the latest build:
 ```bash
 npm install -D github:visualtests-dev/sdk#playwright github:visualtests-dev/sdk#cli
 ```
+
+For Ladle, use `github:visualtests-dev/sdk#capture` as the install specifier for `@visualtests/capture`.
+If you're moving capture to that package and use local replay with `visualtests diagnose`, install
+`@visualtests/cli` from `github:visualtests-dev/sdk#cli` too.
 
 ## Review your first change
 
@@ -66,16 +72,19 @@ installation and need no token. The JSON should list just `components/plan-card`
 
 ```bash
 npx playwright test visual/card.spec.mjs --grep 'shows the team plan$'
-npx visualtests upload test-results --suite cards --dry-run --json
+npx visualtests upload test-results --suite cards --require-sidecars --dry-run --json
 ```
 
-1. Enrol the repository through the visualtests GitHub App and copy [visual.yml](examples/first-review/visual.yml)
-   to `.github/workflows/visual.yml`. Push the card and workflow on `main`. The workflow uses the job's OIDC identity, reads the last 200 ancestors and uploads the
-   full suite. Wait for the first build to show **1 added** and **accepted**. This is the baseline.
-2. Open a pull request on the same repository with a README-only edit. The check should report
+1. Add the repository to the GitHub App installation. Link that installation to your organization
+   in Visualtests if needed, and confirm the repository appears there.
+2. Copy [the Playwright workflow](examples/first-review/visual.yml) to `.github/workflows/visual.yml`
+   and land it on your default branch. Change `main` in the example if your default branch has a
+   different name. Wait for **1 added** and **accepted**. This is the baseline. A PR upload before
+   this run can report every screenshot as added.
+3. Open a pull request on the same repository with a README-only edit. The check should report
    **0 changed, 1 unchanged**. If everything is added again, check the upload's reference message,
    the suite name (`cards`) and the checkout history before continuing.
-3. In that pull request, change only the heading's `font-weight: 500` to `font-weight: 600` in
+4. In that pull request, change only the heading's `font-weight: 500` to `font-weight: 600` in
    `visual/card.html`. The workflow should report **1 changed**. Open its review link and select
    **components/plan-card** to see the title change. To reproduce locally, rerun the same Playwright
    command above. Keep baseline and comparison runs on the same browser and OS.
@@ -89,7 +98,7 @@ URL to open). If GitHub cannot supply a job identity, the local capture and uplo
 
 The SDK is developed in the visualtests monorepo, alongside the service whose API it speaks, and
 each change is built and published here: the `main` branch holds every package, and the `cli` and
-`playwright` branches each hold one, ready to install. `SOURCE` names the commit it was built from.
+`playwright` and `capture` branches each hold one, ready to install. `SOURCE` names the commit it was built from.
 A build between releases has a prerelease version (`0.1.1-dev.g<commit>`); a release's build has
 the plain version, and the Publish workflow publishes it to npm once a maintainer approves.
 Issues are welcome here; pull requests can't be merged into the built output, so describe the change in an
