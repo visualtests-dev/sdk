@@ -26,9 +26,11 @@ flags, skipped PNG count and git/shard context. Pack and PNG byte totals assume 
 are missing. Only the service knows which images it already has.
 
 The default API is `https://api.visualtests.dev`. Use `--api` or `VISUALTESTS_API` for another
-HTTPS origin (HTTP works on loopback). Blank values fall back to the next setting. Transient
-upload and GitHub token requests retry up to seven times with jitter. A server's `Retry-After`
-takes precedence, up to 30 seconds per wait.
+HTTPS origin (HTTP works on loopback). Blank values fall back to the next setting. The CLI
+makes up to seven attempts for transient errors on reads, repeatable uploads and GitHub
+token requests. Each fetch attempt has a five-minute limit. A request, including token
+renewal, retries and backoff, has a ten-minute limit. The CLI waits up to one minute
+in total per request for rate limiting and up to 30 seconds per wait for other retries.
 
 An empty first build always fails. An all-empty matrix passes against an already empty baseline.
 If it would remove even one screenshot, the service holds it for review by default. The service
@@ -146,9 +148,11 @@ each.
 Elsewhere the branch comes from GitLab, Buildkite, Jenkins or CircleCI's variables, else git; on
 a detached HEAD with none of them, pass `--branch`.
 
-The CLI waits up to 10 minutes for the result (`--timeout <minutes>`). If the build is still
-running then, it prints where to find it and exits 0, or 2 with `--fail-on-changes`, since the
-result isn't known.
+After finalizing a shard, the CLI waits up to 10 minutes for the result (`--timeout <minutes>`).
+This wait includes poll intervals, token renewal, retries and reading responses. For a rerun
+waiting to inherit shards, the timeout counts from the end of the settlement window.
+If the wait expires, the build carries on. The CLI prints where to find it and exits 0,
+or 2 with `--fail-on-changes` because the result is still unknown.
 
 Run `visualtests --help` for every option.
 

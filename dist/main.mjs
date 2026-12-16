@@ -701,7 +701,10 @@ const ReferenceReasonSchema = z.discriminatedUnion("code", [
 		other_suites: z.array(SuiteSchema).max(5),
 		suggested_suite: SuiteSchema.optional()
 	}),
-	z.object({ code: z.literal("no_ancestors_sent") }),
+	z.object({
+		code: z.literal("no_ancestors_sent"),
+		fixed_base_branch: BranchSchema.optional()
+	}),
 	z.object({
 		code: z.literal("no_ancestor_builds"),
 		ancestors_checked: z.number().int().positive()
@@ -715,7 +718,9 @@ function referenceExplanation(suite, reason) {
 			if (!reason.other_suites.length) return first;
 			return `${first} Other suites in this repository include ${reason.other_suites.map((name) => `"${name}"`).join(", ")}. ${reason.suggested_suite ? `Did you mean --suite ${reason.suggested_suite}?` : "Check the suite name and repository if you expected a reference."}`;
 		}
-		case "no_ancestors_sent": return `No reference for suite "${suite}". The upload supplied no ancestor commits. Check the checkout depth or supply --ancestor.`;
+		case "no_ancestors_sent":
+			if (reason.fixed_base_branch !== void 0) return `No baseline for "${suite}" on "${reason.fixed_base_branch}". Run a full build on that branch to establish a baseline.`;
+			return `No reference for suite "${suite}". The upload supplied no ancestor commits. Check the checkout depth or supply --ancestor.`;
 		case "no_ancestor_builds": return `No reference for suite "${suite}". Ancestor commits checked: ${reason.ancestors_checked}. None has a usable build of this suite. Check the checkout depth and the base branch's uploads.`;
 	}
 }
@@ -1098,23 +1103,27 @@ const DiffSettingsSchema = z.object({
 const SuiteSettingsSchema = DiffSettingsSchema.extend({
 	max_removed_ratio: z.number().min(0).max(1),
 	base_branch: z.string().min(1).max(255),
-	auto_accept_base_branch: z.boolean(),
-	/**
-	* Whether bearer keys and delegated MCP calls may approve or reject this suite's changes.
-	* On by default. The repository can override it. Agents can still read.
-	*/
-	agent_reviews: z.boolean()
+	auto_accept_base_branch: z.boolean()
 });
-const SuiteSettingsViewSchema = SuiteSettingsSchema.extend({ repository_agent_reviews: z.boolean().optional() });
-const SuiteSettingsPatchSchema = SuiteSettingsSchema.partial().strict();
+const SuiteSettingsViewSchema = SuiteSettingsSchema.extend({
+	repository_agent_reviews: z.boolean(),
+	/** Compatibility for older readers. The repository policy controls all suites. */
+	agent_reviews: z.boolean().optional()
+});
+const SuiteSettingsPatchSchema = SuiteSettingsSchema.partial().extend({ base_branch: SuiteSettingsSchema.shape.base_branch.nullable().optional() }).strict();
 const RepositoryAgentReviewsSchema = z.object({ agent_reviews: z.boolean() });
-const RepositoryAgentReviewsUpdateSchema = RepositoryAgentReviewsSchema.strict();
+const RepositoryAgentReviewsUpdateSchema = RepositoryAgentReviewsSchema.extend({ all_suites: z.literal(true).optional() }).strict();
+const AwaitingReviewStatusSchema = z.enum(["action_required", "in_progress"]);
+const RepositoryCheckSettingsSchema = z.object({ awaiting_review_status: AwaitingReviewStatusSchema });
+const RepositoryCheckSettingsUpdateSchema = RepositoryCheckSettingsSchema.strict();
 const RepositorySuitesSchema = z.object({
 	agent_reviews: z.boolean(),
 	suites: z.array(z.object({
 		suite: SuiteSchema,
 		base_branch: SuiteSettingsSchema.shape.base_branch,
-		agent_reviews: z.boolean()
+		fixed_base_branch: SuiteSettingsSchema.shape.base_branch.nullable().optional(),
+		/** Compatibility for older readers. Mirrors the repository policy. */
+		agent_reviews: z.boolean().optional()
 	}))
 });
 /**
@@ -1910,7 +1919,7 @@ const suitesList = {
 	id: "suites.list",
 	method: "GET",
 	path: "/v1/suites",
-	summary: "Suites with full builds, their base branches and saved agent review settings, and the repository-wide override.",
+	summary: "Suites with full builds, their base branches, and the repository-wide agent review policy.",
 	access: "credential",
 	permission: readBuilds,
 	response: RepositorySuitesSchema,
@@ -1926,19 +1935,39 @@ const repositoryAgentReviewsPut = {
 	id: "suites.agentReviews.put",
 	method: "PUT",
 	path: "/v1/suites/agent-reviews",
-	summary: "Turn agent reviews on or off across the repository as an owner or admin signed in from the browser. Suite choices are preserved.",
+	summary: "Turn agent reviews on or off across the repository as an owner or admin signed in from the browser. Applies to all suites.",
 	access: "review",
 	permission: configureSuites,
 	body: RepositoryAgentReviewsUpdateSchema,
 	response: RepositoryAgentReviewsSchema,
 	status: [200],
+	errors: ["all_suites_confirmation_required"]
+};
+const repositoryCheckSettingsGet = {
+	id: "repository.checkSettings.get",
+	method: "GET",
+	path: "/v1/settings/checks",
+	summary: "Read how the repository reports checks awaiting visual review.",
+	access: "credential",
+	permission: readBuilds,
+	response: RepositoryCheckSettingsSchema,
+	status: [200],
 	errors: []
+};
+const repositoryCheckSettingsPut = {
+	...repositoryCheckSettingsGet,
+	id: "repository.checkSettings.put",
+	method: "PUT",
+	summary: "Set how new builds report checks awaiting visual review. Requires a browser owner or admin.",
+	access: "review",
+	permission: configureSuites,
+	body: RepositoryCheckSettingsUpdateSchema
 };
 const suitesSettingsGet = {
 	id: "suites.settings.get",
 	method: "GET",
 	path: "/v1/suites/{suite}/settings",
-	summary: "A suite's saved comparison and agent review settings, and the repository agent review override.",
+	summary: "A suite's saved comparison settings and the repository-wide agent review policy.",
 	access: "credential",
 	permission: readBuilds,
 	params: { suite },
@@ -2682,6 +2711,10 @@ const endpoints = {
 	"repos.suites.list": inRepository(suitesList, "repos.suites.list"),
 	"suites.agentReviews.put": repositoryAgentReviewsPut,
 	"repos.suites.agentReviews.put": inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"),
+	"repository.checkSettings.get": repositoryCheckSettingsGet,
+	"repos.repository.checkSettings.get": inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"),
+	"repository.checkSettings.put": repositoryCheckSettingsPut,
+	"repos.repository.checkSettings.put": inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"),
 	"suites.settings.get": suitesSettingsGet,
 	"repos.suites.settings.get": inRepository(suitesSettingsGet, "repos.suites.settings.get"),
 	"suites.settings.put": suitesSettingsPut,
@@ -2698,11 +2731,23 @@ const endpoints = {
 		errors: [],
 		dev: true
 	},
+	"dev.repository.agentReviews.put": {
+		id: "dev.repository.agentReviews.put",
+		method: "PUT",
+		path: "/v1/dev/settings/agent-reviews",
+		summary: "Change the repository agent review policy in local development with an API token.",
+		access: "review",
+		body: RepositoryAgentReviewsUpdateSchema,
+		response: RepositoryAgentReviewsSchema,
+		status: [200],
+		errors: ["all_suites_confirmation_required"],
+		dev: true
+	},
 	"dev.suites.settings.put": {
 		id: "dev.suites.settings.put",
 		method: "PUT",
 		path: "/v1/dev/suites/{suite}/settings",
-		summary: "Change a suite's settings, agent_reviews included, as the organization's owner would: for local demos with an API token.",
+		summary: "Change a suite's comparison settings for a local repository with an API token.",
 		access: "review",
 		params: { suite },
 		body: SuiteSettingsPatchSchema,
@@ -3099,6 +3144,67 @@ const ScreenshotSidecarSchema = SidecarEntrySchema.extend({
 // package.json
 var name$1 = "@visualtests/client";
 var version$1 = "0.1.1";
+// src/deadline.ts
+/** Bound the caller even when a custom fetch, credential source or sleep ignores cancellation.
+* Check the clock as well as the timer: a buffered response can resume before the timer runs. */
+async function within(clock, at, expired, run) {
+	const { now } = clock;
+	const controller = new AbortController();
+	const signal = clock.signal ? AbortSignal.any([clock.signal, controller.signal]) : controller.signal;
+	const cancellation = () => signal.reason instanceof DOMException || signal.reason instanceof Error ? signal.reason : new DOMException("Cancelled", "AbortError");
+	const check = () => {
+		if (signal.aborted) throw cancellation();
+		if (now() >= at) {
+			controller.abort(expired);
+			throw expired;
+		}
+	};
+	check();
+	let timer;
+	const arm = () => {
+		const remaining = at - now();
+		timer = remaining > 0x7fffffff ? setTimeout(arm, 0x7fffffff) : setTimeout(() => controller.abort(expired), Math.ceil(remaining));
+	};
+	arm();
+	let abort;
+	const cancelled = new Promise((_, reject) => {
+		abort = () => reject(cancellation());
+		signal.addEventListener("abort", abort, { once: true });
+	});
+	try {
+		const work = new Promise((resolve) => resolve(run({
+			now,
+			at,
+			signal,
+			check
+		})));
+		return await Promise.race([work, cancelled]);
+	} finally {
+		clearTimeout(timer);
+		signal.removeEventListener("abort", abort);
+		check();
+	}
+}
+async function wait(deadline, ms, sleep) {
+	deadline.check();
+	const delay = Math.min(ms, deadline.at - deadline.now());
+	if (sleep) await sleep(delay);
+	else {
+		const { signal } = deadline;
+		let timer;
+		let stop;
+		await new Promise((resolve) => {
+			stop = () => {
+				clearTimeout(timer);
+				resolve();
+			};
+			signal.addEventListener("abort", stop, { once: true });
+			timer = setTimeout(resolve, delay);
+		});
+		signal.removeEventListener("abort", stop);
+	}
+	deadline.check();
+}
 // src/retry.ts
 function backoff(attempt, retryAfter, random = Math.random, now = Date.now) {
 	const delay = retryAfterMs(retryAfter, now);
@@ -3107,47 +3213,103 @@ function backoff(attempt, retryAfter, random = Math.random, now = Date.now) {
 	return Math.round(ceiling * (1 + random()) / 2);
 }
 const RATE_LIMIT_WAIT_BUDGET_MS = TRAFFIC_LIMITS.period * 1e3;
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const REQUEST_MS = 6e5;
+const ATTEMPT_MS = 3e5;
+/** Nested calls (notably OIDC refresh) never reset the calling operation's clock. */
+function requestDeadline(options, parent, run) {
+	const now = parent?.now ?? options.now ?? Date.now;
+	const at = now() + REQUEST_MS;
+	if (parent && parent.at <= at) return run(parent);
+	return within({
+		now,
+		signal: parent?.signal ?? options.signal
+	}, at, new DOMException("Request deadline exceeded", "TimeoutError"), run);
+}
+/** A discarded response may have another reader, so don't wait for cancellation. */
+function discard(response) {
+	response.body?.cancel().catch(() => void 0);
+}
+async function send(fetch, url, init, deadline) {
+	const response = await fetch(url, {
+		...init,
+		signal: deadline.signal
+	});
+	try {
+		deadline.check();
+	} catch (error) {
+		discard(response);
+		throw error;
+	}
+	return response;
+}
 /** Prepare each attempt before catching transport errors, so a credential refusal isn't retried. */
-async function retryFetch(fetch, url, init, options, networkError, prepare) {
+async function retryFetch(deadline, fetch, url, init, options, networkError, prepare, readError) {
 	const attempts = options.attempts ?? 7;
 	if (!Number.isSafeInteger(attempts) || attempts < 1) throw new RangeError("attempts must be a positive finite integer");
 	let rateLimitWaitLeft = RATE_LIMIT_WAIT_BUDGET_MS;
 	for (let attempt = 1;; attempt++) {
+		deadline.check();
 		await prepare?.();
-		let delay;
-		try {
-			const response = await fetch(url, init);
+		deadline.check();
+		let refused;
+		const exchange = async (scope) => {
+			const response = await send(fetch, url, init, scope);
 			if (response.ok) return {
 				response,
 				attempt,
 				text: await response.text()
 			};
 			const transient = response.status >= 500 || response.status === 429 || response.status === 408 && options.retryRequestTimeout !== false;
-			if (attempt >= attempts || !transient) return {
+			if (attempt < attempts && transient) {
+				const retryAfter = response.headers.get("retry-after");
+				const limited = response.status === 429;
+				const delay = limited ? retryAfterMs(retryAfter, deadline.now) ?? backoff(attempt, null, options.random, deadline.now) : backoff(attempt, retryAfter, options.random, deadline.now);
+				if (!limited || delay <= rateLimitWaitLeft) {
+					if (limited) rateLimitWaitLeft -= delay;
+					discard(response);
+					return { delay };
+				}
+			}
+			refused = response;
+			return {
 				response,
+				attempt,
+				text: "",
+				errorBody: await readError?.(response)
+			};
+		};
+		let delay;
+		try {
+			const at = deadline.now() + ATTEMPT_MS;
+			const result = at < deadline.at ? await within(deadline, at, new DOMException("Request attempt timed out", "TimeoutError"), exchange) : await exchange(deadline);
+			deadline.check();
+			if (result.response) return result;
+			delay = result.delay;
+		} catch (error) {
+			deadline.check();
+			if (refused) return {
+				response: refused,
 				attempt,
 				text: ""
 			};
-			const retryAfter = response.headers.get("retry-after");
-			if (response.status === 429) {
-				delay = retryAfterMs(retryAfter, options.now) ?? backoff(attempt, null, options.random, options.now);
-				if (delay > rateLimitWaitLeft) return {
-					response,
-					attempt,
-					text: ""
-				};
-				rateLimitWaitLeft -= delay;
-			}
-			response.body?.cancel().catch(() => void 0);
-			delay ??= backoff(attempt, retryAfter, options.random, options.now);
-		} catch (error) {
 			if (attempt >= attempts) throw networkError(error, attempt);
+			delay = backoff(attempt, null, options.random, deadline.now);
 		}
-		await (options.sleep ?? sleep)(delay ?? backoff(attempt, null, options.random, options.now));
+		await wait(deadline, delay, options.sleep);
 	}
 }
 // src/api.ts
+const REPLAYABLE_WRITES = /* @__PURE__ */ new Set([
+	"shards.register",
+	"shards.finalize",
+	"packs.upload",
+	"suites.agentReviews.put",
+	"repos.suites.agentReviews.put",
+	"suites.settings.put",
+	"repos.suites.settings.put",
+	"dev.suites.settings.put",
+	"dev.usage.put"
+]);
 function sdkHeaders(name = name$1, version = version$1, runtime = "") {
 	return {
 		"user-agent": `${name.replace("@visualtests/", "visualtests-")}/${version}${runtime}`,
@@ -3214,14 +3376,20 @@ var ApiClient = class {
 		this.access = options.access;
 		this.sdk = options.sdk ?? sdkHeaders();
 	}
+	get signal() {
+		return this.retry.signal;
+	}
 	/**
 	* Call any endpoint by its id in `@visualtests/shared`'s `endpoints`, typed by its definition:
 	* `client.call("builds.get", { params: { id } })`. The named methods below are shorthands.
 	*/
 	call(id, ...[input]) {
+		return this.execute(id, input);
+	}
+	execute(id, input, parent) {
 		const { path, init } = buildEndpointRequest(endpoints[id], input);
-		const repeatable = init.method === "GET" || init.method === "PUT" || id === "shards.register" || id === "shards.finalize" || id === "builds.create" && input.body.nonce !== void 0;
-		return this.request(path, init, repeatable);
+		const repeatable = init.method === "GET" || REPLAYABLE_WRITES.has(id) || id === "builds.create" && input.body.nonce !== void 0;
+		return requestDeadline(this.retry, parent, (deadline) => this.request(path, init, repeatable, deadline));
 	}
 	createBuild(body) {
 		return this.call("builds.create", { body });
@@ -3251,8 +3419,8 @@ var ApiClient = class {
 			shard
 		} });
 	}
-	getBuild(buildId) {
-		return this.call("builds.get", { params: { id: buildId } });
+	getBuild(buildId, wait) {
+		return this.execute("builds.get", { params: { id: buildId } }, wait);
 	}
 	results(buildId) {
 		return this.call("builds.results", { params: { id: buildId } });
@@ -3275,7 +3443,7 @@ var ApiClient = class {
 	pull(pr) {
 		return this.call("pulls.get", { params: { pr } });
 	}
-	async request(path, { method, headers: contractHeaders, body }, repeatable) {
+	async request(path, { method, headers: contractHeaders, body }, repeatable, deadline) {
 		const headers = {
 			...contractHeaders,
 			...accessHeaders(this.access),
@@ -3286,20 +3454,23 @@ var ApiClient = class {
 		const target = URL.parse(`${this.baseUrl}${path}`);
 		const origin = target?.origin ?? "the configured API";
 		const operation = `${method} ${path.split("?")[0]}`;
-		const { response, text } = await retryFetch(this.fetch, `${this.baseUrl}${path}`, {
+		const { response, text, errorBody } = await retryFetch(deadline, this.fetch, `${this.baseUrl}${path}`, {
 			method,
 			headers,
 			body,
 			redirect: "manual"
-		}, repeatable ? this.retry : { attempts: 1 }, (error, attempts) => {
+		}, repeatable ? this.retry : {
+			...this.retry,
+			attempts: 1
+		}, (error, attempts) => {
 			const cause = error?.cause?.code;
 			const detail = typeof cause === "string" && /^[A-Z0-9_]+$/.test(cause) ? cause : "network error";
 			return new ApiError(0, "unreachable", `could not reach ${origin} (${operation}): ${detail} after ${attempts} attempt${attempts === 1 ? "" : "s"}. Check --api / VISUALTESTS_API includes https:// and is reachable from this runner.`);
 		}, typeof token === "function" ? async () => {
-			headers.authorization = `Bearer ${await token()}`;
-		} : void 0);
+			headers.authorization = `Bearer ${await token(deadline)}`;
+		} : void 0, (response) => response.status >= 400 && response.status !== 429 ? response.json() : void 0);
 		if (response.type === "opaqueredirect" || response.status >= 300 && response.status < 400) {
-			await response.body?.cancel();
+			discard(response);
 			const location = response.headers.get("location");
 			const destination = location && URL.parse(location, target?.href)?.origin;
 			throw new ApiError(response.status, "redirected", `${operation} was redirected${destination ? ` to ${destination}` : ""} instead of answered: check --api is the visualtests API, and, behind Cloudflare Access, set VISUALTESTS_ACCESS_CLIENT_ID and VISUALTESTS_ACCESS_CLIENT_SECRET`);
@@ -3311,12 +3482,12 @@ var ApiClient = class {
 			throw new ApiError(response.status, "not_json", `${operation} answered ${response.status} with ${type}, not JSON: is ${origin} the visualtests API?`);
 		}
 		if (response.status === 429) {
-			const throttle = describeThrottle(response.headers, this.retry.now);
-			response.body?.cancel().catch(() => void 0);
+			const throttle = describeThrottle(response.headers, deadline.now);
+			discard(response);
 			throw new ApiError(429, throttle.code, throttle.message, void 0, throttle.requestId, throttle);
 		}
 		const requestId = response.headers.get("x-request-id") ?? void 0;
-		const error = await response.json().catch(() => null);
+		const error = errorBody;
 		throw new ApiError(response.status, error?.error?.code ?? "http_error", error?.error?.message ?? `${operation} failed with ${response.status}`, error?.error?.details, requestId);
 	}
 };
@@ -4925,7 +5096,6 @@ function checkScreenshotCount(count) {
 */
 async function uploadShard(options) {
 	const { client, screenshots, shard = 0, log = () => {} } = options;
-	const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
 	const now = options.now ?? Date.now;
 	const entries = screenshots.map((screenshot) => screenshot.entry);
 	checkScreenshotCount(entries.length);
@@ -4971,9 +5141,13 @@ async function uploadShard(options) {
 	while (!SETTLED.has(build.status)) {
 		if (build.status === "pending" && !(rerun && build.rerun?.settles_at)) return build;
 		deadline = Math.max(deadline, (build.rerun?.settles_at ?? 0) + timeout);
-		if (now() >= deadline) throw new StillRunning(build);
-		await sleep(options.pollMs ?? 1e3);
-		build = await client.getBuild(created.id);
+		build = await within({
+			now,
+			signal: client.signal
+		}, deadline, new StillRunning(build), async (remaining) => {
+			await wait(remaining, options.pollMs ?? 1e3, options.sleep);
+			return client.getBuild(created.id, remaining);
+		});
 		options.onBuild?.(build);
 	}
 	return build;
@@ -5169,11 +5343,14 @@ function githubOidcToken(env, fetch, now = Date.now, retry = {}) {
 	const bearer = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
 	if (!url || !bearer) return void 0;
 	let cached;
-	return async () => {
+	return (parent) => requestDeadline({
+		...retry,
+		now
+	}, parent, async (deadline) => {
 		if (cached && now() < cached.expires - RENEW_BEFORE_MS) return cached.token;
 		const request = new URL(url);
 		request.searchParams.set("audience", OIDC_AUDIENCE);
-		const { response, text, attempt } = await retryFetch(fetch, request, {
+		const { response, text, attempt } = await retryFetch(deadline, fetch, request, {
 			headers: { authorization: `bearer ${bearer}` },
 			redirect: "error"
 		}, {
@@ -5182,6 +5359,7 @@ function githubOidcToken(env, fetch, now = Date.now, retry = {}) {
 			retryRequestTimeout: false
 		}, (_error, attempts) => /* @__PURE__ */ new Error(`could not reach GitHub for an OIDC token after ${attempts} attempts`));
 		if (!response.ok) {
+			discard(response);
 			const hint = response.status === 401 || response.status === 403 ? "; the job needs `permissions: id-token: write`" : ` after ${attempt} attempt(s)`;
 			throw new Error(`GitHub refused an OIDC token (${response.status})${hint}`);
 		}
@@ -5198,7 +5376,7 @@ function githubOidcToken(env, fetch, now = Date.now, retry = {}) {
 			expires: expiresAt(value)
 		};
 		return value;
-	};
+	});
 }
 /** A JWT's `exp` in milliseconds, or 0 when it can't be read: such a token is fetched afresh each time. */
 function expiresAt(jwt) {
