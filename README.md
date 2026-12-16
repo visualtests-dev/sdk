@@ -3,11 +3,10 @@
 Capture screenshots from Cypress end-to-end and component tests and upload them for visual review. Requires
 Cypress 16.6 or later in the 16.x series and Node 22 or later.
 
-Install the adapter and the CLI preview until the npm CLI supports upload preview with
-`--dry-run` and `--require-sidecars`.
+Install the GitHub previews of the adapter and CLI.
 
 ```sh
-npm install --allow-git=root -D @visualtests/cypress github:visualtests-dev/sdk#cli
+npm install --allow-git=root -D github:visualtests-dev/sdk#cypress github:visualtests-dev/sdk#cli
 ```
 
 Register the task in Cypress's Node config, then call the command registration function from
