@@ -647,7 +647,7 @@ const REVIEW_VIA = [
 const ReviewRequestSchema = z.object({
 	/** Match the build's review_revision (zero if absent). A successful conditional batch always advances it once. */
 	if_review_revision: z.number().int().nonnegative().optional(),
-	decisions: z.array(ReviewDecisionSchema).min(1).max(MAX_DECISIONS_PER_REVIEW).refine((items) => new Set(items.map((item) => item.name)).size === items.length, "names must be unique"),
+	decisions: z.array(ReviewDecisionSchema).max(MAX_DECISIONS_PER_REVIEW).refine((items) => new Set(items.map((item) => item.name)).size === items.length, "names must be unique"),
 	/** Why, for the audit trail and the pull request comment. */
 	note: z.string().min(1).max(500).optional(),
 	/**
@@ -656,6 +656,17 @@ const ReviewRequestSchema = z.object({
 	*/
 	via: z.enum(REVIEW_VIA).optional(),
 	client: z.string().min(1).max(200).optional()
+}).refine(({ decisions, if_review_revision }) => decisions.length > 0 || if_review_revision !== void 0, {
+	path: ["decisions"],
+	message: "an empty review requires if_review_revision"
+}).meta({
+	if: { required: ["if_review_revision"] },
+	else: { properties: { decisions: { minItems: 1 } } }
+});
+ReviewRequestSchema.safeExtend({
+	if_reviewer: z.string().startsWith("user:").min(6).max(200),
+	if_review_revision: ReviewRequestSchema.shape.if_review_revision.unwrap(),
+	if_decision_snapshot: z.string().min(1).max(200)
 });
 /**
 * A re-run build's link to the previous attempt (`rerun_of` at create). Shards that don't register
@@ -847,8 +858,11 @@ ScreenshotPageSchema.pick({
 }).extend({ entries: z.array(ReviewCatalogEntrySchema) });
 const ReviewResultSchema = z.object({
 	build: BuildSchema,
-	decisions: z.array(DecisionViewSchema)
+	decisions: z.array(DecisionViewSchema),
+	/** A session receipt pins the next batch to the decisions just written. */
+	decision_snapshot: z.string().min(1).optional()
 });
+ReviewResultSchema.required({ decision_snapshot: true });
 /** A pull request's latest build in one suite. */
 const SuiteSummarySchema = z.object({
 	suite: z.string(),
@@ -1646,7 +1660,7 @@ const buildsReview = {
 	id: "builds.review",
 	method: "POST",
 	path: "/v1/builds/{id}/review",
-	summary: "Approve, reject or clear (null) decisions in one batch. Supply if_review_revision to match and advance the build's review_revision (zero if absent), even when the verdict is unchanged.",
+	summary: "Approve, reject or clear (null) decisions in one batch. Supply if_review_revision to match and advance the build's review_revision (zero if absent), even when the verdict is unchanged. An empty batch requires if_review_revision and advances only the revision, preserving decision authors and timestamps.",
 	access: "review",
 	permission: { name: "reviews:decide" },
 	params: { id: buildId },
@@ -1659,7 +1673,8 @@ const buildsReview = {
 		"stale_review",
 		"not_reviewable",
 		"superseded",
-		"agent_reviews_off"
+		"agent_reviews_off",
+		"review_unavailable"
 	]
 };
 const renderInvalid = (what) => ({
@@ -1921,7 +1936,7 @@ const annotations = {
 		"forbidden"
 	]
 };
-({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), { ...repositoryParams }, z.object({ queued: z.boolean() }), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"), inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
+({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), { ...inRepository(buildsReview, "repos.builds.session-review") }, [...buildsReview.errors], { ...repositoryParams }, z.object({ queued: z.boolean() }), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"), inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
 // ../shared/src/capture-report.ts
 /** The same observations and replay identity in the local report and the repository's MCP response. */
 function captureDiagnostics(evidence, rerun) {
