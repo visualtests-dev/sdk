@@ -679,7 +679,10 @@ const ReferenceReasonSchema = z.discriminatedUnion("code", [
 		other_suites: z.array(SuiteSchema).max(5),
 		suggested_suite: SuiteSchema.optional()
 	}),
-	z.object({ code: z.literal("no_ancestors_sent") }),
+	z.object({
+		code: z.literal("no_ancestors_sent"),
+		fixed_base_branch: BranchSchema.optional()
+	}),
 	z.object({
 		code: z.literal("no_ancestor_builds"),
 		ancestors_checked: z.number().int().positive()
@@ -1041,23 +1044,27 @@ const DiffSettingsSchema = z.object({
 const SuiteSettingsSchema = DiffSettingsSchema.extend({
 	max_removed_ratio: z.number().min(0).max(1),
 	base_branch: z.string().min(1).max(255),
-	auto_accept_base_branch: z.boolean(),
-	/**
-	* Whether bearer keys and delegated MCP calls may approve or reject this suite's changes.
-	* On by default. The repository can override it. Agents can still read.
-	*/
-	agent_reviews: z.boolean()
+	auto_accept_base_branch: z.boolean()
 });
-const SuiteSettingsViewSchema = SuiteSettingsSchema.extend({ repository_agent_reviews: z.boolean().optional() });
-const SuiteSettingsPatchSchema = SuiteSettingsSchema.partial().strict();
+const SuiteSettingsViewSchema = SuiteSettingsSchema.extend({
+	repository_agent_reviews: z.boolean(),
+	/** Compatibility for older readers. The repository policy controls all suites. */
+	agent_reviews: z.boolean().optional()
+});
+const SuiteSettingsPatchSchema = SuiteSettingsSchema.partial().extend({ base_branch: SuiteSettingsSchema.shape.base_branch.nullable().optional() }).strict();
 const RepositoryAgentReviewsSchema = z.object({ agent_reviews: z.boolean() });
-const RepositoryAgentReviewsUpdateSchema = RepositoryAgentReviewsSchema.strict();
+const RepositoryAgentReviewsUpdateSchema = RepositoryAgentReviewsSchema.extend({ all_suites: z.literal(true).optional() }).strict();
+const AwaitingReviewStatusSchema = z.enum(["action_required", "in_progress"]);
+const RepositoryCheckSettingsSchema = z.object({ awaiting_review_status: AwaitingReviewStatusSchema });
+const RepositoryCheckSettingsUpdateSchema = RepositoryCheckSettingsSchema.strict();
 const RepositorySuitesSchema = z.object({
 	agent_reviews: z.boolean(),
 	suites: z.array(z.object({
 		suite: SuiteSchema,
 		base_branch: SuiteSettingsSchema.shape.base_branch,
-		agent_reviews: z.boolean()
+		fixed_base_branch: SuiteSettingsSchema.shape.base_branch.nullable().optional(),
+		/** Compatibility for older readers. Mirrors the repository policy. */
+		agent_reviews: z.boolean().optional()
 	}))
 });
 /** The design's defaults (issue #1, the `settings` table). */
@@ -1068,8 +1075,7 @@ const DEFAULT_SUITE_SETTINGS = {
 	max_changed_ratio: 0,
 	base_branch: "main",
 	max_removed_ratio: .1,
-	auto_accept_base_branch: true,
-	agent_reviews: true
+	auto_accept_base_branch: true
 };
 /**
 * One unit of diff work. With a base, the pair is compared; without one (an added screenshot),
@@ -1789,7 +1795,7 @@ const suitesList = {
 	id: "suites.list",
 	method: "GET",
 	path: "/v1/suites",
-	summary: "Suites with full builds, their base branches and saved agent review settings, and the repository-wide override.",
+	summary: "Suites with full builds, their base branches, and the repository-wide agent review policy.",
 	access: "credential",
 	permission: readBuilds,
 	response: RepositorySuitesSchema,
@@ -1805,19 +1811,39 @@ const repositoryAgentReviewsPut = {
 	id: "suites.agentReviews.put",
 	method: "PUT",
 	path: "/v1/suites/agent-reviews",
-	summary: "Turn agent reviews on or off across the repository as an owner or admin signed in from the browser. Suite choices are preserved.",
+	summary: "Turn agent reviews on or off across the repository as an owner or admin signed in from the browser. Applies to all suites.",
 	access: "review",
 	permission: configureSuites,
 	body: RepositoryAgentReviewsUpdateSchema,
 	response: RepositoryAgentReviewsSchema,
 	status: [200],
+	errors: ["all_suites_confirmation_required"]
+};
+const repositoryCheckSettingsGet = {
+	id: "repository.checkSettings.get",
+	method: "GET",
+	path: "/v1/settings/checks",
+	summary: "Read how the repository reports checks awaiting visual review.",
+	access: "credential",
+	permission: readBuilds,
+	response: RepositoryCheckSettingsSchema,
+	status: [200],
 	errors: []
+};
+const repositoryCheckSettingsPut = {
+	...repositoryCheckSettingsGet,
+	id: "repository.checkSettings.put",
+	method: "PUT",
+	summary: "Set how new builds report checks awaiting visual review. Requires a browser owner or admin.",
+	access: "review",
+	permission: configureSuites,
+	body: RepositoryCheckSettingsUpdateSchema
 };
 const suitesSettingsGet = {
 	id: "suites.settings.get",
 	method: "GET",
 	path: "/v1/suites/{suite}/settings",
-	summary: "A suite's saved comparison and agent review settings, and the repository agent review override.",
+	summary: "A suite's saved comparison settings and the repository-wide agent review policy.",
 	access: "credential",
 	permission: readBuilds,
 	params: { suite },
@@ -1895,7 +1921,7 @@ const annotations = {
 		"forbidden"
 	]
 };
-({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), { ...repositoryParams }, z.object({ queued: z.boolean() }), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
+({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), { ...repositoryParams }, z.object({ queued: z.boolean() }), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"), inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
 // ../shared/src/capture-report.ts
 /** The same observations and replay identity in the local report and the repository's MCP response. */
 function captureDiagnostics(evidence, rerun) {
