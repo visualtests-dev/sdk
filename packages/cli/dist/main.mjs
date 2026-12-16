@@ -2025,7 +2025,8 @@ const apiKeysManage = {
 };
 const billingManage = {
 	name: "billing:manage",
-	fresh: true
+	fresh: true,
+	membershipUnavailable: "billing_unavailable"
 };
 const orgsBilling = {
 	id: "orgs.billing",
@@ -2188,7 +2189,6 @@ const orgsSsoPortal = {
 	errors: [
 		"organization_not_found",
 		"forbidden",
-		"sso_not_configured",
 		"sso_unavailable"
 	]
 };
