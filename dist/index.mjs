@@ -560,7 +560,7 @@ const ResultEntrySchema = z.object({
 		z.number(),
 		z.boolean()
 	])).optional(),
-	/** The 32 largest changed regions, largest first. */
+	/** Up to 32 reported change regions, largest first. Nearby components can share a box. */
 	regions: z.array(RegionSchema).optional(),
 	/** The 1-bit change mask, at the head's size. Only for changed pairs. */
 	mask: LocationSchema.optional(),
