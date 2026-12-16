@@ -3,6 +3,12 @@
 Each release of the SDK's packages on npm, newest first. Builds between releases carry a
 prerelease version (`0.1.1-dev.g<commit>`) and install only from this repository's branches.
 
+## @visualtests/cypress 0.1.0 (2026-12-15)
+
+- First Cypress SDK release. Capture a page or element by name with `cy.visualScreenshot()`.
+- Keep the final passing attempt's captures available for an explicit CLI or GitHub Action upload.
+  Cypress's ordinary screenshots and failure images stay available for debugging.
+
 ## @visualtests/capture 0.1.0 (2026-12-15)
 
 - First npm release of the standalone Ladle capture CLI. Capture a static Ladle build or a running

@@ -7,6 +7,7 @@ the differences on the pull request.
 | Package                                          | What it is                                             |
 | ------------------------------------------------ | ------------------------------------------------------ |
 | [`@visualtests/playwright`](packages/playwright) | Screenshots from Playwright tests                      |
+| [`@visualtests/cypress`](packages/cypress)       | Screenshots from Cypress tests                         |
 | [`@visualtests/capture`](packages/capture)       | The `visualtests-capture` command for Ladle stories    |
 | [`@visualtests/cli`](packages/cli)               | The `visualtests` command: uploads screenshots from CI |
 
@@ -39,6 +40,7 @@ pnpm add -D @visualtests/playwright @visualtests/cli
 
 Node 22 or later. `@playwright/test` 1.50 or later is a peer dependency of the Playwright SDK.
 For a Ladle project, see the [Ladle capture quickstart](packages/capture).
+For Cypress, see the [Cypress visual review example](examples/cypress).
 Every release has a [provenance attestation](https://docs.npmjs.com/generating-provenance-statements)
 from this repository's Publish workflow; [CHANGELOG.md](CHANGELOG.md) lists what changed.
 
@@ -101,9 +103,9 @@ URL to open). If GitHub cannot supply a job identity, the local capture and uplo
 
 ## About this repository
 
-The SDK is developed in the visualtests monorepo, alongside the service whose API it speaks, and
-each change is built and published here: the `main` branch holds every package, and the `cli` and
-`playwright` and `capture` branches each hold one, ready to install. `SOURCE` names the commit it was built from.
+The SDK is developed in the visualtests monorepo, alongside the service whose API it speaks.
+The `main` branch holds every package, and the `cli`, `playwright`, `cypress` and `capture`
+branches each hold one, ready to install. `SOURCE` names the commit the SDK was built from.
 A build between releases has a prerelease version (`0.1.1-dev.g<commit>`); a release's build has
 the plain version, and the Publish workflow publishes it to npm once a maintainer approves.
 Issues are welcome here; pull requests can't be merged into the built output, so describe the change in an

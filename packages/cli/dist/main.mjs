@@ -120,7 +120,9 @@ const BillingSummarySchema = z.object({
 	/** Whether packs can be bought here, and if not, why. */
 	checkout: z.object({
 		available: z.boolean(),
-		message: z.string().nullable()
+		message: z.string().nullable(),
+		/** Server time in Unix milliseconds, used when starting a Checkout attempt. */
+		server_time_ms: Count.optional()
 	}),
 	/** Whether the Stripe customer portal (receipts, saved cards) can be opened: after the first purchase. */
 	portal: z.boolean(),
@@ -144,6 +146,9 @@ const BillingSummarySchema = z.object({
 	entries: z.array(CreditEntrySchema)
 });
 const CheckoutRequestSchema = z.object({ pack: z.string().min(1).max(100) });
+const CheckoutAttemptRequestSchema = CheckoutRequestSchema.extend({ 
+/** Server-aligned Unix milliseconds, then a random UUID v4. */
+attempt_id: z.string().regex(/^[0-9]{13}\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/) });
 /** A Stripe-hosted page to send the browser to: Checkout, or the customer portal. */
 const RedirectSchema = z.object({ url: z.url() });
 const StripeEventSchema = z.object({
@@ -1963,8 +1968,19 @@ const orgsBillingCheckout = {
 		"organization_not_found",
 		"forbidden",
 		"unknown_pack",
+		"checkout_attempt_expired",
+		"checkout_attempt_changed",
+		"checkout_attempt_pending",
+		"checkout_outcome_unknown",
 		"billing_unavailable"
 	]
+};
+const orgsBillingCheckoutAttempt = {
+	...orgsBillingCheckout,
+	id: "orgs.billing.checkoutAttempt",
+	path: "/v1/orgs/{org}/billing/checkout-attempt",
+	summary: "Start or retry one Checkout attempt for a credit pack. Owners and admins only.",
+	body: CheckoutAttemptRequestSchema
 };
 const orgsBillingPortal = {
 	id: "orgs.billing.portal",
@@ -2554,6 +2570,7 @@ const endpoints = {
 	"orgs.pulls": orgsPulls,
 	"orgs.billing": orgsBilling,
 	"orgs.billing.checkout": orgsBillingCheckout,
+	"orgs.billing.checkoutAttempt": orgsBillingCheckoutAttempt,
 	"orgs.billing.portal": orgsBillingPortal,
 	"orgs.members": orgsMembers,
 	"orgs.members.change": orgsMembersChange,
@@ -4272,6 +4289,7 @@ async function scanScreenshots(dir, options = {}) {
 		withFileTypes: true
 	});
 	if (all.some((file) => file.name === ".visualtests-ladle-in-progress" && basename(file.parentPath) === ".vt" && file.isFile())) throw new Error(`Ladle capture in progress or interrupted under ${dir}; finish or recover the capture before uploading`);
+	if (all.some((file) => file.name === ".visualtests-cypress-in-progress" && file.isFile())) throw new Error(`Cypress capture in progress or interrupted under ${dir}; rerun Cypress before uploading`);
 	const paths = new Set(all.filter((file) => file.isFile()).map((file) => join(file.parentPath, file.name)));
 	const pngs = [...paths].filter((path) => path.toLowerCase().endsWith(".png")).sort();
 	const captured = pngs.filter((path) => paths.has(`${path}${SIDECAR_SUFFIX}`));

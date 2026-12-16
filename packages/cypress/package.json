@@ -1,0 +1,36 @@
+{
+	"name": "@visualtests/cypress",
+	"version": "0.1.0",
+	"description": "Visualtests screenshot capture for Cypress.",
+	"license": "MIT",
+	"homepage": "https://github.com/visualtests-dev/sdk/tree/main/packages/cypress#readme",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/visualtests-dev/sdk.git",
+		"directory": "packages/cypress"
+	},
+	"type": "module",
+	"engines": {
+		"node": ">=22"
+	},
+	"exports": {
+		".": {
+			"types": "./dist/index.d.mts",
+			"default": "./dist/index.mjs"
+		},
+		"./support": {
+			"types": "./dist/support.d.mts",
+			"default": "./dist/support.mjs"
+		}
+	},
+	"files": [
+		"bin",
+		"dist"
+	],
+	"dependencies": {
+		"zod": "4.6.7"
+	},
+	"peerDependencies": {
+		"cypress": "^16.6.0"
+	}
+}
