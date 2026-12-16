@@ -664,7 +664,7 @@ const REVIEW_VIA = [
 const ReviewRequestSchema = z.object({
 	/** Match the build's review_revision (zero if absent). A successful conditional batch always advances it once. */
 	if_review_revision: z.number().int().nonnegative().optional(),
-	decisions: z.array(ReviewDecisionSchema).min(1).max(MAX_DECISIONS_PER_REVIEW).refine((items) => new Set(items.map((item) => item.name)).size === items.length, "names must be unique"),
+	decisions: z.array(ReviewDecisionSchema).max(MAX_DECISIONS_PER_REVIEW).refine((items) => new Set(items.map((item) => item.name)).size === items.length, "names must be unique"),
 	/** Why, for the audit trail and the pull request comment. */
 	note: z.string().min(1).max(500).optional(),
 	/**
@@ -673,6 +673,18 @@ const ReviewRequestSchema = z.object({
 	*/
 	via: z.enum(REVIEW_VIA).optional(),
 	client: z.string().min(1).max(200).optional()
+}).refine(({ decisions, if_review_revision }) => decisions.length > 0 || if_review_revision !== void 0, {
+	path: ["decisions"],
+	message: "an empty review requires if_review_revision"
+}).meta({
+	if: { required: ["if_review_revision"] },
+	else: { properties: { decisions: { minItems: 1 } } }
+});
+/** A browser edit belongs to the account, revision and decisions that produced it. */
+const SessionReviewRequestSchema = ReviewRequestSchema.safeExtend({
+	if_reviewer: z.string().startsWith("user:").min(6).max(200),
+	if_review_revision: ReviewRequestSchema.shape.if_review_revision.unwrap(),
+	if_decision_snapshot: z.string().min(1).max(200)
 });
 /**
 * A re-run build's link to the previous attempt (`rerun_of` at create). Shards that don't register
@@ -905,8 +917,11 @@ const ReviewDecisionPageSchema = ScreenshotPageSchema.pick({
 const ReviewCatalogPageSchema = ReviewDecisionPageSchema.extend({ entries: z.array(ReviewCatalogEntrySchema) });
 const ReviewResultSchema = z.object({
 	build: BuildSchema,
-	decisions: z.array(DecisionViewSchema)
+	decisions: z.array(DecisionViewSchema),
+	/** A session receipt pins the next batch to the decisions just written. */
+	decision_snapshot: z.string().min(1).optional()
 });
+const SessionReviewResultSchema = ReviewResultSchema.required({ decision_snapshot: true });
 /** A pull request's latest build in one suite. */
 const SuiteSummarySchema = z.object({
 	suite: z.string(),
@@ -1770,7 +1785,7 @@ const buildsReview = {
 	id: "builds.review",
 	method: "POST",
 	path: "/v1/builds/{id}/review",
-	summary: "Approve, reject or clear (null) decisions in one batch. Supply if_review_revision to match and advance the build's review_revision (zero if absent), even when the verdict is unchanged.",
+	summary: "Approve, reject or clear (null) decisions in one batch. Supply if_review_revision to match and advance the build's review_revision (zero if absent), even when the verdict is unchanged. An empty batch requires if_review_revision and advances only the revision, preserving decision authors and timestamps.",
 	access: "review",
 	permission: { name: "reviews:decide" },
 	params: { id: buildId },
@@ -1783,7 +1798,8 @@ const buildsReview = {
 		"stale_review",
 		"not_reviewable",
 		"superseded",
-		"agent_reviews_off"
+		"agent_reviews_off",
+		"review_unavailable"
 	]
 };
 const renderInvalid = (what) => ({
@@ -2454,6 +2470,26 @@ const endpoints = {
 		]
 	},
 	"repos.builds.review": inRepository(buildsReview, "repos.builds.review"),
+	"repos.builds.session-review": {
+		...inRepository(buildsReview, "repos.builds.session-review"),
+		path: "/v1/repos/{org}/{repo}/builds/{id}/session/review",
+		summary: "Save a browser review only if the signed-in user matches if_reviewer (user:<id>) and both if_review_revision and if_decision_snapshot are current. An empty batch advances only the revision. Use the returned revision and snapshot for the next batch.",
+		access: "session",
+		permission: {
+			name: "reviews:decide",
+			browserOnly: true
+		},
+		body: SessionReviewRequestSchema,
+		response: SessionReviewResultSchema,
+		errors: [
+			...buildsReview.errors,
+			"session_changed",
+			"repository_not_found",
+			"repository_disabled",
+			"auth_unavailable",
+			"wrong_object"
+		]
+	},
 	"repos.builds.github.replay": {
 		id: "repos.builds.github.replay",
 		method: "POST",
