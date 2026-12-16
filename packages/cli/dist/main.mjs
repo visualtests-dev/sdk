@@ -6033,18 +6033,26 @@ const DEMO_BASELINE_PAGES = 20;
 * paging past failed and expired builds. None on a first run.
 */
 async function demoBaseline(client) {
+	const history = {
+		suite: "demo",
+		branch: "main",
+		limit: 100
+	};
 	let before;
 	for (let page = 0; page < DEMO_BASELINE_PAGES; page++) {
 		const builds = await client.call("builds.list", { query: {
-			suite: "demo",
-			branch: "main",
-			limit: 100,
-			...before === void 0 ? {} : { before }
+			...history,
+			before
 		} });
-		const usable = builds.find((build) => REFERENCE_STATUSES.includes(build.status));
-		if (usable) return [usable.commit];
-		if (builds.length < 100) return [];
-		before = Math.min(...builds.map((build) => build.number));
+		for (const build of builds) {
+			if (!Number.isSafeInteger(build.number) || build.number < 1 || before !== void 0 && build.number >= before) throw new Error("Demo history must have strictly decreasing positive build numbers.");
+			before = build.number;
+			if (build.suite !== history.suite || build.branch !== history.branch) continue;
+			if (build.mode === "subset" || build.pr !== null) continue;
+			if (build.status === "changes_requested" && !build.reference_build_id) continue;
+			if (REFERENCE_STATUSES.includes(build.status)) return [build.commit];
+		}
+		if (builds.length < history.limit || before === 1) return [];
 	}
 	return [];
 }
