@@ -5997,6 +5997,11 @@ async function demoScreenshots(variant) {
 async function demo(client, deps) {
 	const commit = (n) => `${Date.now().toString(16)}${n}`.padEnd(40, "0").slice(0, 40);
 	const main = commit(1);
+	const earlier = await client.call("builds.list", { query: {
+		suite: "demo",
+		branch: "main",
+		limit: 100
+	} });
 	deps.out("Baseline on main:");
 	const base = await uploadShard({
 		client,
@@ -6007,6 +6012,7 @@ async function demo(client, deps) {
 			suite: "demo",
 			commit: main,
 			branch: "main",
+			ancestors: [...new Set(earlier.map((build) => build.commit))],
 			nonce: crypto.randomUUID()
 		}
 	});
