@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readFile, readdir, writeFile } from "node:fs/promises";
 import { parseArgs, promisify } from "node:util";
 import { z } from "zod";
 import { basename, join, relative, resolve, sep } from "node:path";
@@ -179,8 +179,8 @@ const LIMITS = {
 	maxMcpBodyBytes: 524288,
 	maxGithubWebhookBytes: 26214400,
 	maxStripeWebhookBytes: 1048576,
-	/** The gzipped footer of a pack. 1,000 entries compress to a few tens of KB. */
-	maxFooterBytes: 1048576,
+	/** The bounded JSON manifest precedes the PNGs. 1,000 entries fit in this cap. */
+	maxPackManifestBytes: 131072,
 	ignoreRectsPerScreenshot: 32,
 	maxShards: 64,
 	maxAncestors: 200,
@@ -481,13 +481,10 @@ const RegisteredEntrySchema = ScreenshotEntrySchema.superRefine(({ width, height
 });
 const RegisterShardSchema = z.object({ screenshots: z.array(RegisteredEntrySchema).max(LIMITS.screenshotsPerBuild).refine((entries) => new Set(entries.map((entry) => entry.name)).size === entries.length, "names must be unique") });
 z.object({
-	version: z.literal(1),
+	version: z.literal(2),
 	images: z.array(z.object({
 		sha256: Sha256Schema,
-		offset: z.number().int().nonnegative(),
-		length: z.number().int().positive(),
-		width: z.number().int().positive(),
-		height: z.number().int().positive()
+		length: z.number().int().min(33).max(LIMITS.maxPngBytes)
 	})).min(1).max(LIMITS.imagesPerPack)
 });
 const BUILD_STATUSES = [
@@ -1522,14 +1519,6 @@ const suite = {
 	invalid: {
 		code: "bad_suite",
 		message: () => "not a suite name"
-	}
-};
-const packSha256 = {
-	schema: Sha256Schema,
-	description: "SHA-256 of the whole pack body, lowercase hex.",
-	invalid: {
-		code: "bad_request",
-		message: () => "the pack's SHA-256 must be 64 lowercase hex characters"
 	}
 };
 /** Can't reject anything; the `invalid` answer is never sent. */
@@ -2579,28 +2568,24 @@ const endpoints = {
 	"packs.upload": {
 		id: "packs.upload",
 		method: "PUT",
-		path: "/v1/builds/{id}/packs/{sha256}",
-		summary: "Upload a pack of images (see the pack format in packages/shared/src/pack.ts); each is stored on its own.",
+		path: "/v1/builds/{id}/packs",
+		summary: "Upload a length-prefixed JSON manifest and its PNGs. Each PNG is verified by SHA-256 and stored separately.",
 		access: "upload",
-		params: {
-			id: buildId,
-			sha256: packSha256
-		},
+		params: { id: buildId },
 		upload: {
 			contentType: "application/octet-stream",
-			headers: { "x-pack-index": {
+			headers: { "x-pack-length": {
 				schema: z.string(),
-				description: "Each image's length in bytes, comma separated.",
+				description: "Exact pack size in bytes.",
 				invalid: {
-					code: "bad_pack_index",
-					message: () => "missing X-Pack-Index"
+					code: "length_required",
+					message: () => "send the exact X-Pack-Length"
 				}
 			} }
 		},
 		response: UploadPackResultSchema,
 		status: [201, 200],
 		errors: [
-			"bad_pack_index",
 			"length_required",
 			"build_closed",
 			"bad_pack",
@@ -2927,15 +2912,6 @@ function toHex(bytes) {
 	for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
 	return out;
 }
-async function gzip(bytes) {
-	return collect(new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip")));
-}
-async function gzipJson(value) {
-	return gzip(new TextEncoder().encode(JSON.stringify(value)));
-}
-async function collect(stream) {
-	return new Uint8Array(await new Response(stream).arrayBuffer());
-}
 function concat(parts) {
 	const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
 	let offset = 0;
@@ -2985,40 +2961,18 @@ function captureReport(sidecar, fallbackName) {
 		...captureDiagnostics(sidecar.capture_evidence, sidecar.rerun)
 	};
 }
-async function encodePack(images) {
-	let offset = 0;
-	const footer = {
-		version: 1,
-		images: images.map(({ bytes, sha256, width, height }) => {
-			const entry = {
-				sha256,
-				offset,
-				length: bytes.length,
-				width,
-				height
-			};
-			offset += bytes.length;
-			return entry;
-		})
-	};
-	const footerBytes = await gzipJson(footer);
-	const tail = /* @__PURE__ */ new Uint8Array(8);
-	new DataView(tail.buffer).setBigUint64(0, BigInt(footerBytes.length), true);
-	const body = concat([
-		...images.map((image) => image.bytes),
-		footerBytes,
-		tail
-	]);
-	return {
-		body,
-		sha256: await sha256Hex(body),
-		lengths: footer.images.map((image) => image.length),
-		footer
-	};
-}
-/** The `X-Pack-Index` header: each image's length, comma separated. */
-function formatPackIndex(lengths) {
-	return lengths.join(",");
+/** Four big-endian bytes for the JSON length, bounded UTF-8 JSON, then PNGs in manifest order. */
+function encodePackManifest(images) {
+	const manifest = new TextEncoder().encode(JSON.stringify({
+		version: 2,
+		images: images.map(({ length, sha256 }) => ({
+			length,
+			sha256
+		}))
+	}));
+	const prefix = /* @__PURE__ */ new Uint8Array(4);
+	new DataView(prefix.buffer).setUint32(0, manifest.length);
+	return concat([prefix, manifest]);
 }
 const SIGNATURE = [
 	137,
@@ -3294,8 +3248,12 @@ async function retryFetch(deadline, fetch, url, init, options, networkError, pre
 		await prepare?.();
 		deadline.check();
 		let refused;
+		const request = typeof init === "function" ? init() : {
+			init,
+			close: void 0
+		};
 		const exchange = async (scope) => {
-			const response = await send(fetch, url, init, scope);
+			const response = await send(fetch, url, request.init, scope);
 			if (response.ok) return {
 				response,
 				attempt,
@@ -3336,15 +3294,17 @@ async function retryFetch(deadline, fetch, url, init, options, networkError, pre
 			};
 			if (attempt >= attempts) throw networkError(error, attempt);
 			delay = backoff(attempt, null, options.random, deadline.now);
+		} finally {
+			await request.close?.();
 		}
 		await wait(deadline, delay, options.sleep);
 	}
 }
 // src/api.ts
+const EMPTY_PACK_BODY = /* @__PURE__ */ new Uint8Array(0);
 const REPLAYABLE_WRITES = /* @__PURE__ */ new Set([
 	"shards.register",
 	"shards.finalize",
-	"packs.upload",
 	"suites.agentReviews.put",
 	"repos.suites.agentReviews.put",
 	"suites.settings.put",
@@ -3399,6 +3359,30 @@ var ApiError = class extends Error {
 		this.rayId = throttle?.rayId;
 	}
 };
+/** Keep a handle on the source independent of fetch's lock. Closing
+* the reader also rejects with the original error of an errored source. */
+function streamingRequest(method, headers, source) {
+	const reader = source.getReader();
+	let closing;
+	const close = () => closing ??= reader.cancel();
+	return {
+		init: {
+			method,
+			headers,
+			body: new ReadableStream({
+				async pull(controller) {
+					const next = await reader.read();
+					if (next.done) controller.close();
+					else controller.enqueue(next.value);
+				},
+				cancel: close
+			}, { highWaterMark: 0 }),
+			redirect: "manual",
+			duplex: "half"
+		},
+		close
+	};
+}
 /**
 * Retry reads and repeatable writes after transient failures. Builds use a nonce for retry
 * identity, packs are content addressed, and shard registration and finalization are idempotent.
@@ -3446,14 +3430,13 @@ var ApiClient = class {
 		});
 	}
 	uploadPack(buildId, pack) {
-		return this.call("packs.upload", {
-			params: {
-				id: buildId,
-				sha256: pack.sha256
-			},
-			body: pack.body,
-			headers: { "x-pack-index": formatPackIndex(pack.lengths) }
+		const length = "length" in pack ? pack.length : pack.body.byteLength;
+		const { path, init } = buildEndpointRequest(endpoints["packs.upload"], {
+			params: { id: buildId },
+			body: "length" in pack ? EMPTY_PACK_BODY : pack.body,
+			headers: { "x-pack-length": String(length) }
 		});
+		return requestDeadline(this.retry, void 0, (deadline) => this.request(path, init, true, deadline, "length" in pack ? pack.body : void 0));
 	}
 	finalize(buildId, shard) {
 		return this.call("shards.finalize", { params: {
@@ -3485,7 +3468,7 @@ var ApiClient = class {
 	pull(pr) {
 		return this.call("pulls.get", { params: { pr } });
 	}
-	async request(path, { method, headers: contractHeaders, body }, repeatable, deadline) {
+	async request(path, { method, headers: contractHeaders, body }, repeatable, deadline, stream) {
 		const headers = {
 			...contractHeaders,
 			...accessHeaders(this.access),
@@ -3496,7 +3479,7 @@ var ApiClient = class {
 		const target = URL.parse(`${this.baseUrl}${path}`);
 		const origin = target?.origin ?? "the configured API";
 		const operation = `${method} ${path.split("?")[0]}`;
-		const { response, text, errorBody } = await retryFetch(deadline, this.fetch, `${this.baseUrl}${path}`, {
+		const { response, text, errorBody } = await retryFetch(deadline, this.fetch, `${this.baseUrl}${path}`, stream ? () => streamingRequest(method, headers, stream()) : {
 			method,
 			headers,
 			body,
@@ -4673,10 +4656,14 @@ async function scanScreenshots(dir, options = {}) {
 			} : extra.meta;
 			if (meta) entry.meta = meta;
 		}
+		const size = bytes.length;
+		const blocks = size <= BLOCK_SIZE ? [sha256] : [];
+		if (size > BLOCK_SIZE) for (let offset = 0; offset < size; offset += BLOCK_SIZE) blocks.push(await sha256Hex(bytes.subarray(offset, offset + BLOCK_SIZE)));
 		screenshots.push({
 			entry,
-			size: bytes.length,
-			read: () => readAgain(path, sha256)
+			size,
+			read: () => readAgain(path, sha256),
+			stream: () => verifiedBlocks(path, size, blocks)
 		});
 	}
 	return {
@@ -4735,6 +4722,27 @@ async function readPngBytes(path) {
 	const bytes = new Uint8Array(await arrayBuffer(createReadStream(path, { end: LIMITS.maxPngBytes })));
 	if (bytes.length > LIMITS.maxPngBytes) throw new Error(`${path}: an image is over ${LIMITS.maxPngBytes} bytes`);
 	return bytes;
+}
+const BLOCK_SIZE = 1048576;
+async function* verifiedBlocks(path, size, digests) {
+	const file = await open(path, "r");
+	try {
+		for (let offset = 0; offset < size; offset += BLOCK_SIZE) {
+			const length = Math.min(BLOCK_SIZE, size - offset);
+			const bytes = new Uint8Array(length + Number(offset + length === size));
+			let used = 0;
+			while (used < bytes.length) {
+				const { bytesRead } = await file.read(bytes, used, bytes.length - used);
+				if (!bytesRead) break;
+				used += bytesRead;
+			}
+			const block = bytes.subarray(0, used);
+			if (used !== length || await sha256Hex(block) !== digests[offset / BLOCK_SIZE]) throw new Error(`${path} changed after it was read; capture again`);
+			yield block;
+		}
+	} finally {
+		await file.close();
+	}
 }
 /** A file's bytes once more, refused if they aren't the ones that were hashed. */
 async function readAgain(path, sha256) {
@@ -5110,9 +5118,9 @@ var StillRunning = class extends Error {
 		this.build = build;
 	}
 };
-/** Split images into packs of at most 1,000 images and 48 MB (footer included, with room to spare). */
+/** Split images into packs of at most 1,000 images and 48 MB (manifest included, with room to spare). */
 function planPacks(images, sizeOf) {
-	const budget = LIMITS.maxPackBytes - LIMITS.maxFooterBytes - 8;
+	const budget = LIMITS.maxPackBytes - LIMITS.maxPackManifestBytes - 4;
 	const packs = [];
 	let current = [];
 	let bytes = 0;
@@ -5201,9 +5209,16 @@ async function uploadMissing(client, buildId, screenshots, missing, log) {
 	const packs = planPacks(sources, sizeOf);
 	log(`Uploading ${sources.length} of ${screenshots.length} images in ${packs.length} pack(s)`);
 	for (const pack of packs) {
-		const images = [];
-		for (const screenshot of pack) images.push(await imageOf(screenshot));
-		await client.uploadPack(buildId, await encodePack(images));
+		const entries = pack.map((shot) => ({
+			length: sizeOf(shot),
+			sha256: shot.entry.sha256
+		}));
+		const manifest = encodePackManifest(entries);
+		const length = entries.reduce((sum, entry) => sum + entry.length, manifest.length);
+		await client.uploadPack(buildId, {
+			length,
+			body: () => packStream(manifest, pack)
+		});
 	}
 }
 function uniqueImages(screenshots) {
@@ -5212,15 +5227,24 @@ function uniqueImages(screenshots) {
 function sizeOf(screenshot) {
 	return "image" in screenshot ? screenshot.image.bytes.length : screenshot.size;
 }
-async function imageOf(screenshot) {
-	if ("image" in screenshot) return screenshot.image;
-	const { sha256, width, height } = screenshot.entry;
-	return {
-		bytes: await screenshot.read(),
-		sha256,
-		width,
-		height
-	};
+async function* packBytes(manifest, screenshots) {
+	yield manifest;
+	for (const shot of screenshots) if ("image" in shot) yield shot.image.bytes;
+	else if (shot.stream) yield* shot.stream();
+	else yield await shot.read();
+}
+function packStream(manifest, screenshots) {
+	const chunks = packBytes(manifest, screenshots);
+	return new ReadableStream({
+		async pull(controller) {
+			const next = await chunks.next();
+			if (next.done) controller.close();
+			else controller.enqueue(next.value);
+		},
+		async cancel() {
+			await chunks.return(void 0);
+		}
+	}, { highWaterMark: 0 });
 }
 // src/seed.ts
 async function seedDataset(options) {
