@@ -268,7 +268,7 @@ export declare function screenshot(page: Page, name: string, { testInfo, reportI
  * });
  * ```
  */
-export declare const test: import("@playwright/test").TestType<PlaywrightTestArgs & PlaywrightTestOptions & VisualtestsFixtures, PlaywrightWorkerArgs & PlaywrightWorkerOptions>;
+export declare const test: import("playwright/test").TestType<PlaywrightTestArgs & PlaywrightTestOptions & VisualtestsFixtures, PlaywrightWorkerArgs & PlaywrightWorkerOptions>;
 /** The fixture definitions `test` is extended with, for composing into another `test.extend`. */
 export declare function fixtures(): Fixtures<VisualtestsFixtures, object, PlaywrightTestArgs & PlaywrightTestOptions, PlaywrightWorkerArgs & PlaywrightWorkerOptions>;
 /** Capture Ladle stories from an existing Playwright project. */
