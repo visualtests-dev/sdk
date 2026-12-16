@@ -117,7 +117,9 @@ z.object({
 	/** Whether packs can be bought here, and if not, why. */
 	checkout: z.object({
 		available: z.boolean(),
-		message: z.string().nullable()
+		message: z.string().nullable(),
+		/** Server time in Unix milliseconds, used when starting a Checkout attempt. */
+		server_time_ms: Count.optional()
 	}),
 	/** Whether the Stripe customer portal (receipts, saved cards) can be opened: after the first purchase. */
 	portal: z.boolean(),
@@ -140,7 +142,9 @@ z.object({
 	/** The latest purchases, grants, reversals and expiries, newest first. */
 	entries: z.array(CreditEntrySchema)
 });
-z.object({ pack: z.string().min(1).max(100) });
+z.object({ pack: z.string().min(1).max(100) }).extend({ 
+/** Server-aligned Unix milliseconds, then a random UUID v4. */
+attempt_id: z.string().regex(/^[0-9]{13}\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/) });
 z.object({ url: z.url() });
 z.object({
 	id: z.string().min(1),
