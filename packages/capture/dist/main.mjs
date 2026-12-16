@@ -779,6 +779,18 @@ const ScreenshotViewSchema = DecisionViewSchema.extend({
 	size_changed: z.boolean().optional(),
 	error: z.string().optional()
 });
+z.object({ names: z.array(ScreenshotNameSchema).min(1).max(32) });
+const ReviewImagesSchema = ScreenshotViewSchema.pick({
+	name: true,
+	head: true,
+	base: true,
+	mask_url: true,
+	thumb_url: true
+});
+z.object({
+	entries: z.array(ReviewImagesSchema).min(1).max(32),
+	urls_expire_at: z.number().int().positive()
+});
 const summaryImage = ImageViewSchema.omit({ url: true }).nullable();
 const ScreenshotSummarySchema = ScreenshotViewSchema.pick({
 	name: true,
@@ -801,6 +813,8 @@ z.object({
 });
 const ScreenshotPageSchema = z.object({
 	build: BuildSchema,
+	/** Opaque identity of the shared decisions read with this page. Absent on older Workers. */
+	decision_snapshot: z.string().min(1).optional(),
 	/** False until the build has results; poll the build and ask again. */
 	ready: z.boolean(),
 	entries: z.array(ScreenshotViewSchema),
@@ -810,6 +824,30 @@ const ScreenshotPageSchema = z.object({
 	/** When the image URLs stop working, in seconds since the epoch. */
 	urls_expire_at: z.number().int().nullable()
 });
+/** Only immutable fields used to group, navigate and compare. No access tokens or private locations. */
+const ReviewCatalogEntrySchema = ScreenshotViewSchema.pick({
+	name: true,
+	status: true,
+	meta: true,
+	regions: true,
+	fingerprint: true,
+	changed_pixels: true,
+	changed_ratio: true
+}).extend({
+	head: summaryImage,
+	base: summaryImage,
+	has_mask: z.boolean(),
+	capture_environment: CaptureEvidenceSchema.shape.environment
+});
+ScreenshotPageSchema.pick({
+	build: true,
+	ready: true,
+	next_cursor: true,
+	total: true
+}).extend({
+	decision_snapshot: z.string().min(1),
+	decisions: z.array(DecisionViewSchema)
+}).extend({ entries: z.array(ReviewCatalogEntrySchema) });
 const ReviewResultSchema = z.object({
 	build: BuildSchema,
 	decisions: z.array(DecisionViewSchema)
@@ -1862,7 +1900,7 @@ const annotations = {
 		"forbidden"
 	]
 };
-({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
+({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
 // ../shared/src/capture-report.ts
 /** The same observations and replay identity in the local report and the repository's MCP response. */
 function captureDiagnostics(evidence, rerun) {

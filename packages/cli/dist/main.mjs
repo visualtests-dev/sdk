@@ -827,6 +827,18 @@ const ScreenshotViewSchema = DecisionViewSchema.extend({
 	size_changed: z.boolean().optional(),
 	error: z.string().optional()
 });
+const ImageRenewalRequestSchema = z.object({ names: z.array(ScreenshotNameSchema).min(1).max(32) });
+const ReviewImagesSchema = ScreenshotViewSchema.pick({
+	name: true,
+	head: true,
+	base: true,
+	mask_url: true,
+	thumb_url: true
+});
+const ImageRenewalSchema = z.object({
+	entries: z.array(ReviewImagesSchema).min(1).max(32),
+	urls_expire_at: z.number().int().positive()
+});
 const summaryImage = ImageViewSchema.omit({ url: true }).nullable();
 const ScreenshotSummarySchema = ScreenshotViewSchema.pick({
 	name: true,
@@ -849,6 +861,8 @@ const BuildSummarySchema = z.object({
 });
 const ScreenshotPageSchema = z.object({
 	build: BuildSchema,
+	/** Opaque identity of the shared decisions read with this page. Absent on older Workers. */
+	decision_snapshot: z.string().min(1).optional(),
 	/** False until the build has results; poll the build and ask again. */
 	ready: z.boolean(),
 	entries: z.array(ScreenshotViewSchema),
@@ -858,6 +872,32 @@ const ScreenshotPageSchema = z.object({
 	/** When the image URLs stop working, in seconds since the epoch. */
 	urls_expire_at: z.number().int().nullable()
 });
+/** Only immutable fields used to group, navigate and compare. No access tokens or private locations. */
+const ReviewCatalogEntrySchema = ScreenshotViewSchema.pick({
+	name: true,
+	status: true,
+	meta: true,
+	regions: true,
+	fingerprint: true,
+	changed_pixels: true,
+	changed_ratio: true
+}).extend({
+	head: summaryImage,
+	base: summaryImage,
+	has_mask: z.boolean(),
+	capture_environment: CaptureEvidenceSchema.shape.environment
+});
+/** Sparse decisions on a page of immutable renders. An absent name is undecided. */
+const ReviewDecisionPageSchema = ScreenshotPageSchema.pick({
+	build: true,
+	ready: true,
+	next_cursor: true,
+	total: true
+}).extend({
+	decision_snapshot: z.string().min(1),
+	decisions: z.array(DecisionViewSchema)
+});
+const ReviewCatalogPageSchema = ReviewDecisionPageSchema.extend({ entries: z.array(ReviewCatalogEntrySchema) });
 const ReviewResultSchema = z.object({
 	build: BuildSchema,
 	decisions: z.array(DecisionViewSchema)
@@ -2349,6 +2389,40 @@ const endpoints = {
 	"repos.builds.results": inRepository(buildsResults, "repos.builds.results"),
 	"repos.builds.tests": inRepository(buildsTests, "repos.builds.tests"),
 	"repos.builds.screenshots": inRepository(buildsScreenshots, "repos.builds.screenshots"),
+	"repos.builds.review-catalog": {
+		...inRepository(buildsScreenshots, "repos.builds.review-catalog"),
+		path: "/v1/repos/{org}/{repo}/builds/{id}/review-catalog",
+		summary: "Review metadata and a separate decision snapshot for one page, without signed image URLs.",
+		response: ReviewCatalogPageSchema,
+		errors: ["results_not_ready"]
+	},
+	"repos.builds.review-decisions": {
+		...inRepository(buildsScreenshots, "repos.builds.review-decisions"),
+		path: "/v1/repos/{org}/{repo}/builds/{id}/review-decisions",
+		summary: "Refresh current decisions for a page of a previously loaded review catalog.",
+		response: ReviewDecisionPageSchema,
+		errors: ["results_not_ready"]
+	},
+	"repos.builds.image-urls": {
+		id: "repos.builds.image-urls",
+		method: "POST",
+		path: "/v1/repos/{org}/{repo}/builds/{id}/image-urls",
+		summary: "Renew signed image URLs for a visible window of screenshot names. Returns each requested name once.",
+		access: "credential",
+		permission: readBuilds,
+		params: {
+			...repositoryParams,
+			id: buildId
+		},
+		body: ImageRenewalRequestSchema,
+		response: ImageRenewalSchema,
+		status: [200],
+		errors: [
+			"results_not_ready",
+			"screenshot_not_found",
+			"images_unavailable"
+		]
+	},
 	"repos.builds.review": inRepository(buildsReview, "repos.builds.review"),
 	"builds.render": buildsRender,
 	"repos.builds.render": inRepository(buildsRender, "repos.builds.render"),
