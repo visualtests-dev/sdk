@@ -1,0 +1,1954 @@
+import { constants, copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { z } from "zod";
+import { t as RECORD_SCREENSHOT } from "./record-D1DnItfJ.mjs";
+const AutoTopUpAmount = z.number().int().min(2500).max(99999999);
+const AutoTopUpSetupSchema = z.object({
+	amount: AutoTopUpAmount,
+	threshold: z.number().int().positive().max(1e7),
+	monthly_limit: AutoTopUpAmount
+});
+z.discriminatedUnion("action", [
+	AutoTopUpSetupSchema.extend({ action: z.literal("enable") }),
+	z.object({ action: z.literal("disable") }),
+	z.object({
+		action: z.literal("activate"),
+		consent_id: z.uuid()
+	})
+]);
+z.object({ url: z.url().nullable() });
+const AutoTopUpStatusSchema = z.discriminatedUnion("status", [AutoTopUpSetupSchema.extend({ status: z.enum([
+	"setup",
+	"enabled",
+	"paused",
+	"off"
+]) }), AutoTopUpSetupSchema.extend({
+	status: z.literal("ready"),
+	consent_id: z.uuid()
+})]);
+/**
+* Billing's API shapes (docs/billing.md): an organization's month against its free allowance, its
+* paid credits, the packs for sale, and the staff grant. Credits are screenshots: one pays for one
+* screenshot registered in a build.
+*/
+/** `YYYY-MM-DD`, a UTC day. */
+const Day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const Count = z.number().int().nonnegative();
+/** A credit pack for sale: one Stripe price, by its lookup key (`infra/stripe/catalog.json`). */
+const CreditPackSchema = z.object({
+	/** The price's lookup key, e.g. `credits_small_v3`: what a checkout names. */
+	id: z.string(),
+	credits: z.number().int().positive(),
+	/** In the currency's smallest unit (cents). */
+	amount: z.number().int().positive(),
+	currency: z.string()
+});
+const CreditEntrySchema = z.object({
+	kind: z.enum([
+		"purchase",
+		"grant",
+		"refund",
+		"dispute",
+		"expiry"
+	]),
+	/** The change to the paid balance: positive for purchases and grants, negative for reversals and expiry. */
+	credits: z.number().int(),
+	created_at: z.number().int(),
+	/** A grant's reason, or what a reversal was for. */
+	reason: z.string().nullable()
+});
+/**
+* Paid credits from one purchase or grant: a lot. Each expires on its own date (a purchase 12 months
+* after it was bought, a grant when staff chose, or never), and builds use the lot closest to
+* expiry first.
+*/
+const CreditLotSchema = z.object({
+	kind: z.enum(["purchase", "grant"]),
+	/** What the lot started with. */
+	credits: z.number().int().positive(),
+	/** What is left of it: refunds, use and expiry take it down. */
+	remaining: Count,
+	created_at: z.number().int(),
+	/** When what is left expires; null for a grant that never does. */
+	expires_at: z.number().int().nullable(),
+	/** A purchase's pack, or a grant's reason. */
+	reason: z.string().nullable()
+});
+z.object({
+	org: z.object({
+		id: z.string(),
+		slug: z.string(),
+		name: z.string()
+	}),
+	/** This UTC calendar month: screenshots charged so far, split into free and paid. */
+	month: z.object({
+		start: Day,
+		/** The first day of next month, when the free allowance starts again. */
+		resets: Day,
+		screenshots: Count,
+		free: Count,
+		paid: Count
+	}),
+	/**
+	* The monthly free allowance: 10,000 screenshots while the organization keeps the GitHub App
+	* installation it claimed the allowance with active, otherwise none.
+	*/
+	free: z.object({
+		eligible: z.boolean(),
+		allowance: Count,
+		remaining: Count
+	}),
+	/** Paid credits left. Negative when builds already under way used more than there was: the next pack pays that first. */
+	balance: z.number().int(),
+	/** Free and paid screenshots left this month; a build is refused when this can't cover it. */
+	available: z.number().int(),
+	/** The person may buy packs and open the payment portal: an owner or admin. */
+	can_manage: z.boolean(),
+	/** Whether packs can be bought here, and if not, why. */
+	checkout: z.object({
+		available: z.boolean(),
+		message: z.string().nullable(),
+		/** Server time in Unix milliseconds, used when starting a Checkout attempt. */
+		server_time_ms: Count.optional()
+	}),
+	/** Whether the Stripe customer portal (receipts, saved cards) can be opened: after the first purchase. */
+	portal: z.boolean(),
+	auto_top_up: AutoTopUpStatusSchema.nullable().optional(),
+	packs: z.array(CreditPackSchema),
+	/** The lots with credits left, the one used next first: the soonest to expire. */
+	lots: z.array(CreditLotSchema),
+	/**
+	* Paid credits that expire within 30 days (the first reminder) and when the first of them do,
+	* and `overdue`: credits past their expiry that the daily job hasn't written off yet (it does
+	* at its next run with a quiet ledger). Null when there are neither.
+	*/
+	expiring_soon: z.object({
+		credits: Count,
+		first_expires_at: z.number().int().nullable(),
+		overdue: Count
+	}).nullable(),
+	/** Whether the buyer is emailed before credits expire here: false where billing email is off. */
+	reminders: z.boolean(),
+	/** The latest purchases, grants, reversals and expiries, newest first. */
+	entries: z.array(CreditEntrySchema)
+});
+z.object({ pack: z.string().min(1).max(100) }).extend({ 
+/** Server-aligned Unix milliseconds, then a random UUID v4. */
+attempt_id: z.string().regex(/^[0-9]{13}\.[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/) });
+z.object({ url: z.url() });
+z.object({
+	id: z.string().min(1),
+	type: z.string().min(1),
+	data: z.object({ object: z.record(z.string(), z.unknown()) })
+});
+z.object({
+	/** False for a redelivery of an event already applied. */
+	applied: z.boolean(),
+	event: z.string()
+});
+// ../shared/src/limits.ts
+/** Hard limits that protect the service regardless of plan. See issue #1, "Limits". */
+const LIMITS = {
+	screenshotsPerBuild: 5e3,
+	maxWidth: 4096,
+	/** Work grows per row too: a 1 px wide image as tall as maxPixels allows costs seconds of CPU. */
+	maxHeight: 65536,
+	maxPixels: 4e7,
+	maxPngBytes: 26214400,
+	imagesPerPack: 1e3,
+	maxPackBytes: 50331648,
+	/** Includes the first request. Retries also consume ingress, even if the pack was already stored. */
+	packAttemptsPerImage: 8,
+	maxJsonBodyBytes: 65536,
+	maxRegistrationBytes: 33554432,
+	maxMcpBodyBytes: 524288,
+	maxGithubWebhookBytes: 26214400,
+	maxStripeWebhookBytes: 1048576,
+	/** The gzipped footer of a pack. 1,000 entries compress to a few tens of KB. */
+	maxFooterBytes: 1048576,
+	ignoreRectsPerScreenshot: 32,
+	maxShards: 64,
+	maxAncestors: 200,
+	/** A build that has not finalized by then expires. */
+	finalizeDeadlineMs: 216e5,
+	/**
+	* A build still diffing this long after it finalized completes anyway: pairs not compared by
+	* then are errors, which ask for review. The diff consumer's worst case is about 25 minutes:
+	* a 25-pair message splits on each second attempt (25, 13, 7, 4, 2, 1: five failed attempts and
+	* five 30 s retry delays), the one pair is tried six times (max_retries 5, five 30 s delays),
+	* and the dead-letter consumer tries six more times (five 30 s delays): 17 attempts of at most a
+	* minute (the 60 s CPU limit) plus 7.5 minutes of delays. An hour more than doubles that, and
+	* also catches a message dropped unparsed or a dead letter that couldn't be recorded.
+	*/
+	diffDeadlineMs: 36e5,
+	/**
+	* A re-run build (`rerun_of`) takes the shards that haven't registered from the previous attempt
+	* once nothing has registered or finalized for its settle window: at least this, plus how long
+	* the previous attempt's shards took to arrive, at most `rerunSettleMaxMs`.
+	*/
+	rerunSettleMinMs: 3e5,
+	rerunSettleMaxMs: 18e5
+};
+// ../shared/src/diagnostics.ts
+/** Bounded observations made by the capture SDK. Application-specific readiness is known by the test. */
+const CAPTURE_WAITS = [
+	"networkIdle",
+	"assets",
+	"media",
+	"layout",
+	"domSettle"
+];
+const waits = z.array(z.enum(CAPTURE_WAITS)).max(CAPTURE_WAITS.length).refine((stages) => new Set(stages).size === stages.length);
+/** Null represents a non-finite caller setting (for example, unlimited layout checks). */
+const CaptureWaitSettingsSchema = z.object({
+	networkIdleTimeout: z.number().nullable(),
+	assetTimeout: z.number().nullable(),
+	layoutChecks: z.number().nullable(),
+	layoutInterval: z.number().nullable(),
+	settleMs: z.number().nullable(),
+	settleTimeout: z.number().nullable()
+});
+const motion = z.enum([
+	"unchecked",
+	"none",
+	"ignored_only",
+	"outside_ignore",
+	"geometry_changed",
+	"unavailable"
+]);
+const ExternalMediaSchema = z.object({
+	origin: z.string().max(255).refine((value) => {
+		const url = URL.parse(value);
+		return url !== null && (url.protocol === "http:" || url.protocol === "https:") && url.origin === value;
+	}),
+	type: z.enum([
+		"image",
+		"video",
+		"iframe"
+	])
+});
+const environmentValue = z.string().regex(/^[\w.+-]{1,128}$/);
+const reportedEnvironmentValue = environmentValue.refine((value) => value.toLowerCase() !== "unknown", "Omit unknown environment details");
+const RendererEnvironmentSchema = z.object({
+	os: reportedEnvironmentValue,
+	os_release: reportedEnvironmentValue.optional(),
+	arch: reportedEnvironmentValue.optional()
+});
+const CaptureBrowserSchema = z.object({
+	name: reportedEnvironmentValue,
+	version: reportedEnvironmentValue
+});
+const CaptureEnvironmentSchema = z.object({
+	browser: CaptureBrowserSchema.nullable(),
+	viewport: z.object({
+		width: z.number().int().positive(),
+		height: z.number().int().positive(),
+		device_scale_factor: z.number().positive()
+	}),
+	runner: z.object({
+		os: environmentValue,
+		os_release: environmentValue.nullable(),
+		arch: environmentValue
+	}),
+	/** Renderer host details supplied by the caller that provisions the browser. */
+	renderer: RendererEnvironmentSchema.nullable()
+});
+const CaptureEvidenceSchema = z.object({
+	version: z.literal(1),
+	target: z.enum([
+		"viewport",
+		"full_page",
+		"locator"
+	]),
+	width: z.number().int().positive(),
+	height: z.number().int().positive(),
+	environment: CaptureEnvironmentSchema.optional(),
+	geometry: z.object({
+		document_origin_css: z.tuple([z.number(), z.number()]).nullable(),
+		device_scale_factor: z.number().positive()
+	}).optional(),
+	frames_sampled: z.union([z.literal(1), z.literal(2)]),
+	readiness: z.object({
+		checked: waits,
+		settings: CaptureWaitSettingsSchema.optional(),
+		timed_out: waits,
+		/** Checks that returned without reaching their readiness condition or deadline. */
+		unmet: waits.optional(),
+		application: z.literal("unknown"),
+		unstabilized_frames: z.number().int().positive().optional(),
+		unfrozen_images: z.number().int().positive().optional()
+	}).refine((record) => [...record.timed_out, ...record.unmet ?? []].every((stage) => record.checked.includes(stage))),
+	motion,
+	external_media: z.array(ExternalMediaSchema).max(8).optional()
+}).refine((record) => record.frames_sampled === 1 ? record.motion === "unchecked" || record.motion === "geometry_changed" : record.motion !== "unchecked");
+/** Rerun from the original working directory. Paths and titles stay local by default. */
+const text = z.string().min(1).max(1024).regex(/^[^\p{Cc}]+$/u);
+const relativeFile = text.refine((value) => !/^(?:\/|[a-z]:)|\\|(?:^|\/)\.\.(?:\/|$)/i.test(value));
+const resourceReference = /(?:\/\/\S|(?:data|blob):|[a-z][a-z\d+.-]*:\S|[?&][^\s=]+=)/i;
+/** Ladle source locations are relative to the project that built meta.json. */
+const localPath = relativeFile.refine((path) => !/[:?#&]|\/\//.test(path));
+const LadleLocationSchema = z.object({
+	file: localPath,
+	line: z.number().int().positive()
+});
+const LadleReplaySchema = z.object({
+	/** A checkout-relative build directory or a local development server origin. */
+	source: z.union([localPath, z.string().regex(/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/)]),
+	viewports: z.array(z.string().regex(/^[\w.-]+=\d+x\d+(?:@\d+(?:\.\d+)?)?$/)).max(128).optional(),
+	timeout: z.number().min(1).optional(),
+	single_frame: z.literal(true).optional()
+});
+const LadleCaptureSchema = z.object({
+	story: relativeFile.regex(/^[^*:?"<>|]+$/).refine((id) => !resourceReference.test(id)),
+	location: LadleLocationSchema.optional(),
+	replay: LadleReplaySchema.optional()
+});
+const CaptureRerunSchema = z.object({
+	config: relativeFile.nullable(),
+	file: relativeFile,
+	line: z.number().int().positive(),
+	project: z.string().max(256).regex(/^[^\p{Cc}]*$/u),
+	title_path: z.array(text).min(1).max(40),
+	/** Known empty tag set, so an exact grep cannot also match title or tag text from another test. */
+	untagged: z.literal(true).optional()
+});
+/** Suppress all replay fields together when a private URL could be disclosed by the selector. */
+const ReportableCaptureRerunSchema = CaptureRerunSchema.refine((rerun) => {
+	const paths = [rerun.file, rerun.config ?? rerun.file];
+	return paths.every((path) => !/[:?#]/.test(path)) && [
+		...paths,
+		rerun.project,
+		...rerun.title_path
+	].every((value) => !resourceReference.test(value));
+}, "a replay selector must not contain URLs or signed resource parameters");
+// ../shared/src/schemas.ts
+const Sha256Schema = z.string().regex(/^[0-9a-f]{64}$/, "must be a lowercase hex SHA-256");
+const CommitShaSchema = z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/, "must be a full git commit SHA");
+/** A suite name: its own set of baselines, e.g. "pages" or "components". */
+const SuiteSchema = z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/, "lowercase letters, digits, '.', '_' and '-'");
+/** A screenshot name, e.g. "pages/home/desktop". Printable, no leading or trailing slash. */
+const ScreenshotNameSchema = z.string().min(1).max(300).regex(/^[^\s/\p{Cc}][^\p{Cc}]*$/u, "printable characters, not starting with '/' or whitespace").refine((name) => !name.endsWith("/"), "must not end with '/'");
+const BranchSchema = z.string().min(1).max(255);
+/** `[x, y, width, height]` in pixels. */
+const RectSchema = z.tuple([
+	z.number().int().nonnegative(),
+	z.number().int().nonnegative(),
+	z.number().int().positive(),
+	z.number().int().positive()
+]);
+/** Selectors containing URLs, non-portable paths or oversized titles are useful only in the local report. */
+const SharedCaptureRerunSchema = ReportableCaptureRerunSchema.refine((rerun) => JSON.stringify(rerun).length <= 2048, "selectors shared with reviewers must fit in 2048 characters");
+/** The public subset of a capture sidecar. Frame files stay local. The test selector is optional. */
+const captureFields = {
+	/** An opaque hash of the local Playwright project, available independently of replay sharing. */
+	capture_project: Sha256Schema.optional(),
+	capture_evidence: CaptureEvidenceSchema.optional(),
+	rerun_selector: SharedCaptureRerunSchema.optional()
+};
+/** A diagnostic record describes the stored PNG, in the crop and device scale of that capture. */
+function captureSizeMatches(shot) {
+	const evidence = shot.capture_evidence;
+	return evidence === void 0 || evidence.width === shot.width && evidence.height === shot.height;
+}
+const ScreenshotEntrySchema = z.object({
+	...captureFields,
+	name: ScreenshotNameSchema,
+	sha256: Sha256Schema,
+	width: z.number().int().min(1).max(LIMITS.maxWidth),
+	height: z.number().int().min(1).max(LIMITS.maxHeight),
+	ignore: z.array(RectSchema).max(LIMITS.ignoreRectsPerScreenshot).default([]),
+	meta: z.record(z.string().max(64), z.union([
+		z.string().max(256),
+		z.number(),
+		z.boolean()
+	])).optional()
+}).refine(captureSizeMatches, "capture evidence dimensions must match the PNG");
+/**
+* Where a pull request build's result goes on GitHub. `head_sha` is the pull request's head commit
+* (`pull_request.head.sha` in the event), which the check run is posted on: on a `pull_request` run
+* the rendered commit is the merge commit GitHub creates, which the pull request doesn't show.
+*/
+const GitHubContextSchema = z.object({
+	head_sha: CommitShaSchema,
+	pr: z.number().int().positive(),
+	/** The pull request's title (`pull_request.title` in the event), shown in the review UI's lists. */
+	title: z.string().trim().min(1).max(256).optional(),
+	/**
+	* When GitHub last updated the pull request as the event saw it (`pull_request.updated_at`, ms):
+	* the newest title wins, whether it came with an upload or the `pull_request` webhook. Without it,
+	* the title is kept only while none is recorded.
+	*/
+	title_at: z.number().int().nonnegative().optional()
+});
+z.object({
+	suite: SuiteSchema,
+	mode: z.enum(["full", "subset"]).optional(),
+	allow_mass_removal: z.boolean().optional(),
+	commit: CommitShaSchema,
+	branch: BranchSchema,
+	base_branch: BranchSchema.optional(),
+	/** The pull request; `github.pr` sets it too. */
+	pr: z.number().int().positive().optional(),
+	/** First-parent ancestors of the rendered commit, nearest first. */
+	ancestors: z.array(CommitShaSchema).max(LIMITS.maxAncestors).default([]),
+	shards: z.number().int().min(1).max(LIMITS.maxShards).default(1),
+	/** The same nonce joins the same build, so a re-run shard doesn't start a new one. */
+	nonce: z.string().min(1).max(200).optional(),
+	/**
+	* The nonce of the previous attempt's build, when this build is a CI re-run (GitHub Actions
+	* attempt N names attempt N-1's). Shards that don't upload to this build within its settle
+	* window are reused from that build (docs/github.md, "Re-runs").
+	*/
+	rerun_of: z.string().min(1).max(200).optional(),
+	/** For a pull request build: the head commit its check run goes on. */
+	github: GitHubContextSchema.optional(),
+	/**
+	* How many screenshots this upload will register (this shard's, when sharded). A new build
+	* is refused up front when this month's free allowance and the paid credits can't cover
+	* them (`402 credits_exhausted`); without it, when nothing is left (docs/billing.md).
+	*/
+	screenshots: z.number().int().min(1).max(LIMITS.screenshotsPerBuild).optional()
+}).refine((build) => build.github === void 0 || build.pr === void 0 || build.pr === build.github.pr, {
+	message: "pr and github.pr name different pull requests",
+	path: ["github", "pr"]
+}).refine((build) => build.rerun_of === void 0 || build.nonce !== void 0 && build.nonce !== build.rerun_of, {
+	message: "rerun_of needs a nonce of this build's own, other than the one it names",
+	path: ["rerun_of"]
+}).refine((build) => build.mode !== "subset" || !build.allow_mass_removal, {
+	message: "allow_mass_removal is only available for full builds",
+	path: ["allow_mass_removal"]
+});
+/**
+* A screenshot as registered: within the pixel limit too, which is refused here rather than when
+* its bytes arrive. Only registration checks it: manifests stored before it still parse.
+*/
+const RegisteredEntrySchema = ScreenshotEntrySchema.superRefine(({ width, height }, ctx) => {
+	if (width * height > LIMITS.maxPixels) ctx.addIssue({
+		code: "custom",
+		message: `${width}x${height} is over the ${LIMITS.maxPixels} pixel limit`
+	});
+});
+z.object({ screenshots: z.array(RegisteredEntrySchema).max(LIMITS.screenshotsPerBuild).refine((entries) => new Set(entries.map((entry) => entry.name)).size === entries.length, "names must be unique") });
+z.object({
+	version: z.literal(1),
+	images: z.array(z.object({
+		sha256: Sha256Schema,
+		offset: z.number().int().nonnegative(),
+		length: z.number().int().positive(),
+		width: z.number().int().positive(),
+		height: z.number().int().positive()
+	})).min(1).max(LIMITS.imagesPerPack)
+});
+const BUILD_STATUSES = [
+	"pending",
+	"uploaded",
+	"diffing",
+	"completing",
+	"passed",
+	"changes_requested",
+	"accepted",
+	"rejected",
+	"expired",
+	"failed",
+	"superseded"
+];
+/** Where one image is stored. */
+const LocationSchema = z.object({
+	sha256: Sha256Schema,
+	key: z.string(),
+	length: z.number().int().positive(),
+	width: z.number().int().positive(),
+	height: z.number().int().positive()
+});
+z.object({
+	version: z.literal(1),
+	build_id: z.string(),
+	shard: z.number().int().nonnegative(),
+	screenshots: z.array(ScreenshotEntrySchema)
+});
+/** A connected group of changed pixels: its bounding box and how many pixels changed. */
+const RegionSchema = z.object({
+	x: z.number().int().nonnegative(),
+	y: z.number().int().nonnegative(),
+	w: z.number().int().positive(),
+	h: z.number().int().positive(),
+	pixels: z.number().int().positive()
+});
+const ENTRY_STATUSES = [
+	"unchanged",
+	"changed",
+	"added",
+	"removed"
+];
+const comparisonAge = z.number().int().min(1).max(20);
+const historyCount = z.number().int().min(0).max(20);
+const RecentComparisonsSchema = z.object({
+	compared: historyCount,
+	changes: z.array(z.object({
+		age: comparisonAge,
+		fingerprint: z.string().optional()
+	})).max(20),
+	unstable: z.array(comparisonAge).max(20)
+});
+const SameCommitCaptureSchema = z.object({
+	previous_build_id: z.string(),
+	previous_build_number: z.number().int().positive(),
+	outcome: z.enum([
+		"same_bytes",
+		"different_bytes",
+		"incomparable"
+	])
+});
+/** Current test names and their base-branch history, without image locations or diff data. */
+const TestSummarySchema = z.object({
+	name: z.string(),
+	compared: historyCount,
+	/** Ages of changes, newest first. Age 1 is the latest successful comparison. */
+	changes: z.array(comparisonAge).max(20),
+	/** Largest number of matching diffs, or zero if none repeated. */
+	repeated: historyCount,
+	unstable: historyCount,
+	external_media: CaptureEvidenceSchema.shape.external_media,
+	same_commit_capture: SameCommitCaptureSchema.optional()
+});
+const TestListSchema = z.array(TestSummarySchema);
+const ResultEntrySchema = z.object({
+	...captureFields,
+	same_commit_capture: SameCommitCaptureSchema.optional(),
+	recent_comparisons: RecentComparisonsSchema.optional(),
+	name: z.string(),
+	status: z.enum(ENTRY_STATUSES),
+	head: LocationSchema.nullable(),
+	base: LocationSchema.nullable(),
+	ignore: z.array(RectSchema).default([]),
+	meta: z.record(z.string(), z.union([
+		z.string(),
+		z.number(),
+		z.boolean()
+	])).optional(),
+	/** The 32 largest changed regions, largest first. */
+	regions: z.array(RegionSchema).optional(),
+	/** The 1-bit change mask, at the head's size. Only for changed pairs. */
+	mask: LocationSchema.optional(),
+	/** The head's 400 px wide thumbnail. */
+	thumb: LocationSchema.optional(),
+	/** Equal for identical changes on different screenshots (`fp1_…`); see diff-core's NOTES.md. */
+	fingerprint: z.string().optional(),
+	changed_pixels: z.number().int().nonnegative().optional(),
+	changed_ratio: z.number().min(0).max(1).optional(),
+	size_changed: z.boolean().optional(),
+	/** Why the pair could not be compared. The screenshot then counts as changed, to be reviewed. */
+	error: z.string().optional()
+});
+const ResultsSchema = z.object({
+	version: z.literal(1),
+	build_id: z.string(),
+	reference_build_id: z.string().nullable(),
+	entries: z.array(ResultEntrySchema)
+});
+const CountsSchema = z.object({
+	unchanged: z.number().int().nonnegative(),
+	changed: z.number().int().nonnegative(),
+	added: z.number().int().nonnegative(),
+	removed: z.number().int().nonnegative()
+});
+const DECISIONS = ["approved", "rejected"];
+const CommentInput = {
+	id: z.uuid(),
+	text: z.string().trim().min(1).max(2e3)
+};
+z.discriminatedUnion("kind", [
+	z.strictObject({
+		kind: z.literal("start"),
+		rect: RectSchema,
+		...CommentInput
+	}),
+	z.strictObject({
+		kind: z.literal("reply"),
+		thread: z.uuid(),
+		...CommentInput
+	}),
+	z.strictObject({
+		kind: z.literal("resolve"),
+		thread: z.uuid(),
+		resolved: z.boolean()
+	})
+]);
+const AnnotationThreadSchema = z.object({
+	id: z.uuid(),
+	rect: RectSchema,
+	resolved: z.boolean(),
+	comments: z.array(z.object({
+		...CommentInput,
+		author: z.string(),
+		author_id: z.string(),
+		created_at: z.number().int()
+	})).min(1)
+});
+const AnnotationsSchema = z.array(AnnotationThreadSchema);
+/** Only screenshots with discussions. A lone thread can be opened directly. */
+const AnnotationSummarySchema = z.object({
+	name: ScreenshotNameSchema,
+	open: z.number().int().nonnegative(),
+	total: z.number().int().positive(),
+	thread: z.uuid().nullable()
+});
+z.array(AnnotationSummarySchema);
+const MAX_DECISIONS_PER_REVIEW = 1e3;
+const ReviewDecisionSchema = z.object({
+	name: ScreenshotNameSchema,
+	/** The head the reviewer saw; null for a removed screenshot, which has none. */
+	head_sha256: Sha256Schema.nullable(),
+	/** null clears an earlier decision. */
+	decision: z.enum(DECISIONS).nullable(),
+	reason: z.string().max(500).optional()
+});
+/** Where a decision was made: the review UI, the CLI, an agent through MCP, or the API directly. */
+const REVIEW_VIA = [
+	"ui",
+	"cli",
+	"mcp",
+	"api"
+];
+const ReviewRequestSchema = z.object({
+	/** Match the build's review_revision (zero if absent). A successful conditional batch always advances it once. */
+	if_review_revision: z.number().int().nonnegative().optional(),
+	decisions: z.array(ReviewDecisionSchema).min(1).max(MAX_DECISIONS_PER_REVIEW).refine((items) => new Set(items.map((item) => item.name)).size === items.length, "names must be unique"),
+	/** Why, for the audit trail and the pull request comment. */
+	note: z.string().min(1).max(500).optional(),
+	/**
+	* Audit labels the caller declares: where the decisions were made and by which client. Who
+	* decided always comes from the credential; the MCP server sets these itself for its agents.
+	*/
+	via: z.enum(REVIEW_VIA).optional(),
+	client: z.string().min(1).max(200).optional()
+});
+/**
+* A re-run build's link to the previous attempt (`rerun_of` at create). Shards that don't register
+* by `settles_at` are filled from `build_id` (`inherited_shards`): their screenshots as that build
+* registered them, compared with this build's reference.
+*/
+const RerunSchema = z.object({
+	/** The previous attempt's build, or null when none matched (`refused` says why). */
+	build_id: z.string().nullable(),
+	build_number: z.number().int().positive().nullable(),
+	/** Shards taken from the previous attempt, because their jobs didn't upload to this build. */
+	inherited_shards: z.array(z.number().int().nonnegative()),
+	/** While shards are missing: when they will be taken from the previous attempt. */
+	settles_at: z.number().int().nullable(),
+	/** Why no shard can be taken from the previous attempt; the build then waits for every shard. */
+	refused: z.string().nullable()
+});
+const ReferenceReasonSchema = z.discriminatedUnion("code", [
+	z.object({
+		code: z.literal("first_build_of_suite"),
+		other_suites: z.array(SuiteSchema).max(5),
+		suggested_suite: SuiteSchema.optional()
+	}),
+	z.object({ code: z.literal("no_ancestors_sent") }),
+	z.object({
+		code: z.literal("no_ancestor_builds"),
+		ancestors_checked: z.number().int().positive()
+	})
+]);
+/** A caller-reported, versioned SDK identifier for diagnostics. */
+const SdkClientSchema = z.string().max(128).regex(/^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*@[0-9A-Za-z][0-9A-Za-z.+-]*$/);
+/** A build as the API returns it. */
+const BuildSchema = z.object({
+	id: z.string(),
+	number: z.number().int().positive(),
+	suite: z.string(),
+	commit: z.string(),
+	branch: z.string(),
+	base_branch: z.string().nullable(),
+	pr: z.number().int().positive().nullable(),
+	/** The pull request's head commit, where its check run is; null without `github` at create. */
+	head_sha: z.string().nullable(),
+	/** The SDK that created the build, when it identified itself. */
+	client: SdkClientSchema.optional(),
+	status: z.enum(BUILD_STATUSES),
+	/** Present only for an explicitly selected upload. */
+	mode: z.literal("subset").optional(),
+	/** Full reference size for a completed subset, when it had a reference. */
+	reference_screenshots: z.number().int().nonnegative().optional(),
+	/** Why a build failed, when it did. */
+	error: z.string().nullable(),
+	reference_build_id: z.string().nullable(),
+	/** Absent with a reference or when an older build recorded no reason. */
+	reference_reason: ReferenceReasonSchema.optional(),
+	shards: z.number().int().positive(),
+	shards_registered: z.array(z.number().int().nonnegative()),
+	shards_finalized: z.array(z.number().int().nonnegative()),
+	/** A CI re-run's link to the previous attempt's build; null (or absent) for any other build. */
+	rerun: RerunSchema.nullable().optional(),
+	counts: CountsSchema,
+	/** Advances on a decision change or an accepted conditional batch. Absent before the first edit or on older builds. */
+	review_revision: z.number().int().nonnegative().optional(),
+	/** Decisions on this build's changes, approved automatically or by a reviewer. */
+	review: z.object({
+		approved: z.number().int().nonnegative(),
+		rejected: z.number().int().nonnegative()
+	}),
+	/** Diff work planned for the build, and how much is done. */
+	diffs_planned: z.number().int().nonnegative(),
+	diffs_done: z.number().int().nonnegative(),
+	created_at: z.number().int(),
+	finalized_at: z.number().int().nullable(),
+	completed_at: z.number().int().nullable()
+});
+/** One screenshot's current decision. */
+const DecisionViewSchema = z.object({
+	name: z.string(),
+	decision: z.enum(DECISIONS).nullable(),
+	source: z.enum(["user", "auto"]).nullable(),
+	reason: z.string().nullable(),
+	decided_by: z.string().nullable(),
+	decided_at: z.number().int().nullable(),
+	/** The audit trail of the decision, when one was recorded: where, which client, and the note. */
+	via: z.enum(REVIEW_VIA).nullable().optional(),
+	client: z.string().nullable().optional(),
+	note: z.string().nullable().optional()
+});
+/** An image the browser can load: a signed, cacheable URL. */
+const ImageViewSchema = z.object({
+	sha256: z.string(),
+	width: z.number().int().positive(),
+	height: z.number().int().positive(),
+	url: z.string()
+});
+/** One results entry as the review UI sees it. */
+const ScreenshotViewSchema = DecisionViewSchema.extend({
+	...captureFields,
+	status: z.enum(ENTRY_STATUSES),
+	head: ImageViewSchema.nullable(),
+	base: ImageViewSchema.nullable(),
+	ignore: z.array(RectSchema),
+	meta: z.record(z.string(), z.union([
+		z.string(),
+		z.number(),
+		z.boolean()
+	])).optional(),
+	/** From the diff engine, as on results entries: see `ResultEntrySchema`. */
+	regions: z.array(RegionSchema).optional(),
+	/** The change mask and the head's thumbnail, as signed URLs like the images'. */
+	mask_url: z.string().optional(),
+	thumb_url: z.string().optional(),
+	fingerprint: z.string().optional(),
+	changed_pixels: z.number().int().nonnegative().optional(),
+	changed_ratio: z.number().min(0).max(1).optional(),
+	size_changed: z.boolean().optional(),
+	error: z.string().optional()
+});
+const summaryImage = ImageViewSchema.omit({ url: true }).nullable();
+const ScreenshotSummarySchema = ScreenshotViewSchema.pick({
+	name: true,
+	status: true,
+	decision: true,
+	fingerprint: true,
+	error: true,
+	changed_pixels: true,
+	changed_ratio: true,
+	size_changed: true
+}).extend({
+	head: summaryImage,
+	base: summaryImage,
+	regions: z.array(RegionSchema).max(5).optional(),
+	region_count: z.number().int().nonnegative().optional()
+});
+z.object({
+	build: BuildSchema,
+	entries: z.array(ScreenshotSummarySchema).max(2 * LIMITS.screenshotsPerBuild)
+});
+const ScreenshotPageSchema = z.object({
+	build: BuildSchema,
+	/** False until the build has results; poll the build and ask again. */
+	ready: z.boolean(),
+	entries: z.array(ScreenshotViewSchema),
+	next_cursor: z.string().nullable(),
+	/** Entries that match the filter, across every page. */
+	total: z.number().int().nonnegative(),
+	/** When the image URLs stop working, in seconds since the epoch. */
+	urls_expire_at: z.number().int().nullable()
+});
+const ReviewResultSchema = z.object({
+	build: BuildSchema,
+	decisions: z.array(DecisionViewSchema)
+});
+/** A pull request's latest build in one suite. */
+const SuiteSummarySchema = z.object({
+	suite: z.string(),
+	build: BuildSchema,
+	/** Newest build with results, including mass-removal holds beyond the history window. */
+	latest_result_number: z.number().int().positive().nullable(),
+	/** Earlier builds of this suite in the pull request, newest first. */
+	history: z.array(z.object({
+		id: z.string(),
+		number: z.number().int().positive(),
+		status: z.enum(BUILD_STATUSES),
+		commit: z.string()
+	}))
+});
+const ReviewProgressSchema = z.object({
+	/** Changed, added and removed screenshots across the latest builds. */
+	to_review: z.number().int().nonnegative(),
+	approved: z.number().int().nonnegative(),
+	rejected: z.number().int().nonnegative(),
+	undecided: z.number().int().nonnegative()
+});
+const PullStateSchema = z.enum([
+	"open",
+	"merged",
+	"closed"
+]);
+const PullViewSchema = z.object({
+	pr: z.number().int().positive(),
+	state: PullStateSchema.optional(),
+	title: z.string().nullable().optional(),
+	branch: z.string(),
+	commit: z.string(),
+	updated_at: z.number().int(),
+	suites: z.array(SuiteSummarySchema),
+	progress: ReviewProgressSchema
+});
+/**
+* One suite's base branch: its builds without a pull request on the suite's `base_branch` setting
+* (or, with none set, the branch its base-branch builds were uploaded as, `main` by default), which
+* pull requests are compared with.
+*/
+const BaselineViewSchema = z.object({
+	suite: z.string(),
+	/** The suite's base branch. */
+	branch: z.string(),
+	/**
+	* The newest base-branch build a pull request can compare with (passed, accepted or with changes
+	* requested), or null if none is eligible.
+	*/
+	baseline: BuildSchema.nullable(),
+	/** The newest `BASELINE_RECENT` base-branch builds, whatever their status, newest first. */
+	recent: z.array(BuildSchema)
+});
+/**
+* Organization-wide reads (`/v1/orgs/{org}/…`). Usage is summed from the usage database; pull
+* requests are asked of each repository's Durable Object and merged. A repository whose object
+* didn't answer is named in `unavailable_repositories`, and the rest is answered without it.
+*
+* Screenshots are the screenshots each build registered, counted once when its last shard
+* finalizes, on that UTC day; changes are its changed, added and removed screenshots, counted when
+* it completes. Billing will read the same counters.
+*/
+const UsageTotalsSchema = z.object({
+	builds: z.number().int().nonnegative(),
+	screenshots: z.number().int().nonnegative(),
+	changes: z.number().int().nonnegative()
+});
+/** A UTC calendar day, `YYYY-MM-DD`. */
+const DaySchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const UsageDaySchema = UsageTotalsSchema.extend({ day: DaySchema });
+/** A repository of the organization, as organization-wide reads name it. */
+const OrgRepoRefSchema = z.object({
+	id: z.string(),
+	slug: z.string(),
+	full_name: z.string()
+});
+/** A build, as the overview names it: where it ran and when. */
+const OrgBuildRefSchema = z.object({
+	repo: OrgRepoRefSchema,
+	id: z.string(),
+	suite: z.string(),
+	/** Its pull request; null for a branch build. */
+	pr: z.number().int().positive().nullable(),
+	branch: z.string(),
+	created_at: z.number().int(),
+	mode: BuildSchema.shape.mode
+});
+z.object({
+	/** The usage-only read skips live repository activity. */
+	usage_only: z.literal(true).optional(),
+	org: z.object({
+		id: z.string(),
+		slug: z.string(),
+		name: z.string()
+	}),
+	repositories: z.number().int().nonnegative(),
+	/**
+	* This UTC calendar month so far; `start` is its first day. `repositories`: how many of the
+	* organization's repositories built this month.
+	*/
+	month: UsageTotalsSchema.extend({
+		start: DaySchema,
+		repositories: z.number().int().nonnegative()
+	}),
+	all_time: UsageTotalsSchema,
+	/** A completed upload included screenshots, even if the usage copy is still being retried. */
+	has_screenshot_history: z.boolean().optional(),
+	/** This month's screenshots against the free monthly allowance. */
+	free: z.object({
+		allowance: z.number().int().nonnegative(),
+		used: z.number().int().nonnegative(),
+		remaining: z.number().int().nonnegative(),
+		over: z.number().int().nonnegative()
+	}),
+	/** The paid credit ledger balance, excluding free screenshots. Older services omit it. */
+	credit_balance: z.number().int().optional(),
+	/** Pull requests built in the last `INBOX_DAYS` whose latest build of some suite awaits review. */
+	pulls_awaiting_review: z.number().int().nonnegative(),
+	/** Slugs of repositories whose pull requests couldn't be read just now: not in `pulls_awaiting_review`. */
+	unavailable_repositories: z.array(z.string()),
+	/** The last `USAGE_SERIES_DAYS` UTC days, oldest first, today last; days without builds are zeros. */
+	daily: z.array(UsageDaySchema),
+	/**
+	* The organization's newest build among the repositories that answered, of any branch or pull
+	* request; null before the first.
+	*/
+	last_build: OrgBuildRefSchema.nullable()
+});
+/** One pull request in the organization's inbox. */
+const OrgPullSchema = z.object({
+	repo: OrgRepoRefSchema,
+	pr: z.number().int().positive(),
+	/** Its title on GitHub, when an upload or a webhook has said it; null until then. */
+	title: z.string().nullable(),
+	branch: z.string(),
+	commit: z.string(),
+	/** When its latest build was created. */
+	updated_at: z.number().int(),
+	/** Some suite's latest build has changes nobody has decided on. */
+	awaiting_review: z.boolean(),
+	suites: z.array(z.object({
+		suite: z.string(),
+		build_id: z.string(),
+		number: z.number().int().positive(),
+		status: z.enum(BUILD_STATUSES)
+	})),
+	progress: ReviewProgressSchema,
+	/** Screenshots in its suites' latest builds, unchanged ones included. */
+	screenshots: z.number().int().nonnegative(),
+	/**
+	* When it was accepted: its latest builds are all accepted or passed, with at least one accepted,
+	* and this is when the last of them got there. Null otherwise.
+	*/
+	accepted_at: z.number().int().nullable(),
+	/** When the last decision was made on fully reviewed latest builds. Returned for completed reviews. */
+	review_finished_at: z.number().int().optional()
+});
+z.object({
+	pulls: z.array(OrgPullSchema),
+	/** Confirms the inbox read considered only open pull requests. */
+	open_only: z.literal(true).optional(),
+	/** Pass as `cursor` for the next page; null on the last. */
+	next_cursor: z.string().nullable(),
+	/** Slugs of repositories whose pull requests couldn't be read just now: missing from this page. */
+	unavailable_repositories: z.array(z.string())
+}).extend({ pulls: z.array(OrgPullSchema.required({ review_finished_at: true })) });
+/** Who a credential is, for the UI's header and links. */
+const SessionViewSchema = z.object({
+	org: z.object({
+		id: z.string(),
+		slug: z.string()
+	}),
+	repo: z.object({
+		id: z.string(),
+		slug: z.string(),
+		full_name: z.string()
+	}),
+	scopes: z.array(z.enum(["upload", "review"]))
+});
+z.object({ error: z.object({
+	code: z.string(),
+	message: z.string(),
+	details: z.unknown().optional()
+}) });
+/** The settings that change what a comparison finds, so they are part of its cache key. */
+const DiffSettingsSchema = z.object({
+	threshold: z.number().min(0).max(1),
+	include_antialiasing: z.boolean(),
+	min_cluster_pixels: z.number().int().min(0).max(LIMITS.maxPixels),
+	max_changed_ratio: z.number().min(0).max(1)
+});
+/** One suite's settings: the comparison settings, plus how its builds are accepted. */
+const SuiteSettingsSchema = DiffSettingsSchema.extend({
+	max_removed_ratio: z.number().min(0).max(1),
+	base_branch: z.string().min(1).max(255),
+	auto_accept_base_branch: z.boolean(),
+	/**
+	* Whether bearer keys and delegated MCP calls may approve or reject this suite's changes.
+	* On by default. The repository can override it. Agents can still read.
+	*/
+	agent_reviews: z.boolean()
+});
+const SuiteSettingsViewSchema = SuiteSettingsSchema.extend({ repository_agent_reviews: z.boolean().optional() });
+const SuiteSettingsPatchSchema = SuiteSettingsSchema.partial().strict();
+const RepositoryAgentReviewsSchema = z.object({ agent_reviews: z.boolean() });
+const RepositoryAgentReviewsUpdateSchema = RepositoryAgentReviewsSchema.strict();
+const RepositorySuitesSchema = z.object({
+	agent_reviews: z.boolean(),
+	suites: z.array(z.object({
+		suite: SuiteSchema,
+		base_branch: SuiteSettingsSchema.shape.base_branch,
+		agent_reviews: z.boolean()
+	}))
+});
+/**
+* One unit of diff work. With a base, the pair is compared; without one (an added screenshot),
+* the head is only thumbnailed. `thumb` asks for the head's thumbnail, unless one is stored.
+*/
+const DiffPairSchema = z.object({
+	/** Repository-issued settings/ignore key, echoed in the receipt. Empty for thumbnail-only work. */
+	comparison_key: z.string(),
+	name: z.string(),
+	base: LocationSchema.nullable(),
+	head: LocationSchema,
+	ignore: z.array(RectSchema).max(LIMITS.ignoreRectsPerScreenshot),
+	thumb: z.boolean()
+});
+z.object({
+	version: z.literal(1),
+	org: z.string(),
+	repo: z.string(),
+	build: z.string(),
+	/** Unique per message. A split message's halves are `<chunk>.0` and `<chunk>.1`. */
+	chunk: z.string().regex(/^c_[0-9a-f]{32}(\.[01])*$/),
+	settings: DiffSettingsSchema,
+	pairs: z.array(DiffPairSchema).min(1).max(25)
+});
+z.object({
+	/** The comparison identity from the queued pair. */
+	comparison_key: DiffPairSchema.shape.comparison_key,
+	base_sha256: Sha256Schema.nullable(),
+	head_sha256: Sha256Schema,
+	/** This pair supplied a thumbnail. Several results in the same receipt can share a head. */
+	produced_thumbnail: z.literal(true).optional(),
+	outcome: z.enum([
+		"unchanged",
+		"changed",
+		"error"
+	]),
+	changed_pixels: z.number().int().nonnegative(),
+	changed_ratio: z.number().min(0).max(1),
+	size_changed: z.boolean(),
+	regions: z.array(RegionSchema),
+	fingerprint: z.string().nullable(),
+	/** SHA-256 of the mask PNG, which the consumer stored with this message's results. */
+	mask_sha256: Sha256Schema.nullable(),
+	error: z.string().nullable()
+});
+// ../shared/src/api/organization-management.ts
+const AssignableRoleSchema = z.enum([
+	"viewer",
+	"member",
+	"admin"
+]);
+const RoleSchema = z.enum([...AssignableRoleSchema.options, "owner"]);
+const Id = z.string().min(1).max(128);
+z.object({
+	mode: z.enum([
+		"invite",
+		"directory",
+		"unavailable"
+	]),
+	roles: z.array(AssignableRoleSchema),
+	members: z.array(z.object({
+		id: Id,
+		name: z.string().nullable(),
+		email: z.email(),
+		role: RoleSchema.nullable(),
+		directory_managed: z.boolean(),
+		editable: z.boolean()
+	})),
+	invitations: z.array(z.object({
+		id: Id,
+		email: z.email(),
+		role: RoleSchema.nullable(),
+		state: z.enum(["pending", "expired"]),
+		editable: z.boolean()
+	}))
+});
+z.discriminatedUnion("action", [
+	z.object({
+		action: z.literal("invite"),
+		email: z.email().max(254),
+		role: AssignableRoleSchema
+	}),
+	z.object({
+		action: z.literal("resend"),
+		id: Id
+	}),
+	z.object({
+		action: z.literal("cancel"),
+		id: Id
+	}),
+	z.object({
+		action: z.literal("role"),
+		id: Id,
+		role: AssignableRoleSchema
+	}),
+	z.object({
+		action: z.literal("remove"),
+		id: Id
+	})
+]);
+const ApiKeyScopeSchema = z.enum(["upload", "review"]);
+z.object({
+	name: z.string().trim().min(1).max(80),
+	repository: z.string().min(1).max(128),
+	scopes: z.array(ApiKeyScopeSchema).min(1).max(2)
+});
+const ApiKeySchema = z.object({
+	id: Id,
+	name: z.string().nullable(),
+	repository: z.string(),
+	creator: z.string(),
+	scopes: z.array(ApiKeyScopeSchema),
+	created_at: z.number().int(),
+	last_used_at: z.number().int().nullable()
+});
+z.object({ keys: z.array(ApiKeySchema) });
+z.object({
+	key: ApiKeySchema,
+	secret: z.string()
+});
+z.object({ ok: z.literal(true) });
+// ../shared/src/github.ts
+/** A GitHub id (installation, account, repository), as a decimal string. */
+const GitHubIdSchema = z.string().regex(/^[1-9][0-9]{0,19}$/, "a GitHub id: decimal digits");
+const OrgSlugSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{0,39}$/, "lowercase letters, digits and '-'");
+const INSTALLATION_STATES = [
+	"active",
+	"suspended",
+	"deleted"
+];
+/**
+* Whether linking this installation would claim the monthly free allowance (issue #1, "Free
+* allowance eligibility"): each GitHub account, installation and organization claims it once.
+* `claimed`: this installation's claim belongs to the organization it is linked to.
+*/
+const FREE_ALLOWANCE_STATES = [
+	"available",
+	"claimed",
+	"unavailable"
+];
+/** A repository the installation can reach, and whether it is enrolled with us. */
+const InstallationRepositorySchema = z.object({
+	github_id: z.string(),
+	full_name: z.string(),
+	/** Our repository, once the installation is linked: its organization and slug, for links. */
+	enrolled: z.object({
+		org: z.string(),
+		repo: z.string(),
+		enabled: z.boolean()
+	}).nullable()
+});
+/** An organization the signed-in person can link an installation to (they own or administer it). */
+const LinkableOrganizationSchema = z.object({
+	slug: z.string(),
+	name: z.string(),
+	role: RoleSchema
+});
+/** What the enrolment page shows for one installation. */
+const InstallationViewSchema = z.object({
+	id: z.string(),
+	account: z.object({
+		login: z.string(),
+		type: z.enum(["User", "Organization"])
+	}),
+	state: z.enum(INSTALLATION_STATES),
+	/** Where on GitHub to change which repositories the app can reach. */
+	manage_url: z.string(),
+	/** The organization it is linked to, or null while unlinked. */
+	org: z.object({
+		slug: z.string(),
+		name: z.string()
+	}).nullable(),
+	repositories: z.array(InstallationRepositorySchema),
+	/** Where the person may link it: organizations they own or administer. */
+	organizations: z.array(LinkableOrganizationSchema),
+	/** A new organization's slug and name, from the GitHub account, if the person makes one. */
+	suggested: z.object({
+		slug: z.string(),
+		name: z.string()
+	}),
+	free_allowance: z.enum(FREE_ALLOWANCE_STATES)
+});
+z.union([z.object({ org: OrgSlugSchema }), z.object({ new_org: z.object({
+	slug: OrgSlugSchema,
+	name: z.string().trim().min(1).max(100)
+}) })]);
+z.object({
+	installation: InstallationViewSchema,
+	/** `claimed` the first time an account, installation and organization link; otherwise `unavailable`. */
+	free_allowance: z.enum(["claimed", "unavailable"])
+});
+z.record(z.string(), z.unknown());
+z.object({
+	/** False for events the service doesn't act on; they are acknowledged and dropped. */
+	queued: z.boolean(),
+	delivery: z.string()
+});
+/** One call the recording fake GitHub received (`GITHUB_MODE=fake`). */
+const GitHubCallSchema = z.object({
+	seq: z.number().int().positive(),
+	at: z.number().int(),
+	method: z.enum(["POST", "PATCH"]),
+	/** The REST path, as the real client would call it. */
+	path: z.string(),
+	/** The JSON body sent. */
+	body: z.record(z.string(), z.unknown()),
+	/** The status the fake answered with. */
+	status: z.number().int(),
+	/** The id of the check run or comment it created or updated. */
+	id: z.number().int().nullable()
+});
+z.object({ repositories: z.array(z.object({
+	org: z.string(),
+	repo: z.string(),
+	full_name: z.string(),
+	calls: z.array(GitHubCallSchema)
+})) });
+// ../shared/src/render.ts
+/**
+* Rendered images for agents (the MCP server's `view_screenshot`, issue #6 §4): a crop around a
+* change, drawn by diff-core's `render`, small enough for a model's context.
+*/
+/**
+* - `overlay`: the head faded, with changed pixels in a tint colour;
+* - `side_by_side`: base on the left, head on the right;
+* - `head`, `base`: one image as it is;
+* - `mask`: the change mask (changed pixels white).
+*/
+const RENDER_VIEWS = [
+	"overlay",
+	"side_by_side",
+	"head",
+	"base",
+	"mask"
+];
+const RENDER_LIMITS = {
+	/** The long edge by default: about 1,400 visual tokens, under the models' 1,568 px tier. */
+	defaultMaxEdge: 1024,
+	/** The most a caller may ask for. */
+	maxEdge: 1568,
+	/** A rendered PNG larger than this is rendered again, smaller. */
+	maxPngBytes: 1048576,
+	/** Context around a region's box when cropping to it, in pixels. */
+	regionPad: 48,
+	/** Images in one MCP tool result. */
+	imagesPerCall: 3
+};
+/** One rendered PNG, encoded as base64 for the MCP tool result. */
+const RenderSchema = z.object({
+	name: z.string(),
+	view: z.enum(RENDER_VIEWS),
+	mime_type: z.literal("image/png"),
+	/** The PNG, base64. */
+	data: z.string(),
+	width: z.number().int().positive(),
+	height: z.number().int().positive(),
+	bytes: z.number().int().positive(),
+	/** The crop actually drawn, `[x, y, w, h]` in head pixels (clamped to the image); null for the whole image. */
+	rect: z.tuple([
+		z.number().int(),
+		z.number().int(),
+		z.number().int(),
+		z.number().int()
+	]).nullable(),
+	/** The size of the image the crop was taken from (the head's, or the base's for `base`). */
+	source: z.object({
+		width: z.number().int().positive(),
+		height: z.number().int().positive()
+	})
+});
+z.object({
+	images: z.array(RenderSchema).min(1).max(RENDER_LIMITS.imagesPerCall),
+	unavailable: z.array(z.object({
+		view: z.enum([
+			"base",
+			"head",
+			"mask"
+		]),
+		status: z.union([z.literal(404), z.literal(422)]),
+		code: z.enum(["image_not_found", "render_failed"]),
+		message: z.string()
+	})).max(RENDER_LIMITS.imagesPerCall)
+});
+/** `"x,y,w,h"`, four non-negative integers with a positive width and height. */
+function parseRect(raw) {
+	const parts = raw.split(",");
+	if (parts.length !== 4 || !parts.every((part) => /^(0|[1-9][0-9]{0,5})$/.test(part))) return null;
+	const [x, y, w, h] = parts.map(Number);
+	return w > 0 && h > 0 ? [
+		x,
+		y,
+		w,
+		h
+	] : null;
+}
+// ../shared/src/api/permissions.ts
+/** Stable product permissions for a person's membership in an organization. */
+const PermissionSchema = z.enum([
+	"builds:read",
+	"reviews:decide",
+	"comments:write",
+	"suites:configure",
+	"members:manage",
+	"api-keys:manage",
+	"billing:manage",
+	"sso:configure",
+	"installations:link"
+]);
+const buildId = {
+	schema: z.string().regex(/^b_[0-9a-f]{32}$/, "a build id: b_ and 32 hex digits"),
+	description: "The build's id, `b_` and 32 hex digits.",
+	invalid: {
+		code: "build_not_found",
+		message: (raw) => `no build ${raw} in this repository`
+	}
+};
+z.string().regex(/^(0|[1-9][0-9]{0,2})$/).transform(Number);
+const suite = {
+	schema: SuiteSchema,
+	description: "The suite's name.",
+	invalid: {
+		code: "bad_suite",
+		message: () => "not a suite name"
+	}
+};
+/** Can't reject anything; the `invalid` answer is never sent. */
+const NEVER_INVALID = {
+	code: "bad_request",
+	message: () => "invalid query"
+};
+/** A query string, as given. */
+const queryString = (description) => ({
+	schema: z.string().optional(),
+	description,
+	invalid: NEVER_INVALID
+});
+/** A query number that is ignored, not rejected, when it doesn't parse. */
+const lenientInteger = (description, check) => ({
+	schema: z.coerce.number().int().refine(check).optional().catch(void 0),
+	description,
+	invalid: NEVER_INVALID
+});
+z.object({ ok: z.literal(true) });
+const BuildListSchema = z.array(BuildSchema);
+z.object({ 
+/** The SHA-256 of every image the repository doesn't hold (docs/retention.md): upload these. */
+missing: z.array(Sha256Schema) });
+z.object({
+	/** False when every image in the pack was already stored (a retry). */
+	stored: z.boolean(),
+	images: z.number().int().positive()
+});
+z.object({
+	build: BuildSchema,
+	/**
+	* The page the build is reviewed on: its pull request's, or the build's own. Present when
+	* the directory can supply the repository’s names.
+	*/
+	review_url: z.url().optional()
+});
+z.object({ signed_out: z.literal(true) });
+const BillingKindSchema = z.enum(["self_serve", "enterprise"]);
+z.object({
+	/** The GitHub App for this environment, when configured. */
+	github_app_slug: z.string().optional(),
+	/** The upload origin when it is configured separately from the browser app. */
+	api_url: z.url().optional(),
+	user: z.object({
+		id: z.string(),
+		login: z.string(),
+		email: z.string().nullable(),
+		name: z.string().nullable(),
+		github_user_id: z.string().nullable(),
+		workos_user_id: z.string().nullable()
+	}),
+	organizations: z.array(z.object({
+		id: z.string(),
+		slug: z.string(),
+		name: z.string(),
+		billing: BillingKindSchema,
+		/** The WorkOS organization holding this organization's SSO connections. */
+		workos_org_id: z.string().nullable(),
+		role: RoleSchema,
+		permissions: PermissionSchema.array().optional(),
+		repositories: z.array(z.object({
+			id: z.string(),
+			slug: z.string(),
+			full_name: z.string(),
+			enabled: z.boolean()
+		}))
+	}))
+});
+z.object({
+	access_url: z.string().nullable(),
+	repositories: z.array(z.object({
+		slug: z.string(),
+		full_name: z.string(),
+		connected_at: z.number().int(),
+		/** GitHub's latest repository update, when available from the installation listing. */
+		updated_at: z.number().int().nullable(),
+		/** Last UTC day with a finalized upload containing screenshots. */
+		last_build_day: z.string().nullable()
+	}))
+});
+/** `/v1/repos/{org}/{repo}`: a repository a credential can't use is answered as if it didn't exist. */
+const SlugSchema = z.string().regex(/^[\w.-]{1,100}$/);
+const repositoryParams = {
+	org: {
+		schema: SlugSchema,
+		description: "The organization's slug.",
+		invalid: {
+			code: "repository_not_found",
+			message: (raw) => `no organization ${raw}`
+		}
+	},
+	repo: {
+		schema: SlugSchema,
+		description: "The repository's slug within the organization.",
+		invalid: {
+			code: "repository_not_found",
+			message: (raw) => `no repository ${raw}`
+		}
+	}
+};
+z.object({
+	org: z.string().regex(/^[a-z0-9-]{1,40}$/),
+	/** "owner/name", as GitHub would report it. */
+	repo: z.string().regex(/^[\w.-]+\/(?!\.{1,2}$)[\w.-]+$/),
+	/** The GitHub repository id an OIDC token's `repository_id` claim would carry. */
+	github_repository_id: z.string().regex(/^[0-9]{1,20}$/).optional(),
+	scopes: z.array(z.enum(["upload", "review"])).default(["upload", "review"]),
+	/**
+	* Link the repository to this GitHub App installation, recorded as if its webhook had arrived and
+	* it had been enrolled, so pull request builds get check runs and a comment (from the recording
+	* fake GitHub, under `GITHUB_MODE=fake`).
+	*/
+	installation: z.object({
+		id: GitHubIdSchema,
+		account_id: GitHubIdSchema,
+		account_login: z.string()
+	}).optional(),
+	/**
+	* Credits granted to a new organization, so local builds aren't refused for want of them
+	* (docs/billing.md). An organization that already exists keeps what it has. 0 grants none.
+	*/
+	credits: z.number().int().nonnegative().max(1e9).default(1e8),
+	/**
+	* People in the organization besides `dev`, each with a role, as if invited: local users with a
+	* made-up GitHub identity, whom the fake AuthKit lists. A viewer to sign in as, say. Under the
+	* fake AuthKit (and no real GitHub sign-in), adding any approves the organization for early
+	* access, so they're admitted. A
+	* role given again replaces the last.
+	*/
+	members: z.array(z.object({
+		login: z.string().regex(/^[a-z0-9-]{1,39}$/),
+		role: RoleSchema
+	})).max(20).default([])
+});
+z.object({
+	org_id: z.string(),
+	repo_id: z.string(),
+	github_repository_id: z.string(),
+	review_url: z.url(),
+	/** The only place the token's secret ever appears. */
+	token: z.string()
+});
+z.object({ days: z.array(UsageDaySchema.refine((row) => {
+	const at = Date.parse(`${row.day}T00:00:00Z`);
+	return !Number.isNaN(at) && new Date(at).toISOString().slice(0, 10) === row.day;
+}, {
+	message: "not a calendar day",
+	path: ["day"]
+})).max(62).refine((days) => new Set(days.map((row) => row.day)).size === days.length, "days must be unique") });
+z.object({
+	repositories: z.number().int().nonnegative(),
+	objects: z.number().int().nonnegative()
+});
+const readBuilds = { name: "builds:read" };
+const buildsList = {
+	id: "builds.list",
+	method: "GET",
+	path: "/v1/builds",
+	summary: "Builds, newest first.",
+	access: "credential",
+	permission: readBuilds,
+	query: {
+		suite: queryString("Only this suite."),
+		branch: queryString("Only this branch."),
+		before: lenientInteger("Only builds numbered below this, for paging.", (n) => n > 0),
+		limit: lenientInteger("At most this many (1 to 100, default 20).", () => true)
+	},
+	response: BuildListSchema,
+	status: [200],
+	errors: []
+};
+const buildsGet = {
+	id: "builds.get",
+	method: "GET",
+	path: "/v1/builds/{id}",
+	summary: "One build. GitHub Actions OIDC can poll builds for its own pull request or branch.",
+	access: "credential",
+	oidc: true,
+	permission: readBuilds,
+	params: { id: buildId },
+	response: BuildSchema,
+	status: [200],
+	errors: ["pr_mismatch", "ref_mismatch"]
+};
+const buildsResults = {
+	id: "builds.results",
+	method: "GET",
+	path: "/v1/builds/{id}/results",
+	summary: "Every screenshot of a completed build and how it compares with the reference.",
+	access: "credential",
+	permission: readBuilds,
+	params: { id: buildId },
+	response: ResultsSchema,
+	status: [200],
+	errors: ["results_not_ready"]
+};
+const buildsTests = {
+	...buildsResults,
+	id: "builds.tests",
+	path: "/v1/builds/{id}/tests",
+	summary: "Active screenshots in a build and their recent comparison history on the base branch.",
+	response: TestListSchema
+};
+const MAX_SCREENSHOT_PAGE = 1e3;
+const buildsScreenshots = {
+	id: "builds.screenshots",
+	method: "GET",
+	path: "/v1/builds/{id}/screenshots",
+	summary: "A page of a build's screenshots for review: results entries, their decisions and signed image URLs. Not ready (`ready: false`) until the build has results.",
+	access: "credential",
+	permission: readBuilds,
+	params: { id: buildId },
+	query: {
+		cursor: queryString("The `next_cursor` of the previous page."),
+		limit: {
+			schema: z.string().regex(/^[1-9][0-9]{0,3}$/).transform(Number).pipe(z.number().max(MAX_SCREENSHOT_PAGE)).optional(),
+			description: `Entries per page, 1 to ${MAX_SCREENSHOT_PAGE} (default 200).`,
+			invalid: {
+				code: "bad_limit",
+				message: () => `limit must be 1 to ${MAX_SCREENSHOT_PAGE}`
+			}
+		},
+		status: {
+			schema: z.string().transform((raw) => raw.split(",")).pipe(z.array(z.enum(ENTRY_STATUSES))).optional(),
+			description: `Only these statuses, comma separated: ${ENTRY_STATUSES.join(", ")}.`,
+			invalid: {
+				code: "bad_status",
+				message: () => `status must be a comma-separated list of ${ENTRY_STATUSES.join(", ")}`
+			}
+		},
+		changed_only: {
+			schema: z.string().optional().transform((raw) => raw === "1" || raw === "true"),
+			description: "`true` (or `1`) leaves unchanged screenshots out.",
+			invalid: NEVER_INVALID
+		},
+		name: queryString("Only the screenshot with this name (a page of at most one entry).")
+	},
+	response: ScreenshotPageSchema,
+	status: [200],
+	errors: ["images_unavailable"]
+};
+const buildsReview = {
+	id: "builds.review",
+	method: "POST",
+	path: "/v1/builds/{id}/review",
+	summary: "Approve, reject or clear (null) decisions in one batch. Supply if_review_revision to match and advance the build's review_revision (zero if absent), even when the verdict is unchanged.",
+	access: "review",
+	permission: { name: "reviews:decide" },
+	params: { id: buildId },
+	body: ReviewRequestSchema,
+	jsonBodyLimit: 5242880,
+	response: ReviewResultSchema,
+	status: [200],
+	errors: [
+		"stale_decision",
+		"stale_review",
+		"not_reviewable",
+		"superseded",
+		"agent_reviews_off"
+	]
+};
+const renderInvalid = (what) => ({
+	code: "bad_render",
+	message: () => what
+});
+const buildsRender = {
+	id: "builds.render",
+	method: "GET",
+	path: "/v1/builds/{id}/render",
+	summary: `One screenshot of a completed build drawn for an agent: cropped to \`rect\` and scaled to fit \`max_edge\` (at most ${RENDER_LIMITS.maxEdge} px), as a base64 PNG.`,
+	access: "credential",
+	permission: readBuilds,
+	params: { id: buildId },
+	query: {
+		name: {
+			schema: ScreenshotNameSchema,
+			description: "The screenshot's name.",
+			invalid: {
+				code: "screenshot_not_found",
+				message: (raw) => `no screenshot ${raw} in this build`
+			}
+		},
+		view: {
+			schema: z.enum(RENDER_VIEWS).default("overlay"),
+			description: `What to draw: ${RENDER_VIEWS.join(", ")} (default overlay).`,
+			invalid: renderInvalid(`view must be one of ${RENDER_VIEWS.join(", ")}`)
+		},
+		rect: {
+			schema: z.string().transform(parseRect).pipe(z.tuple([
+				z.number(),
+				z.number(),
+				z.number(),
+				z.number()
+			])).optional(),
+			description: "The crop, `x,y,w,h` in head pixels; the whole image when left out.",
+			invalid: renderInvalid("rect must be x,y,w,h: four integers, w and h positive")
+		},
+		max_edge: {
+			schema: z.string().regex(/^[1-9][0-9]{0,3}$/).transform(Number).pipe(z.number().max(RENDER_LIMITS.maxEdge)).optional(),
+			description: `The output's long edge at most, 1 to ${RENDER_LIMITS.maxEdge} (default ${RENDER_LIMITS.defaultMaxEdge}).`,
+			invalid: renderInvalid(`max_edge must be 1 to ${RENDER_LIMITS.maxEdge}`)
+		}
+	},
+	response: RenderSchema,
+	status: [200],
+	errors: [
+		"results_not_ready",
+		"screenshot_not_found",
+		"image_not_found",
+		"render_failed"
+	]
+};
+const sessionGet = {
+	id: "session.get",
+	method: "GET",
+	path: "/v1/session",
+	summary: "Who this credential is, for the UI: its organization and repository by name, and its scopes.",
+	access: "credential",
+	permission: readBuilds,
+	response: SessionViewSchema,
+	status: [200],
+	errors: ["repository_not_found"]
+};
+const pullsList = {
+	id: "pulls.list",
+	method: "GET",
+	path: "/v1/pulls",
+	summary: "Pull requests with builds, most recently built first.",
+	access: "credential",
+	permission: readBuilds,
+	response: z.array(PullViewSchema),
+	status: [200],
+	errors: []
+};
+const pullsSearch = {
+	...pullsList,
+	id: "pulls.search",
+	path: "/v1/pulls/search",
+	summary: "Search pull requests with builds by GitHub state, number, title or branch.",
+	access: "session",
+	permission: {
+		...readBuilds,
+		browserOnly: true,
+		message: "Sign in to search pull requests."
+	},
+	query: {
+		state: {
+			schema: PullStateSchema.optional(),
+			description: "Only pull requests in this GitHub state. Omit to show all states.",
+			invalid: {
+				code: "bad_request",
+				message: () => "state must be open, merged or closed"
+			}
+		},
+		q: queryString("Search for a pull request by number, title or branch.")
+	},
+	response: z.array(PullViewSchema),
+	status: [200],
+	errors: ["bad_request", "forbidden"]
+};
+const baselinesList = {
+	id: "baselines.list",
+	method: "GET",
+	path: "/v1/baselines",
+	summary: "Each suite's base branch: the build pull requests compare with, and its newest builds.",
+	access: "credential",
+	permission: readBuilds,
+	response: z.array(BaselineViewSchema),
+	status: [200],
+	errors: []
+};
+const pullsGet = {
+	id: "pulls.get",
+	method: "GET",
+	path: "/v1/pulls/{pr}",
+	summary: "One pull request: the latest build of each suite and the review's progress.",
+	access: "credential",
+	permission: readBuilds,
+	params: { pr: {
+		schema: z.string().regex(/^[1-9][0-9]{0,9}$/).transform(Number),
+		description: "The pull request's number.",
+		invalid: {
+			code: "pull_not_found",
+			message: (raw) => `no pull request ${raw}`
+		}
+	} },
+	response: PullViewSchema,
+	status: [200],
+	errors: ["pull_not_found"]
+};
+const suitesList = {
+	id: "suites.list",
+	method: "GET",
+	path: "/v1/suites",
+	summary: "Suites with full builds, their base branches and saved agent review settings, and the repository-wide override.",
+	access: "credential",
+	permission: readBuilds,
+	response: RepositorySuitesSchema,
+	status: [200],
+	errors: []
+};
+const configureSuites = {
+	name: "suites:configure",
+	browserOnly: true,
+	message: "Only the organization's owners and admins signed in from the browser can change these settings."
+};
+const repositoryAgentReviewsPut = {
+	id: "suites.agentReviews.put",
+	method: "PUT",
+	path: "/v1/suites/agent-reviews",
+	summary: "Turn agent reviews on or off across the repository as an owner or admin signed in from the browser. Suite choices are preserved.",
+	access: "review",
+	permission: configureSuites,
+	body: RepositoryAgentReviewsUpdateSchema,
+	response: RepositoryAgentReviewsSchema,
+	status: [200],
+	errors: []
+};
+const suitesSettingsGet = {
+	id: "suites.settings.get",
+	method: "GET",
+	path: "/v1/suites/{suite}/settings",
+	summary: "A suite's saved comparison and agent review settings, and the repository agent review override.",
+	access: "credential",
+	permission: readBuilds,
+	params: { suite },
+	response: SuiteSettingsViewSchema,
+	status: [200],
+	errors: []
+};
+const suitesSettingsPut = {
+	id: "suites.settings.put",
+	method: "PUT",
+	path: "/v1/suites/{suite}/settings",
+	summary: "Change a suite's comparison settings as an owner or admin signed in from the browser. New builds use them; existing builds keep their comparison settings.",
+	access: "review",
+	permission: configureSuites,
+	params: { suite },
+	body: SuiteSettingsPatchSchema,
+	response: SuiteSettingsSchema,
+	status: [200],
+	errors: []
+};
+/** `/v1/orgs/{org}`: an organization the signed-in person isn't a member of is answered as if it didn't exist. */
+const organizationParams = { org: {
+	schema: SlugSchema,
+	description: "The organization's slug.",
+	invalid: {
+		code: "organization_not_found",
+		message: (raw) => `no organization ${raw}`
+	}
+} };
+const organizationManagementErrors = [
+	"organization_not_found",
+	"organization_suspended",
+	"forbidden",
+	"management_unavailable"
+];
+[...organizationManagementErrors];
+[...organizationManagementErrors];
+({ ...organizationParams }), z.string().regex(/^tok[a-z0-9]+$/), [...organizationManagementErrors];
+/** The inbox's position: the last pull request of the previous page. */
+const INBOX_CURSOR_PATTERN = /^(\d{1,15}):([\w-]{1,64}):([1-9]\d{0,9})$/;
+z.literal("true").optional();
+z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.enum(["true", "false"]).optional().transform((value) => value === "true"), SlugSchema.optional(), z.string().regex(INBOX_CURSOR_PATTERN).optional(), lenientInteger("Pull requests per page, 1 to 50 (default 20).", (n) => n >= 1 && n <= 50);
+/** The same endpoint under `/v1/repos/{org}/{repo}`, which a person's session can call. */
+function inRepository(endpoint, id) {
+	return {
+		...endpoint,
+		id,
+		path: `/v1/repos/{org}/{repo}${endpoint.path.slice(3)}`,
+		params: {
+			...repositoryParams,
+			...endpoint.params
+		}
+	};
+}
+const annotations = {
+	path: "/v1/repos/{org}/{repo}/builds/{id}/annotations",
+	access: "session",
+	params: {
+		...repositoryParams,
+		id: buildId
+	},
+	query: { name: {
+		schema: ScreenshotNameSchema,
+		description: "The screenshot in this build.",
+		invalid: {
+			code: "bad_request",
+			message: () => "A valid screenshot name is required."
+		}
+	} },
+	response: AnnotationsSchema,
+	status: [200],
+	errors: [
+		"repository_disabled",
+		"wrong_object",
+		"forbidden"
+	]
+};
+({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
+// ../shared/src/bytes.ts
+/** SHA-256 of some bytes, as lowercase hex. */
+async function sha256Hex(bytes) {
+	return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+}
+function toHex(bytes) {
+	let out = "";
+	for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
+	return out;
+}
+Array.from({ length: 256 }, (_, n) => {
+	let c = n;
+	for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ c >>> 1 : c >>> 1;
+	return c >>> 0;
+});
+// ../shared/src/sidecar.ts
+/** What a capture records about one screenshot besides its pixels. */
+const SidecarEntrySchema = z.object({
+	/** Rectangles the comparison ignores, in image pixels. */
+	ignore: z.array(RectSchema).max(LIMITS.ignoreRectsPerScreenshot).default([]),
+	/** Capture metadata: browser and version, viewport, device scale factor, OS. */
+	meta: ScreenshotEntrySchema.shape.meta,
+	/** Two captures of the same page differed. */
+	unstable: z.boolean().optional()
+});
+/**
+* The file beside each screenshot: `<file>.png` is described by `<file>.png.visualtests.json` in
+* the same directory. `visualtests upload` pairs the two and never uploads the JSON; when a
+* directory has any, it uploads only the PNGs that have one, under the name the sidecar gives.
+*/
+const SIDECAR_SUFFIX = ".visualtests.json";
+/** A directory with this marker contains an unpublished Cypress capture set. */
+const CYPRESS_CAPTURE_MARKER = ".visualtests-cypress-in-progress";
+/** The Playwright test that wrote a screenshot. Kept out of what is uploaded. */
+const SidecarTestSchema = z.object({
+	/** Playwright's `testId`; it differs between `--repeat-each` repeats. */
+	id: z.string(),
+	/**
+	* The project and title path: one test across its retries and repeats, and unique in a run
+	* (Playwright refuses two tests with the same title in one file). Upload compares this.
+	*/
+	title: z.string(),
+	retry: z.number().int().nonnegative(),
+	repeat: z.number().int().nonnegative()
+});
+SidecarEntrySchema.extend({
+	version: z.literal(2),
+	/**
+	* The screenshot's name. The Playwright fixture writes into Playwright's per-test output
+	* folder, whose path isn't the name; without one, the name is the PNG's path.
+	*/
+	name: ScreenshotNameSchema.optional(),
+	/** The PNG this describes; upload refuses a pair that doesn't match (an interrupted capture). */
+	sha256: Sha256Schema.optional(),
+	test: SidecarTestSchema.optional(),
+	capture_evidence: CaptureEvidenceSchema.optional(),
+	rerun: CaptureRerunSchema.optional(),
+	/** Local Ladle story identity and capture settings. Never uploaded. */
+	ladle: LadleCaptureSchema.optional().catch(void 0)
+});
+// src/selection.ts
+/** Match captures to Cypress tests and keep only the final passing attempt for each. */
+function selectCaptures(recorded, runs) {
+	if (!recorded.length) return [];
+	const tests = /* @__PURE__ */ new Map();
+	for (const { spec, tests: specTests } of runs) for (const test of specTests) {
+		const key = testKey(spec.relative, test.title);
+		const matches = tests.get(key) ?? [];
+		matches.push(test);
+		tests.set(key, matches);
+	}
+	const named = /* @__PURE__ */ new Map();
+	for (const capture of recorded) {
+		const { spec, titlePath, retry } = capture;
+		const [test, duplicate] = tests.get(testKey(spec, titlePath)) ?? [];
+		if (!test || duplicate) throw new Error(`Could not match the capture to one Cypress test. Give "${titlePath.join(" > ")}" in ${spec} a unique title path`);
+		if (test.state !== "passed" || retry !== test.attempts.findLastIndex((attempt) => attempt.state === "passed")) continue;
+		const key = capture.name.toLowerCase();
+		const previous = named.get(key);
+		if (previous) throw new Error(`Cypress screenshots "${previous.name}" (${captureLocation(previous)}) and "${capture.name}" (${captureLocation(capture)}) have conflicting names. Give each cy.visualScreenshot() a unique name. Names are compared case-insensitively.`);
+		named.set(key, capture);
+	}
+	return [...named.values()];
+}
+function captureLocation({ spec, titlePath }) {
+	return `${spec}: ${titlePath.join(" > ")}`;
+}
+function testKey(spec, titlePath) {
+	return JSON.stringify([spec, titlePath]);
+}
+// src/index.ts
+/** Register the recording task and return the callback for Cypress's after:run. */
+function registerVisualtests(on, { projectRoot }) {
+	const captures = [];
+	on("task", { [RECORD_SCREENSHOT](capture) {
+		ScreenshotNameSchema.parse(capture.name);
+		captures.push(capture);
+		return null;
+	} });
+	return async function markCaptures(results) {
+		const recorded = captures.splice(0);
+		if (!results || !("totalFailed" in results) || results.totalFailed !== 0) return;
+		const { screenshotsFolder, trashAssetsBeforeRuns } = results.config;
+		if (!trashAssetsBeforeRuns) throw new Error("Visualtests requires trashAssetsBeforeRuns: true so old Cypress captures cannot be uploaded");
+		if (screenshotsFolder === false) throw new Error("Visualtests requires Cypress's screenshotsFolder to be enabled");
+		await publishCaptures(resolve(projectRoot, screenshotsFolder), selectCaptures(recorded, results.runs));
+	};
+}
+/** Stage beside the published directory, then make the complete set visible in one rename. */
+async function publishCaptures(folder, captures) {
+	await mkdir(folder, { recursive: true });
+	const workspace = await mkdtemp(join(folder, ".visualtests-cypress-"));
+	const staging = join(workspace, "captures");
+	try {
+		await writeFile(join(workspace, CYPRESS_CAPTURE_MARKER), "");
+		await mkdir(staging);
+		for (const [index, { name, path }] of captures.entries()) {
+			const png = join(staging, `${index}.png`);
+			await copyFile(path, png, constants.COPYFILE_FICLONE);
+			const sidecar = {
+				version: 2,
+				name,
+				sha256: await sha256Hex(await readFile(png))
+			};
+			await writeFile(`${png}${SIDECAR_SUFFIX}`, `${JSON.stringify(sidecar)}\n`);
+		}
+		const published = join(folder, "visualtests-captures");
+		await rename(staging, published);
+	} finally {
+		await rm(staging, {
+			force: true,
+			recursive: true
+		});
+		await rm(workspace, {
+			force: true,
+			recursive: true
+		});
+	}
+}
+export { registerVisualtests };
