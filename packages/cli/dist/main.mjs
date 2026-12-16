@@ -1467,7 +1467,8 @@ const PermissionSchema = z.enum([
 	"api-keys:manage",
 	"billing:manage",
 	"sso:configure",
-	"installations:link"
+	"installations:link",
+	"github:replay"
 ]);
 const buildId = {
 	schema: z.string().regex(/^b_[0-9a-f]{32}$/, "a build id: b_ and 32 hex digits"),
@@ -2424,6 +2425,30 @@ const endpoints = {
 		]
 	},
 	"repos.builds.review": inRepository(buildsReview, "repos.builds.review"),
+	"repos.builds.github.replay": {
+		id: "repos.builds.github.replay",
+		method: "POST",
+		path: "/v1/repos/{org}/{repo}/builds/{id}/github/replay",
+		summary: "Queue parked GitHub updates for a build as an owner or admin signed in from the browser.",
+		access: "session",
+		permission: {
+			name: "github:replay",
+			browserOnly: true
+		},
+		params: {
+			...repositoryParams,
+			id: buildId
+		},
+		response: z.object({ queued: z.boolean() }),
+		status: [200],
+		errors: [
+			"build_not_found",
+			"wrong_object",
+			"repository_disabled",
+			"auth_unavailable",
+			"github_unavailable"
+		]
+	},
 	"builds.render": buildsRender,
 	"repos.builds.render": inRepository(buildsRender, "repos.builds.render"),
 	"repos.builds.render-comparison": {
