@@ -172,8 +172,8 @@ const LIMITS = {
 	maxMcpBodyBytes: 524288,
 	maxGithubWebhookBytes: 26214400,
 	maxStripeWebhookBytes: 1048576,
-	/** The gzipped footer of a pack. 1,000 entries compress to a few tens of KB. */
-	maxFooterBytes: 1048576,
+	/** The bounded JSON manifest precedes the PNGs. 1,000 entries fit in this cap. */
+	maxPackManifestBytes: 131072,
 	ignoreRectsPerScreenshot: 32,
 	maxShards: 64,
 	maxAncestors: 200,
@@ -464,13 +464,10 @@ const RegisteredEntrySchema = ScreenshotEntrySchema.superRefine(({ width, height
 });
 z.object({ screenshots: z.array(RegisteredEntrySchema).max(LIMITS.screenshotsPerBuild).refine((entries) => new Set(entries.map((entry) => entry.name)).size === entries.length, "names must be unique") });
 z.object({
-	version: z.literal(1),
+	version: z.literal(2),
 	images: z.array(z.object({
 		sha256: Sha256Schema,
-		offset: z.number().int().nonnegative(),
-		length: z.number().int().positive(),
-		width: z.number().int().positive(),
-		height: z.number().int().positive()
+		length: z.number().int().min(33).max(LIMITS.maxPngBytes)
 	})).min(1).max(LIMITS.imagesPerPack)
 });
 const BUILD_STATUSES = [
