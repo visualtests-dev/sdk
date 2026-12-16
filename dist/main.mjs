@@ -503,6 +503,12 @@ const BUILD_STATUSES = [
 	"failed",
 	"superseded"
 ];
+/** Statuses a build can be picked as a reference from, best first. */
+const REFERENCE_STATUSES = [
+	"passed",
+	"accepted",
+	"changes_requested"
+];
 /** Where one image is stored. */
 const LocationSchema = z.object({
 	sha256: Sha256Schema,
@@ -5994,14 +6000,34 @@ async function demoScreenshots(variant) {
 	}
 	return shots;
 }
+/** Pages of earlier demo builds `demoBaseline` reads before giving up: 2,000 builds. */
+const DEMO_BASELINE_PAGES = 20;
+/**
+* The commit of the newest earlier demo build on main that can serve as a reference, as the
+* demo baseline's only ancestor. A new baseline on main must compare against the one it replaces,
+* as a CI build with its Git history does; the demo has no history, so it looks the baseline up,
+* paging past failed and expired builds. None on a first run.
+*/
+async function demoBaseline(client) {
+	let before;
+	for (let page = 0; page < DEMO_BASELINE_PAGES; page++) {
+		const builds = await client.call("builds.list", { query: {
+			suite: "demo",
+			branch: "main",
+			limit: 100,
+			...before === void 0 ? {} : { before }
+		} });
+		const usable = builds.find((build) => REFERENCE_STATUSES.includes(build.status));
+		if (usable) return [usable.commit];
+		if (builds.length < 100) return [];
+		before = Math.min(...builds.map((build) => build.number));
+	}
+	return [];
+}
 async function demo(client, deps) {
 	const commit = (n) => `${Date.now().toString(16)}${n}`.padEnd(40, "0").slice(0, 40);
 	const main = commit(1);
-	const earlier = await client.call("builds.list", { query: {
-		suite: "demo",
-		branch: "main",
-		limit: 100
-	} });
+	const ancestors = await demoBaseline(client);
 	deps.out("Baseline on main:");
 	const base = await uploadShard({
 		client,
@@ -6012,7 +6038,7 @@ async function demo(client, deps) {
 			suite: "demo",
 			commit: main,
 			branch: "main",
-			ancestors: [...new Set(earlier.map((build) => build.commit))],
+			ancestors,
 			nonce: crypto.randomUUID()
 		}
 	});
