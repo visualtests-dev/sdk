@@ -10,12 +10,11 @@ root and copy [e2e.js](e2e.js) to `cypress/support/e2e.js`. Copy
 [card.cy.js](card.cy.js) to `cypress/e2e/card.cy.js` and
 [card.html](../first-review/card.html) to `visual/card.html`.
 
-Install Cypress and the CLI. Use the CLI preview until the npm release offers
-`upload --dry-run` and `--require-sidecars`. Commit the example and the lockfile so the
-preview can identify the commit.
+Install Cypress and the GitHub previews of the adapter and CLI. Commit the example and the lockfile
+so the upload preview can identify the commit.
 
 ```bash
-npm install --allow-git=root -D cypress@^16.6.0 @visualtests/cypress github:visualtests-dev/sdk#cli
+npm install --allow-git=root -D cypress@^16.6.0 github:visualtests-dev/sdk#cypress github:visualtests-dev/sdk#cli
 ```
 
 Run the example with Chrome installed and preview which screenshots would upload. The preview

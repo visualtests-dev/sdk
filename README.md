@@ -40,7 +40,10 @@ pnpm add -D @visualtests/playwright @visualtests/cli
 
 Node 22 or later. `@playwright/test` 1.50 or later is a peer dependency of the Playwright SDK.
 For a Ladle project, see the [Ladle capture quickstart](packages/capture).
-For Cypress, see the [Cypress visual review example](examples/cypress).
+For Cypress, use the [GitHub preview and visual review example](examples/cypress).
+[Capture Storybook stories](https://visualtests.dev/docs/#storybook) or a
+[static deployment](https://visualtests.dev/docs/#static-deployments) with Playwright.
+[Upload PNGs from Vitest Browser Mode](https://visualtests.dev/docs/#vitest) with the CLI.
 Every release has a [provenance attestation](https://docs.npmjs.com/generating-provenance-statements)
 from this repository's Publish workflow; [CHANGELOG.md](CHANGELOG.md) lists what changed.
 
