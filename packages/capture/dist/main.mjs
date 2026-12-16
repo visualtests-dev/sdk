@@ -831,8 +831,15 @@ const ReviewProgressSchema = z.object({
 	rejected: z.number().int().nonnegative(),
 	undecided: z.number().int().nonnegative()
 });
+const PullStateSchema = z.enum([
+	"open",
+	"merged",
+	"closed"
+]);
 const PullViewSchema = z.object({
 	pr: z.number().int().positive(),
+	state: PullStateSchema.optional(),
+	title: z.string().nullable().optional(),
 	branch: z.string(),
 	commit: z.string(),
 	updated_at: z.number().int(),
@@ -891,6 +898,8 @@ const OrgBuildRefSchema = z.object({
 	mode: BuildSchema.shape.mode
 });
 z.object({
+	/** The usage-only read skips live repository activity. */
+	usage_only: z.literal(true).optional(),
 	org: z.object({
 		id: z.string(),
 		slug: z.string(),
@@ -960,6 +969,8 @@ const OrgPullSchema = z.object({
 });
 z.object({
 	pulls: z.array(OrgPullSchema),
+	/** Confirms the inbox read considered only open pull requests. */
+	open_only: z.literal(true).optional(),
 	/** Pass as `cursor` for the next page; null on the last. */
 	next_cursor: z.string().nullable(),
 	/** Slugs of repositories whose pull requests couldn't be read just now: missing from this page. */
@@ -1681,6 +1692,32 @@ const pullsList = {
 	status: [200],
 	errors: []
 };
+const pullsSearch = {
+	...pullsList,
+	id: "pulls.search",
+	path: "/v1/pulls/search",
+	summary: "Search pull requests with builds by GitHub state, number, title or branch.",
+	access: "session",
+	permission: {
+		...readBuilds,
+		browserOnly: true,
+		message: "Sign in to search pull requests."
+	},
+	query: {
+		state: {
+			schema: PullStateSchema.optional(),
+			description: "Only pull requests in this GitHub state. Omit to show all states.",
+			invalid: {
+				code: "bad_request",
+				message: () => "state must be open, merged or closed"
+			}
+		},
+		q: queryString("Search for a pull request by number, title or branch.")
+	},
+	response: z.array(PullViewSchema),
+	status: [200],
+	errors: ["bad_request", "forbidden"]
+};
 const baselinesList = {
 	id: "baselines.list",
 	method: "GET",
@@ -1782,7 +1819,10 @@ const organizationManagementErrors = [
 [...organizationManagementErrors];
 [...organizationManagementErrors];
 ({ ...organizationParams }), z.string().regex(/^tok[a-z0-9]+$/), [...organizationManagementErrors];
-z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.enum(["true", "false"]).optional().transform((value) => value === "true"), SlugSchema.optional(), z.string().regex(/^(\d{1,15}):([\w-]{1,64}):([1-9]\d{0,9})$/).optional(), lenientInteger("Pull requests per page, 1 to 50 (default 20).", (n) => n >= 1 && n <= 50);
+/** The inbox's position: the last pull request of the previous page. */
+const INBOX_CURSOR_PATTERN = /^(\d{1,15}):([\w-]{1,64}):([1-9]\d{0,9})$/;
+z.literal("true").optional();
+z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.enum(["true", "false"]).optional().transform((value) => value === "true"), z.enum(["true", "false"]).optional().transform((value) => value === "true"), SlugSchema.optional(), z.string().regex(INBOX_CURSOR_PATTERN).optional(), lenientInteger("Pull requests per page, 1 to 50 (default 20).", (n) => n >= 1 && n <= 50);
 /** The same endpoint under `/v1/repos/{org}/{repo}`, which a person's session can call. */
 function inRepository(endpoint, id) {
 	return {
@@ -1818,7 +1858,7 @@ const annotations = {
 		"forbidden"
 	]
 };
-({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
+({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsReview, "repos.builds.review"), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
 // ../shared/src/capture-report.ts
 /** The same observations and replay identity in the local report and the repository's MCP response. */
 function captureDiagnostics(evidence, rerun) {
