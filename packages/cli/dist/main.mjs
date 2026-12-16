@@ -6024,20 +6024,19 @@ async function demoScreenshots(variant) {
 	}
 	return shots;
 }
-/** Pages of earlier demo builds `demoBaseline` reads before giving up: 2,000 builds. */
+/** At most 2,000 builds, even when none are usable. */
 const DEMO_BASELINE_PAGES = 20;
 /**
-* The commit of the newest earlier demo build on main that can serve as a reference, as the
-* demo baseline's only ancestor. A new baseline on main must compare against the one it replaces,
-* as a CI build with its Git history does; the demo has no history, so it looks the baseline up,
-* paging past failed and expired builds. None on a first run.
+* The demo has no Git history. Offer the repository distinct earlier commits,
+* newest first. Only the repository knows which main builds came from tags.
 */
-async function demoBaseline(client) {
+async function demoAncestors(client, out) {
 	const history = {
 		suite: "demo",
 		branch: "main",
 		limit: 100
 	};
+	const commits = /* @__PURE__ */ new Set();
 	let before;
 	for (let page = 0; page < DEMO_BASELINE_PAGES; page++) {
 		const builds = await client.call("builds.list", { query: {
@@ -6050,16 +6049,22 @@ async function demoBaseline(client) {
 			if (build.suite !== history.suite || build.branch !== history.branch) continue;
 			if (build.mode === "subset" || build.pr !== null) continue;
 			if (build.status === "changes_requested" && !build.reference_build_id) continue;
-			if (REFERENCE_STATUSES.includes(build.status)) return [build.commit];
+			if (!REFERENCE_STATUSES.includes(build.status)) continue;
+			commits.add(build.commit);
+			if (commits.size === LIMITS.maxAncestors) {
+				out(`Stopped searching demo history at ${LIMITS.maxAncestors} candidate commits. Older builds may exist.`);
+				return [...commits];
+			}
 		}
-		if (builds.length < history.limit || before === 1) return [];
+		if (builds.length < history.limit || before === 1) return [...commits];
 	}
-	return [];
+	out(`Stopped searching demo history at ${history.limit * DEMO_BASELINE_PAGES} builds. Older builds may exist.`);
+	return [...commits];
 }
 async function demo(client, deps) {
 	const commit = (n) => `${Date.now().toString(16)}${n}`.padEnd(40, "0").slice(0, 40);
 	const main = commit(1);
-	const ancestors = await demoBaseline(client);
+	const ancestors = await demoAncestors(client, deps.out);
 	deps.out("Baseline on main:");
 	const base = await uploadShard({
 		client,
