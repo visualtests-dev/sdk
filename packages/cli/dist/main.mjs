@@ -5145,6 +5145,7 @@ async function uploadShard(options) {
 	options.onBuild?.(created);
 	const reference = created.reference_reason ? referenceExplanation(created.suite, created.reference_reason) : `reference ${created.reference_build_id ?? "none"}`;
 	log(`${created.mode === "subset" ? "Subset build" : "Build"} #${created.number} (${created.id}), ${reference}`);
+	if (mode === "full" && created.reference_build_id === null) log("Screenshot removals could not be checked.");
 	const { missing } = await client.register(created.id, shard, entries);
 	try {
 		await uploadMissing(client, created.id, screenshots, missing, log);
