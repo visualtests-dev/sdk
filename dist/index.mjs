@@ -570,30 +570,43 @@ const CountsSchema = z.object({
 	removed: z.number().int().nonnegative()
 });
 const DECISIONS = ["approved", "rejected"];
+/** Annotations use original screenshot pixels. A single pixel is a pin. */
+const MAX_COMMENT_LENGTH = 2e3;
+const ReviewerSubjectSchema = z.string().startsWith("user:").min(6).max(200);
 const CommentInput = {
 	id: z.uuid(),
-	text: z.string().trim().min(1).max(2e3)
+	text: z.string().trim().min(1).max(MAX_COMMENT_LENGTH)
 };
+const StartAnnotationSchema = z.strictObject({
+	kind: z.literal("start"),
+	rect: RectSchema.optional().describe("Omit to comment on the whole screenshot."),
+	...CommentInput
+});
+const ReplyAnnotationSchema = z.strictObject({
+	kind: z.literal("reply"),
+	thread: z.uuid(),
+	...CommentInput
+});
+const ResolveAnnotationSchema = z.strictObject({
+	kind: z.literal("resolve"),
+	thread: z.uuid(),
+	resolved: z.boolean()
+});
 z.discriminatedUnion("kind", [
-	z.strictObject({
-		kind: z.literal("start"),
-		rect: RectSchema,
-		...CommentInput
-	}),
-	z.strictObject({
-		kind: z.literal("reply"),
-		thread: z.uuid(),
-		...CommentInput
-	}),
-	z.strictObject({
-		kind: z.literal("resolve"),
-		thread: z.uuid(),
-		resolved: z.boolean()
-	})
+	StartAnnotationSchema.extend({ rect: RectSchema }),
+	ReplyAnnotationSchema,
+	ResolveAnnotationSchema
+]);
+const CommentSession = { if_reviewer: ReviewerSubjectSchema };
+z.discriminatedUnion("kind", [
+	StartAnnotationSchema.extend(CommentSession),
+	ReplyAnnotationSchema.extend(CommentSession),
+	ResolveAnnotationSchema.extend(CommentSession)
 ]);
 const AnnotationThreadSchema = z.object({
 	id: z.uuid(),
 	rect: RectSchema,
+	whole_screenshot: z.literal(true).optional().describe("When present, this thread has no image marker. Ignore rect."),
 	resolved: z.boolean(),
 	comments: z.array(z.object({
 		...CommentInput,
@@ -647,7 +660,7 @@ const ReviewRequestSchema = z.object({
 	else: { properties: { decisions: { minItems: 1 } } }
 });
 ReviewRequestSchema.safeExtend({
-	if_reviewer: z.string().startsWith("user:").min(6).max(200),
+	if_reviewer: ReviewerSubjectSchema,
 	if_review_revision: ReviewRequestSchema.shape.if_review_revision.unwrap(),
 	if_decision_snapshot: z.string().min(1).max(200)
 });
@@ -1981,7 +1994,22 @@ const annotations = {
 		"forbidden"
 	]
 };
-({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsImage, "repos.builds.image"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), { ...inRepository(buildsReview, "repos.builds.session-review") }, [...buildsReview.errors], { ...repositoryParams }, z.object({ queued: z.boolean() }), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, z.string().optional().transform((raw) => raw === "true"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"), inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
+const annotationUpdate = {
+	...annotations,
+	permission: {
+		name: "comments:write",
+		browserOnly: true,
+		message: "Sign in as a reviewer to comment."
+	},
+	method: "POST",
+	errors: [
+		...annotations.errors,
+		"screenshot_not_found",
+		"not_found",
+		"annotation_conflict"
+	]
+};
+({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotationUpdate }, { ...annotationUpdate }, [...annotationUpdate.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsImage, "repos.builds.image"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), { ...inRepository(buildsReview, "repos.builds.session-review") }, [...buildsReview.errors], { ...repositoryParams }, z.object({ queued: z.boolean() }), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, z.string().optional().transform((raw) => raw === "true"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"), inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
 // ../shared/src/bytes.ts
 /** SHA-256 of some bytes, as lowercase hex. */
 async function sha256Hex(bytes) {
