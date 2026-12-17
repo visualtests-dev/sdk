@@ -740,7 +740,7 @@ const DecisionViewSchema = z.object({
 	client: z.string().nullable().optional(),
 	note: z.string().nullable().optional()
 });
-/** An image the browser can load: a signed, cacheable URL. */
+/** An image the browser can load from an authenticated or signed URL. */
 const ImageViewSchema = z.object({
 	sha256: z.string(),
 	width: z.number().int().positive(),
@@ -761,7 +761,7 @@ const ScreenshotViewSchema = DecisionViewSchema.extend({
 	])).optional(),
 	/** From the diff engine, as on results entries: see `ResultEntrySchema`. */
 	regions: z.array(RegionSchema).optional(),
-	/** The change mask and the head's thumbnail, as signed URLs like the images'. */
+	/** URLs for the change mask and the head's thumbnail. */
 	mask_url: z.string().optional(),
 	region_count: ResultEntrySchema.shape.region_count,
 	thumb_url: z.string().optional(),
@@ -784,7 +784,7 @@ const ReviewImagesSchema = ScreenshotViewSchema.pick({
 z.object({
 	entries: z.array(ReviewImagesSchema).min(1).max(32),
 	urls_expire_at: z.number().int().positive()
-});
+}).pick({ entries: true });
 const summaryImage = ImageViewSchema.omit({ url: true }).nullable();
 const ScreenshotSummarySchema = ScreenshotViewSchema.pick({
 	name: true,
@@ -816,7 +816,8 @@ const ScreenshotPageSchema = z.object({
 	/** Entries that match the filter, across every page. */
 	total: z.number().int().nonnegative(),
 	/** When the image URLs stop working, in seconds since the epoch. */
-	urls_expire_at: z.number().int().nullable()
+	urls_expire_at: z.number().int().nullable(),
+	image_access: z.literal("authenticated").optional()
 });
 /** Only immutable fields used to group, navigate and compare. No access tokens or private locations. */
 const ReviewCatalogEntrySchema = ScreenshotViewSchema.pick({
@@ -1310,6 +1311,8 @@ const RENDER_LIMITS = {
 	maxEdge: 1568,
 	/** A rendered PNG larger than this is rendered again, smaller. */
 	maxPngBytes: 1048576,
+	/** Aggregate original or rendered comparison bytes, before base64. */
+	maxInlinePngBytes: 786432,
 	/** Context around a region's box when cropping to it, in pixels. */
 	regionPad: 48,
 	/** Images in one MCP tool result. */
@@ -1629,6 +1632,14 @@ const buildsScreenshots = {
 			invalid: NEVER_INVALID
 		},
 		name: queryString("Only the screenshot with this name (a page of at most one entry)."),
+		image_access: {
+			schema: z.literal("authenticated").optional(),
+			description: "Use authenticated PNG download links instead of signed URLs.",
+			invalid: {
+				code: "bad_request",
+				message: () => "image_access must be authenticated"
+			}
+		},
 		include_regions: {
 			schema: z.string().transform((raw) => raw === "1" || raw === "true").optional(),
 			description: "Load change regions for this page and cap the page at 50 entries. Exact-name reads also load regions.",
@@ -1638,6 +1649,57 @@ const buildsScreenshots = {
 	response: ScreenshotPageSchema,
 	status: [200],
 	errors: ["images_unavailable"]
+};
+const buildsImage = {
+	id: "builds.image",
+	method: "GET",
+	path: "/v1/builds/{id}/images/{sha256}",
+	summary: "Stream one original PNG from the build's published comparison.",
+	access: "credential",
+	permission: readBuilds,
+	params: {
+		id: buildId,
+		sha256: {
+			schema: Sha256Schema,
+			description: "Expected SHA-256 of the image.",
+			invalid: {
+				code: "bad_image_url",
+				message: () => "invalid image SHA-256"
+			}
+		}
+	},
+	query: {
+		name: {
+			schema: ScreenshotNameSchema,
+			description: "Exact name of the screenshot in the build.",
+			invalid: {
+				code: "bad_image_url",
+				message: () => "an exact screenshot name is required"
+			}
+		},
+		layer: {
+			schema: z.enum([
+				"head",
+				"base",
+				"mask",
+				"thumb"
+			]),
+			description: "Screenshot layer to download.",
+			invalid: {
+				code: "bad_image_url",
+				message: () => "invalid image layer"
+			}
+		}
+	},
+	response: z.undefined(),
+	responseContentType: "image/png",
+	status: [200],
+	errors: [
+		"bad_image_url",
+		"results_not_ready",
+		"screenshot_not_found",
+		"image_not_found"
+	]
 };
 const buildsReview = {
 	id: "builds.review",
@@ -1919,7 +1981,7 @@ const annotations = {
 		"forbidden"
 	]
 };
-({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), { ...inRepository(buildsReview, "repos.builds.session-review") }, [...buildsReview.errors], { ...repositoryParams }, z.object({ queued: z.boolean() }), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"), inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
+({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotations }, [...annotations.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsImage, "repos.builds.image"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), { ...inRepository(buildsReview, "repos.builds.session-review") }, [...buildsReview.errors], { ...repositoryParams }, z.object({ queued: z.boolean() }), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, z.string().optional().transform((raw) => raw === "true"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"), inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
 // ../shared/src/bytes.ts
 /** SHA-256 of some bytes, as lowercase hex. */
 async function sha256Hex(bytes) {
