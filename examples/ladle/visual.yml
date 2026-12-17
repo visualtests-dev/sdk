@@ -30,7 +30,7 @@ jobs:
       - run: pnpm exec visualtests-capture install --with-deps
       - run: pnpm exec ladle build --outDir ladle-build
       - run: pnpm exec visualtests-capture ladle ladle-build --out visualtests
-      - uses: visualtests-dev/action@5c1b229deea0b72409518329d771d665c1c42f06
+      - uses: visualtests-dev/action@25b374cbaeb284735ee27e5ebda9572ce36ea6ac
         with:
           suite: components
           path: visualtests

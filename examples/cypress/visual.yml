@@ -55,7 +55,7 @@ jobs:
           path: ${{ runner.temp }}/cypress-screenshots
           merge-multiple: true
       - name: Upload screenshots
-        uses: visualtests-dev/action@5c1b229deea0b72409518329d771d665c1c42f06
+        uses: visualtests-dev/action@25b374cbaeb284735ee27e5ebda9572ce36ea6ac
         with:
           suite: cypress
           path: ${{ runner.temp }}/cypress-screenshots
