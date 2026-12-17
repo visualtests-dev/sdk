@@ -147,7 +147,7 @@ jobs:
               echo "$name@$version is already on npm."
             elif [ "$name" = '@visualtests/playwright' ] &&
               ! npm view @visualtests/capture@latest version --json |
-                jq -e 'strings | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")' >/dev/null; then
+                jq -e '[.] | flatten | any(.[] | strings; test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))' >/dev/null; then
               echo "::error::Publish @visualtests/capture before releasing the Playwright SDK without the capture executable."
               failed=1
             elif ! current; then
