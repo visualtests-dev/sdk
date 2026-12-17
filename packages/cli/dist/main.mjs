@@ -442,6 +442,8 @@ const CreateBuildSchema = z.object({
 	pr: z.number().int().positive().optional(),
 	/** First-parent ancestors of the rendered commit, nearest first. */
 	ancestors: z.array(CommitShaSchema).max(LIMITS.maxAncestors).default([]),
+	/** Restrict standalone reference candidates to captures on this build's branch. */
+	ancestor_scope: z.literal("same_branch").optional(),
 	shards: z.number().int().min(1).max(LIMITS.maxShards).default(1),
 	/** The same nonce joins the same build, so a re-run shard doesn't start a new one. */
 	nonce: z.string().min(1).max(200).optional(),
@@ -462,6 +464,9 @@ const CreateBuildSchema = z.object({
 }).refine((build) => build.github === void 0 || build.pr === void 0 || build.pr === build.github.pr, {
 	message: "pr and github.pr name different pull requests",
 	path: ["github", "pr"]
+}).refine((build) => build.ancestor_scope === void 0 || build.pr === void 0 && build.github === void 0, {
+	message: "ancestor_scope is only available outside pull requests",
+	path: ["ancestor_scope"]
 }).refine((build) => build.rerun_of === void 0 || build.nonce !== void 0 && build.nonce !== build.rerun_of, {
 	message: "rerun_of needs a nonce of this build's own, other than the one it names",
 	path: ["rerun_of"]
@@ -6037,6 +6042,7 @@ async function demoAncestors(client, out) {
 		limit: 100
 	};
 	const commits = /* @__PURE__ */ new Set();
+	const ids = /* @__PURE__ */ new Set();
 	let before;
 	for (let page = 0; page < DEMO_BASELINE_PAGES; page++) {
 		const builds = await client.call("builds.list", { query: {
@@ -6051,20 +6057,30 @@ async function demoAncestors(client, out) {
 			if (build.status === "changes_requested" && !build.reference_build_id) continue;
 			if (!REFERENCE_STATUSES.includes(build.status)) continue;
 			commits.add(build.commit);
+			ids.add(build.id);
 			if (commits.size === LIMITS.maxAncestors) {
 				out(`Stopped searching demo history at ${LIMITS.maxAncestors} candidate commits. Older builds may exist.`);
-				return [...commits];
+				return {
+					commits,
+					ids
+				};
 			}
 		}
-		if (builds.length < history.limit || before === 1) return [...commits];
+		if (builds.length < history.limit || before === 1) return {
+			commits,
+			ids
+		};
 	}
 	out(`Stopped searching demo history at ${history.limit * DEMO_BASELINE_PAGES} builds. Older builds may exist.`);
-	return [...commits];
+	return {
+		commits,
+		ids
+	};
 }
 async function demo(client, deps) {
 	const commit = (n) => `${Date.now().toString(16)}${n}`.padEnd(40, "0").slice(0, 40);
 	const main = commit(1);
-	const ancestors = await demoAncestors(client, deps.out);
+	const { commits, ids } = await demoAncestors(client, deps.out);
 	deps.out("Baseline on main:");
 	const base = await uploadShard({
 		client,
@@ -6075,8 +6091,12 @@ async function demo(client, deps) {
 			suite: "demo",
 			commit: main,
 			branch: "main",
-			ancestors,
+			ancestors: [...commits],
+			ancestor_scope: "same_branch",
 			nonce: crypto.randomUUID()
+		},
+		onBuild: ({ reference_build_id }) => {
+			if (reference_build_id !== null && !ids.has(reference_build_id)) throw new Error("The service selected a reference outside the demo history on main. Stopped before registration.");
 		}
 	});
 	await report(client, base, void 0, deps);
