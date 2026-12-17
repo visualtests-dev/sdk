@@ -3089,6 +3089,21 @@ function ladleStoryState(waitFor) {
 })()`;
 }
 /**
+* What `ladleStoryState` was still waiting for, and the page's viewport, for the error a story
+* that never became ready reports: `{ viewport: "390x844", unmet: [...] }`.
+*/
+function ladleStoryUnmet(waitFor) {
+	return `(() => {
+	const unmet = [];
+	if (!document.documentElement.hasAttribute("data-storyloaded")) unmet.push("Ladle never set data-storyloaded");
+	if (document.querySelector(".ladle-ring-wrapper")) unmet.push("Ladle's spinner was still showing");
+	const pending = window.__visualtestsPendingMessages ? window.__visualtestsPendingMessages() : 0;
+	if (pending > 0) unmet.push("React still had " + pending + " queued message" + (pending === 1 ? "" : "s"));
+	${waitFor ? `if (!document.querySelector(${JSON.stringify(waitFor)})) unmet.push(${JSON.stringify(`"${waitFor}" never appeared`)});` : ""}
+	return { viewport: innerWidth + "x" + innerHeight, unmet };
+})()`;
+}
+/**
 * An init script that records, before any page script runs, what `ladleStoryState` reads:
 *
 * - Uncaught errors and unhandled rejections, in the page, as they happen (not the browser's
@@ -3102,7 +3117,10 @@ function ladleStoryState(waitFor) {
 *   each render, commit and effect as such a message, and an update made in an effect is queued
 *   as one before the page can do anything else, so none pending means React has finished what
 *   it was asked to do. Only messages to a port with an `onmessage` handler count: a port never
-*   started would never deliver.
+*   started would never deliver. Playwright's clock (`page.clock`, which `freeze` installs) waits
+*   one hop on a channel of its own after each fake timer it runs. With a fast interval that kept
+*   the count above zero under load. That one channel, made by the clock's `postTask` while it runs
+*   a timer, is not counted; every channel the page makes, even during a timer, is.
 */
 const WATCH_PAGE = `(() => {
 	const uncaught = (window.__visualtestsUncaught = []);
@@ -3144,8 +3162,15 @@ const WATCH_PAGE = `(() => {
 			}
 		});
 	};
+	// Playwright's clock makes one channel, from its postTask, while it runs a fake timer.
+	let clockChannel = false;
 	function MessageChannel() {
 		const channel = new Native();
+		const clock = window.__pwClock && window.__pwClock.controller;
+		if (!clockChannel && clock && clock._duringTick && /\\bpostTask\\b/.test(String(new Error().stack))) {
+			clockChannel = true;
+			return channel;
+		}
 		watch(channel.port1, channel.port2);
 		watch(channel.port2, channel.port1);
 		return channel;
@@ -4383,7 +4408,8 @@ async function watchStoryPage(page) {
 * attribute comes first) and React with nothing left queued (the story renders a commit after the
 * spinner goes), plus the story's own `waitFor` selector. Throws a clear error for a story Ladle
 * can't find, one that threw (uncaught, or caught by Ladle's error boundary, which then renders
-* nothing), and one that doesn't finish in time.
+* nothing), and one that doesn't finish in time, naming its viewport and what was still unmet. Any
+* other failure (the page closed, navigated away or couldn't be evaluated) is rethrown unchanged.
 *
 * Telling a story that threw, or hasn't rendered yet, from a finished one needs `watchStoryPage`
 * before the page loaded; without it, this waits for the attribute and the spinner only.
@@ -4399,9 +4425,11 @@ async function waitForStory(page, id, waitFor, timeout) {
 			timeout,
 			polling: 50
 		})).jsonValue();
-	} catch {
-		const pending = waitFor ? `, or "${waitFor}" never appeared` : "";
-		throw new Error(`story ${id} didn't finish rendering within ${timeout} ms${pending}${await because()}`);
+	} catch (error) {
+		if (Object(error).name !== "TimeoutError") throw error;
+		const { viewport, unmet } = await page.evaluate(ladleStoryUnmet(waitFor));
+		const waiting = unmet.join(", ") || "ready only after the deadline";
+		throw new Error(`story ${id} didn't finish rendering within ${timeout} ms at ${viewport}: ${waiting}${await because()}`);
 	}
 	if (state === "not-found") throw new Error(`Ladle has no story ${id}`);
 	if (state === "threw") throw new Error(`story ${id} threw${await because()}`);
