@@ -626,30 +626,43 @@ const CountsSchema = z.object({
 	removed: z.number().int().nonnegative()
 });
 const DECISIONS = ["approved", "rejected"];
+/** Annotations use original screenshot pixels. A single pixel is a pin. */
+const MAX_COMMENT_LENGTH = 2e3;
+const ReviewerSubjectSchema = z.string().startsWith("user:").min(6).max(200);
 const CommentInput = {
 	id: z.uuid(),
-	text: z.string().trim().min(1).max(2e3)
+	text: z.string().trim().min(1).max(MAX_COMMENT_LENGTH)
 };
+const StartAnnotationSchema = z.strictObject({
+	kind: z.literal("start"),
+	rect: RectSchema.optional().describe("Omit to comment on the whole screenshot."),
+	...CommentInput
+});
+const ReplyAnnotationSchema = z.strictObject({
+	kind: z.literal("reply"),
+	thread: z.uuid(),
+	...CommentInput
+});
+const ResolveAnnotationSchema = z.strictObject({
+	kind: z.literal("resolve"),
+	thread: z.uuid(),
+	resolved: z.boolean()
+});
 const AnnotationActionSchema = z.discriminatedUnion("kind", [
-	z.strictObject({
-		kind: z.literal("start"),
-		rect: RectSchema,
-		...CommentInput
-	}),
-	z.strictObject({
-		kind: z.literal("reply"),
-		thread: z.uuid(),
-		...CommentInput
-	}),
-	z.strictObject({
-		kind: z.literal("resolve"),
-		thread: z.uuid(),
-		resolved: z.boolean()
-	})
+	StartAnnotationSchema.extend({ rect: RectSchema }),
+	ReplyAnnotationSchema,
+	ResolveAnnotationSchema
+]);
+const CommentSession = { if_reviewer: ReviewerSubjectSchema };
+const SessionAnnotationActionSchema = z.discriminatedUnion("kind", [
+	StartAnnotationSchema.extend(CommentSession),
+	ReplyAnnotationSchema.extend(CommentSession),
+	ResolveAnnotationSchema.extend(CommentSession)
 ]);
 const AnnotationThreadSchema = z.object({
 	id: z.uuid(),
 	rect: RectSchema,
+	whole_screenshot: z.literal(true).optional().describe("When present, this thread has no image marker. Ignore rect."),
 	resolved: z.boolean(),
 	comments: z.array(z.object({
 		...CommentInput,
@@ -704,7 +717,7 @@ const ReviewRequestSchema = z.object({
 });
 /** A browser edit belongs to the account, revision and decisions that produced it. */
 const SessionReviewRequestSchema = ReviewRequestSchema.safeExtend({
-	if_reviewer: z.string().startsWith("user:").min(6).max(200),
+	if_reviewer: ReviewerSubjectSchema,
 	if_review_revision: ReviewRequestSchema.shape.if_review_revision.unwrap(),
 	if_decision_snapshot: z.string().min(1).max(200)
 });
@@ -2409,6 +2422,21 @@ const annotations = {
 		"forbidden"
 	]
 };
+const annotationUpdate = {
+	...annotations,
+	permission: {
+		name: "comments:write",
+		browserOnly: true,
+		message: "Sign in as a reviewer to comment."
+	},
+	method: "POST",
+	errors: [
+		...annotations.errors,
+		"screenshot_not_found",
+		"not_found",
+		"annotation_conflict"
+	]
+};
 const endpoints = {
 	"repos.builds.summary": {
 		id: "repos.builds.summary",
@@ -2450,24 +2478,24 @@ const endpoints = {
 		id: "repos.annotations.list",
 		permission: readComments,
 		method: "GET",
-		summary: "Discussion threads pinned to one screenshot. Signed-in repository members only."
+		summary: "Discussion threads on one screenshot. Signed-in repository members only."
 	},
 	"repos.annotations.update": {
-		...annotations,
+		...annotationUpdate,
 		id: "repos.annotations.update",
-		permission: {
-			name: "comments:write",
-			browserOnly: true,
-			message: "Sign in as a reviewer to comment."
-		},
-		method: "POST",
 		summary: "Pin a comment, reply, resolve or reopen a thread. Reuse the comment id when retrying.",
-		body: AnnotationActionSchema,
+		body: AnnotationActionSchema
+	},
+	"repos.annotations.session-update": {
+		...annotationUpdate,
+		id: "repos.annotations.session-update",
+		path: "/v1/repos/{org}/{repo}/builds/{id}/session/annotations",
+		summary: "Save a browser comment only if the signed-in user matches if_reviewer. A new thread may omit its location.",
+		body: SessionAnnotationActionSchema,
 		errors: [
-			...annotations.errors,
-			"screenshot_not_found",
-			"not_found",
-			"annotation_conflict"
+			...annotationUpdate.errors,
+			"session_changed",
+			"annotation_unavailable"
 		]
 	},
 	"health.get": {
