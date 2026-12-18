@@ -2067,6 +2067,7 @@ const configureSuites = {
 	browserOnly: true,
 	message: "Only the organization's owners and admins signed in from the browser can change these settings."
 };
+const settingsSession = { if_reviewer: SessionReviewRequestSchema.shape.if_reviewer.optional().describe("Require this signed-in user (user:<id>) before changing settings.") };
 const repositoryAgentReviewsPut = {
 	id: "suites.agentReviews.put",
 	method: "PUT",
@@ -2074,10 +2075,10 @@ const repositoryAgentReviewsPut = {
 	summary: "Turn agent reviews on or off across the repository as an owner or admin signed in from the browser. Applies to all suites.",
 	access: "review",
 	permission: configureSuites,
-	body: RepositoryAgentReviewsUpdateSchema,
+	body: RepositoryAgentReviewsUpdateSchema.extend(settingsSession),
 	response: RepositoryAgentReviewsSchema,
 	status: [200],
-	errors: ["all_suites_confirmation_required"]
+	errors: ["all_suites_confirmation_required", "session_changed"]
 };
 const repositoryCheckSettingsGet = {
 	id: "repository.checkSettings.get",
@@ -2097,7 +2098,8 @@ const repositoryCheckSettingsPut = {
 	summary: "Set how new builds report checks awaiting visual review. Requires a browser owner or admin.",
 	access: "review",
 	permission: configureSuites,
-	body: RepositoryCheckSettingsUpdateSchema
+	body: RepositoryCheckSettingsUpdateSchema.extend(settingsSession),
+	errors: ["session_changed"]
 };
 const suitesSettingsGet = {
 	id: "suites.settings.get",
@@ -2119,10 +2121,10 @@ const suitesSettingsPut = {
 	access: "review",
 	permission: configureSuites,
 	params: { suite },
-	body: SuiteSettingsPatchSchema,
+	body: SuiteSettingsPatchSchema.extend(settingsSession),
 	response: SuiteSettingsSchema,
 	status: [200],
-	errors: []
+	errors: ["session_changed"]
 };
 /** `/v1/orgs/{org}`: an organization the signed-in person isn't a member of is answered as if it didn't exist. */
 const organizationParams = { org: {
@@ -2987,6 +2989,7 @@ const endpoints = {
 		dev: true
 	}
 };
+repositoryAgentReviewsPut.body, repositoryCheckSettingsPut.body, suitesSettingsPut.body;
 // ../shared/src/api/request.ts
 function buildEndpointRequest(endpoint, input) {
 	const { params, query, body, headers } = input ?? {};
