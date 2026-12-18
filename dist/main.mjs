@@ -309,6 +309,8 @@ const relativeFile = text.refine((value) => !/^(?:\/|[a-z]:)|\\|(?:^|\/)\.\.(?:\
 const resourceReference = /(?:\/\/\S|(?:data|blob):|[a-z][a-z\d+.-]*:\S|[?&][^\s=]+=)/i;
 /** Ladle source locations are relative to the project that built meta.json. */
 const localPath = relativeFile.refine((path) => !/[:?#&]|\/\//.test(path));
+const viewportSpec = z.string().regex(/^[\w.-]+=\d+x\d+(?:@\d+(?:\.\d+)?)?$/);
+const storyId = relativeFile.regex(/^[^*:?"<>|]+$/).refine((id) => !resourceReference.test(id));
 const LadleLocationSchema = z.object({
 	file: localPath,
 	line: z.number().int().positive()
@@ -316,14 +318,32 @@ const LadleLocationSchema = z.object({
 const LadleReplaySchema = z.object({
 	/** A checkout-relative build directory or a local development server origin. */
 	source: z.union([localPath, z.string().regex(/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/)]),
-	viewports: z.array(z.string().regex(/^[\w.-]+=\d+x\d+(?:@\d+(?:\.\d+)?)?$/)).max(128).optional(),
+	viewports: z.array(viewportSpec).max(128).optional(),
 	timeout: z.number().min(1).optional(),
 	single_frame: z.literal(true).optional()
 });
 const LadleCaptureSchema = z.object({
-	story: relativeFile.regex(/^[^*:?"<>|]+$/).refine((id) => !resourceReference.test(id)),
+	story: storyId,
 	location: LadleLocationSchema.optional(),
 	replay: LadleReplaySchema.optional()
+});
+const storybookModeName = z.string().regex(/^[\w-][\w.-]*$/, "mode names may use letters, numbers, underscores, hyphens and non-leading dots");
+const storybookGlobals = z.record(z.string().regex(/^[\w-]+$/, "global names may use letters, numbers, underscores and hyphens"), z.string().regex(/^[\w -]+$/, "global values may use letters, numbers, spaces, underscores and hyphens").refine((value) => !/^-?\d+$/.test(value), "Storybook converts numeric strings in URLs to numbers. Use a non-numeric global value.")).refine((globals) => Object.keys(globals).length > 0, "each mode needs at least one Storybook global");
+z.record(storybookModeName, storybookGlobals);
+const StorybookReplaySchema = z.object({
+	source: localPath,
+	viewport: viewportSpec,
+	mode: z.object({
+		name: storybookModeName,
+		globals: storybookGlobals
+	}).optional(),
+	timeout: z.number().min(1).max(0x7fffffff).optional(),
+	single_frame: z.boolean(),
+	full_page: z.boolean()
+});
+const StorybookCaptureSchema = z.object({
+	story: storyId,
+	replay: StorybookReplaySchema.optional()
 });
 const CaptureRerunSchema = z.object({
 	config: relativeFile.nullable(),
@@ -3272,7 +3292,9 @@ const ScreenshotSidecarSchema = SidecarEntrySchema.extend({
 	capture_evidence: CaptureEvidenceSchema.optional(),
 	rerun: CaptureRerunSchema.optional(),
 	/** Local Ladle story identity and capture settings. Never uploaded. */
-	ladle: LadleCaptureSchema.optional().catch(void 0)
+	ladle: LadleCaptureSchema.optional().catch(void 0),
+	/** Local Storybook story identity and capture settings. Never uploaded. */
+	storybook: StorybookCaptureSchema.optional().catch(void 0)
 });
 // package.json
 var name$1 = "@visualtests/client";
@@ -4740,7 +4762,7 @@ async function scanScreenshots(dir, options = {}) {
 		recursive: true,
 		withFileTypes: true
 	});
-	if (all.some((file) => file.name === ".visualtests-ladle-in-progress" && basename(file.parentPath) === ".vt" && file.isFile())) throw new Error(`Ladle capture in progress or interrupted under ${dir}; finish or recover the capture before uploading`);
+	if (all.some((file) => file.name === ".visualtests-ladle-in-progress" && basename(file.parentPath) === ".vt" && file.isFile())) throw new Error(`Story capture in progress or interrupted under ${dir}; finish or recover the capture before uploading`);
 	if (all.some((file) => file.name === ".visualtests-cypress-in-progress" && file.isFile())) throw new Error(`Cypress capture in progress or interrupted under ${dir}; rerun Cypress before uploading`);
 	const paths = new Set(all.filter((file) => file.isFile()).map((file) => join(file.parentPath, file.name)));
 	const pngs = [...paths].filter((path) => path.toLowerCase().endsWith(".png")).sort();
@@ -4926,29 +4948,32 @@ async function localRunner(file) {
 		return null;
 	}
 }
-/** Use the CLI bundled with the project's installed capture SDK, in fresh output each time. */
-async function prepareLadleRerun(ladle) {
-	if (!ladle.replay || [ladle.story, ladle.replay.source].some((value) => displayLine(value) !== value)) return null;
+function captureBin(format) {
 	const fromProject = createRequire(join(process.cwd(), "package.json"));
-	let bin;
 	try {
 		const manifest = fromProject.resolve("@visualtests/capture/package.json");
-		bin = createRequire(manifest).resolve("./bin/visualtests-capture.js");
+		return createRequire(manifest).resolve("./bin/visualtests-capture.js");
 	} catch {
+		if (format === "storybook") return null;
 		try {
 			const entry = fromProject.resolve("@visualtests/playwright");
-			bin = createRequire(entry).resolve("../bin/visualtests-capture.js");
+			return createRequire(entry).resolve("../bin/visualtests-capture.js");
 		} catch {
 			return null;
 		}
 	}
-	const { source, viewports, timeout, single_frame } = ladle.replay;
-	const output = await mkdtemp(join(tmpdir(), "visualtests-ladle-"));
+}
+/** Use the CLI bundled with the project's installed capture SDK, in fresh output each time. */
+async function prepareStoryRerun(format, story, { source, viewports, timeout, single_frame }, extra = []) {
+	if ([story, source].some((value) => displayLine(value) !== value)) return null;
+	const bin = captureBin(format);
+	if (!bin) return null;
+	const output = await mkdtemp(join(tmpdir(), `visualtests-${format}-`));
 	const args = [
 		process.execPath,
 		bin,
-		"ladle",
-		`--include=${ladle.story}`,
+		format,
+		`--include=${story}`,
 		"--out",
 		output
 	];
@@ -4957,9 +4982,24 @@ async function prepareLadleRerun(ladle) {
 	if (single_frame) args.push("--no-stability-check");
 	return [
 		...args,
+		...extra,
 		"--",
 		source
 	];
+}
+async function prepareLadleRerun(ladle) {
+	return ladle.replay ? prepareStoryRerun("ladle", ladle.story, ladle.replay) : null;
+}
+async function prepareStorybookRerun({ story, replay }) {
+	if (!replay) return null;
+	const { mode, viewport, full_page, ...settings } = replay;
+	const extra = [];
+	if (mode) extra.push(`--modes=${JSON.stringify({ [mode.name]: mode.globals })}`);
+	if (full_page) extra.push("--full-page");
+	return prepareStoryRerun("storybook", story, {
+		...settings,
+		viewports: [viewport]
+	}, extra);
 }
 /** Only a local diagnosis prepares files for a replay. An archived record remains readable on any machine. */
 async function prepareRerun(rerun) {
@@ -5027,16 +5067,19 @@ async function diagnose(file, json, deps) {
 		const capture = captureReport(sidecar, basename(png, ".png"));
 		let rerun_note;
 		const ladle = capture.rerun ? void 0 : sidecar.ladle;
-		const rerun_argv = await (ladle ? prepareLadleRerun(ladle) : prepareRerun(capture.rerun ?? void 0)).catch(() => {
+		const storybook = capture.rerun || ladle ? void 0 : sidecar.storybook;
+		const rerun_argv = await (storybook ? prepareStorybookRerun(storybook) : ladle ? prepareLadleRerun(ladle) : prepareRerun(capture.rerun ?? void 0)).catch(() => {
 			rerun_note = "Could not prepare the temporary rerun output. Check the temporary directory and available disk space.";
 			return null;
 		});
 		if (ladle && !rerun_note) rerun_note = rerun_argv ? "The sidecar supplies the story and source. Rerunning reads the current contents of that build or server." : "To rerun this story, use the original Ladle source and capture settings with --include and a fresh --out directory.";
+		if (storybook && !rerun_note) rerun_note = rerun_argv ? "Rerun from the original checkout. The command uses the current contents of your Storybook build." : "From the original checkout, use the installed capture CLI with the original Storybook build and settings, --include for this story, and a fresh --out directory.";
 		const report = {
 			...capture,
-			...ladle && { ladle },
+			ladle,
+			storybook,
 			rerun_argv,
-			...rerun_note && { rerun_note }
+			rerun_note
 		};
 		if (json) deps.out(JSON.stringify(report));
 		else {
@@ -5047,6 +5090,7 @@ async function diagnose(file, json, deps) {
 			if (evidence?.readiness.settings) deps.out(`Readiness settings: ${JSON.stringify(evidence.readiness.settings)}`);
 			deps.out(`Ignore rectangles in image pixels: ${JSON.stringify(report.ignore)}`);
 			for (const detail of captureEnvironmentDetails(evidence?.environment)) deps.out(detail);
+			if (storybook) deps.out(`Storybook story: ${displayLine(storybook.story)}`);
 			if (ladle) {
 				deps.out(`Ladle story: ${displayLine(ladle.story)}`);
 				if (ladle.location) deps.out(`Story source (relative to the Ladle project): ${displayLine(ladle.location.file)}:${ladle.location.line}`);

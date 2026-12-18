@@ -79,6 +79,10 @@ such characters retains its structured identity without a copyable command.
 Custom browser or freeze setup requires the original programmatic capture. Ladle source and
 rerun settings stay in the local sidecar.
 
+For a Storybook capture, diagnose from the original working directory with the standalone capture
+SDK installed. If the sidecar has replay settings for the local build, the command captures the
+same story, viewport and mode in a fresh directory. Storybook replay settings stay in the sidecar.
+
 A PNG is checked against the sidecar's hash when recorded. You can also pass a standalone
 `.png.visualtests.json` sidecar. Older captures report whatever evidence was recorded.
 Matching pixels show that the samples agree. Assert the content you expect in the test itself.
