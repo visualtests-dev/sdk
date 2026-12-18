@@ -1,15 +1,15 @@
 import { chromium, expect, test as test$1 } from "@playwright/test";
-import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, extname, join, normalize, relative, resolve, sep } from "node:path";
-import { toUSVString } from "node:util";
 import { z } from "zod";
+import { lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { toUSVString } from "node:util";
 import { caseFold } from "unicode-case-folding";
-import { lstatSync } from "node:fs";
 import { arch, platform, release } from "node:os";
 import { decode } from "@jimp/pngjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { clearTimeout, setTimeout } from "node:timers";
 import { createServer } from "node:http";
+import { lstatSync } from "node:fs";
 const AutoTopUpAmount = z.number().int().min(2500).max(99999999);
 const AutoTopUpSetupSchema = z.object({
 	amount: AutoTopUpAmount,
@@ -297,6 +297,8 @@ const relativeFile = text.refine((value) => !/^(?:\/|[a-z]:)|\\|(?:^|\/)\.\.(?:\
 const resourceReference = /(?:\/\/\S|(?:data|blob):|[a-z][a-z\d+.-]*:\S|[?&][^\s=]+=)/i;
 /** Ladle source locations are relative to the project that built meta.json. */
 const localPath = relativeFile.refine((path) => !/[:?#&]|\/\//.test(path));
+const viewportSpec$1 = z.string().regex(/^[\w.-]+=\d+x\d+(?:@\d+(?:\.\d+)?)?$/);
+const storyId = relativeFile.regex(/^[^*:?"<>|]+$/).refine((id) => !resourceReference.test(id));
 const LadleLocationSchema = z.object({
 	file: localPath,
 	line: z.number().int().positive()
@@ -304,14 +306,32 @@ const LadleLocationSchema = z.object({
 const LadleReplaySchema = z.object({
 	/** A checkout-relative build directory or a local development server origin. */
 	source: z.union([localPath, z.string().regex(/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/)]),
-	viewports: z.array(z.string().regex(/^[\w.-]+=\d+x\d+(?:@\d+(?:\.\d+)?)?$/)).max(128).optional(),
+	viewports: z.array(viewportSpec$1).max(128).optional(),
 	timeout: z.number().min(1).optional(),
 	single_frame: z.literal(true).optional()
 });
 const LadleCaptureSchema = z.object({
-	story: relativeFile.regex(/^[^*:?"<>|]+$/).refine((id) => !resourceReference.test(id)),
+	story: storyId,
 	location: LadleLocationSchema.optional(),
 	replay: LadleReplaySchema.optional()
+});
+const storybookModeName = z.string().regex(/^[\w-][\w.-]*$/, "mode names may use letters, numbers, underscores, hyphens and non-leading dots");
+const storybookGlobals = z.record(z.string().regex(/^[\w-]+$/, "global names may use letters, numbers, underscores and hyphens"), z.string().regex(/^[\w -]+$/, "global values may use letters, numbers, spaces, underscores and hyphens").refine((value) => !/^-?\d+$/.test(value), "Storybook converts numeric strings in URLs to numbers. Use a non-numeric global value.")).refine((globals) => Object.keys(globals).length > 0, "each mode needs at least one Storybook global");
+z.record(storybookModeName, storybookGlobals);
+const StorybookReplaySchema = z.object({
+	source: localPath,
+	viewport: viewportSpec$1,
+	mode: z.object({
+		name: storybookModeName,
+		globals: storybookGlobals
+	}).optional(),
+	timeout: z.number().min(1).max(0x7fffffff).optional(),
+	single_frame: z.boolean(),
+	full_page: z.boolean()
+});
+const StorybookCaptureSchema = z.object({
+	story: storyId,
+	replay: StorybookReplaySchema.optional()
 });
 const CaptureRerunSchema = z.object({
 	config: relativeFile.nullable(),
@@ -2177,7 +2197,9 @@ SidecarEntrySchema.extend({
 	capture_evidence: CaptureEvidenceSchema.optional(),
 	rerun: CaptureRerunSchema.optional(),
 	/** Local Ladle story identity and capture settings. Never uploaded. */
-	ladle: LadleCaptureSchema.optional().catch(void 0)
+	ladle: LadleCaptureSchema.optional().catch(void 0),
+	/** Local Storybook story identity and capture settings. Never uploaded. */
+	storybook: StorybookCaptureSchema.optional().catch(void 0)
 });
 // src/agent.ts
 /** Bounded origins for media intersecting the captured surface. */
@@ -3180,66 +3202,6 @@ const WATCH_PAGE = `(() => {
 })();`;
 /** The first error `WATCH_PAGE` recorded, uncaught ones first, or "". */
 const FIRST_ERROR = `(window.__visualtestsUncaught || [])[0] || (window.__visualtestsErrors || [])[0] || ""`;
-// src/ladle-output.ts
-/** Stage on the destination volume. Both ".vt/new" and ".vt/old" are as short as "stories",
-* including the separator, so a suite that fits at its final path also fits while it is moved. */
-async function publishLadleSuite(outDir, render) {
-	const live = join(outDir, "stories");
-	const work = join(outDir, ".vt");
-	const stage = join(work, "new");
-	const backup = join(work, "old");
-	await mkdir(dirname(live), { recursive: true });
-	await mkdir(work);
-	let state = "staging";
-	try {
-		await writeFile(join(work, LADLE_CAPTURE_MARKER), "");
-		await mkdir(stage);
-		const complete = await render(stage);
-		const previous = lstatSync(live, { throwIfNoEntry: false });
-		if (!complete && previous) return { published: false };
-		if (previous) {
-			await rename(live, backup);
-			state = "backed-up";
-		}
-		try {
-			await rename(stage, live);
-		} catch (error) {
-			if (previous) {
-				await rename(backup, live);
-				state = "staging";
-			}
-			throw error;
-		}
-		state = "published";
-	} finally {
-		if (state === "staging") {
-			await rm(stage, {
-				recursive: true,
-				force: true
-			});
-			await rm(work, {
-				recursive: true,
-				force: true
-			});
-		}
-	}
-	try {
-		await rm(backup, {
-			recursive: true,
-			force: true
-		});
-		await rm(work, {
-			recursive: true,
-			force: true
-		});
-		return { published: true };
-	} catch (error) {
-		return {
-			published: true,
-			cleanupWarning: `Published ${live}. Cleanup of ${work} failed: ${error.message}. Move the remaining workspace outside the output before retrying or uploading.`
-		};
-	}
-}
 // src/png.ts
 /** Restrict @jimp/pngjs to the bounded, non-interlaced 8-bit formats used for screenshots.
 * Its synchronous decoder caps inflation at the scanline size for non-interlaced images. */
@@ -3871,6 +3833,7 @@ async function captureScreenshot(page, name, options, report, diskName = name) {
 		meta,
 		capture_evidence: evidence,
 		ladle: options.ladle,
+		storybook: options.storybook,
 		rerun: report?.rerun,
 		...unstable ? { unstable } : {}
 	}, options.test, name);
@@ -4058,7 +4021,67 @@ async function respond(root, request, response, refuse) {
 		response.end("not found");
 	}
 }
-// src/ladle.ts
+// src/story-output.ts
+/** Stage on the destination volume. Both ".vt/new" and ".vt/old" are as short as "stories",
+* including the separator, so a suite that fits at its final path also fits while it is moved. */
+async function publishStorySuite(outDir, render, allowPartialFirstCapture = false) {
+	const live = join(outDir, "stories");
+	const work = join(outDir, ".vt");
+	const stage = join(work, "new");
+	const backup = join(work, "old");
+	await mkdir(dirname(live), { recursive: true });
+	await mkdir(work);
+	let state = "staging";
+	try {
+		await writeFile(join(work, LADLE_CAPTURE_MARKER), "");
+		await mkdir(stage);
+		const complete = await render(stage);
+		const previous = lstatSync(live, { throwIfNoEntry: false });
+		if (!complete && (previous || !allowPartialFirstCapture)) return { published: false };
+		if (previous) {
+			await rename(live, backup);
+			state = "backed-up";
+		}
+		try {
+			await rename(stage, live);
+		} catch (error) {
+			if (previous) {
+				await rename(backup, live);
+				state = "staging";
+			}
+			throw error;
+		}
+		state = "published";
+	} finally {
+		if (state === "staging") {
+			await rm(stage, {
+				recursive: true,
+				force: true
+			});
+			await rm(work, {
+				recursive: true,
+				force: true
+			});
+		}
+	}
+	try {
+		await rm(backup, {
+			recursive: true,
+			force: true
+		});
+		await rm(work, {
+			recursive: true,
+			force: true
+		});
+		return { published: true };
+	} catch (error) {
+		return {
+			published: true,
+			cleanupWarning: `Published ${live}. Cleanup of ${work} failed: ${error.message}. Move the remaining workspace outside the output before retrying or uploading.`
+		};
+	}
+}
+// src/story-capture.ts
 const ViewportSchema = z.object({
 	name: z.string().regex(/^[\w.-]+$/),
 	width: z.number().int().positive(),
@@ -4066,14 +4089,13 @@ const ViewportSchema = z.object({
 	/** Device pixels per CSS pixel (default 1). */
 	deviceScaleFactor: z.number().positive().optional()
 });
+function viewportSpec({ name, width, height, deviceScaleFactor }) {
+	return `${name}=${width}x${height}${deviceScaleFactor === void 0 ? "" : `@${deviceScaleFactor}`}`;
+}
 const DEFAULT_VIEWPORTS = [{
 	name: "desktop",
 	width: 1280,
 	height: 800
-}, {
-	name: "mobile",
-	width: 390,
-	height: 844
 }];
 /**
 * What a story can set under `meta.visualtests`, in the story file:
@@ -4100,49 +4122,41 @@ const StoryOptionsSchema = z.object({
 	/** Capture the viewport only, rather than the whole page. */
 	fullPage: z.boolean().optional()
 }).strict();
-const MetaJsonSchema = z.object({ stories: z.record(z.string(), z.object({
-	meta: z.record(z.string(), z.unknown()).optional(),
-	filePath: z.unknown().optional(),
-	locStart: z.unknown().optional()
-})) });
-/**
-* Capture every Ladle story at every viewport into `<outDir>/stories/<story id>/<viewport>.png`,
-* with the same stabilisation as `screenshot`, each with its sidecar `<viewport>.png.visualtests.json`.
-*
-* A story that throws, renders nothing, can't be found or never finishes rendering is reported in
-* `failed` with the reason. A failed refresh preserves the old suite. A first capture keeps successful stories.
-*/
-async function runLadleCapture(options, launchBrowser) {
+async function runStoryCapture(options, launchBrowser, adapter) {
 	const log = options.log ?? (() => {});
 	checkSource(options);
+	const concurrency = options.concurrency ?? 4;
+	if (!Number.isSafeInteger(concurrency) || concurrency < 1) throw new Error("concurrency must be a positive integer");
 	const browser = options.browser ?? await launchBrowser();
 	let server;
 	try {
 		server = options.buildDir ? await serveStatic(options.buildDir) : void 0;
 		const base = server?.url ?? options.url;
-		const { tasks, skipped, failed, storyCount, matchingCount } = planStories(await listStories(base), options);
+		const { tasks, skipped, failed, storyCount, matchingCount } = planStories(await loadStories(base, adapter), options, adapter.defaultNamedViewports);
 		if (options.shard) {
 			const { index, total } = options.shard;
-			log(`Ladle shard ${index}/${total}: ${storyCount} of ${matchingCount} matching stories`);
+			log(`${adapter.name} shard ${index}/${total}: ${storyCount} of ${matchingCount} matching stories`);
 		}
 		const result = {
 			captured: [],
 			skipped,
 			failed
 		};
-		if (!tasks.length && failed.length) return result;
-		const replay = ladleReplay(options);
+		if (!tasks.length) {
+			if (failed.length) return result;
+			if (!options.shard) throw new Error("No screenshots are selected. Check the story filters and skips.");
+		}
 		log(`Capturing ${tasks.length} screenshot(s) of ${storyCount} stories`);
-		const publication = await publishLadleSuite(options.outDir, async (stage) => {
+		const publication = await publishStorySuite(options.outDir, async (stage) => {
 			await checkDestinationLengths(options.outDir, stage, tasks);
-			await pool(tasks, options.concurrency ?? 4, async (task) => {
+			await pool(tasks, concurrency, async (task) => {
 				const { name } = task;
 				let shot;
 				try {
 					shot = await captureStory(browser, base, task, {
 						...options,
 						outDir: stage
-					}, replay);
+					}, adapter);
 				} catch (error) {
 					result.failed.push({
 						name,
@@ -4161,14 +4175,14 @@ async function runLadleCapture(options, launchBrowser) {
 				await server.close();
 				const refused = server.refusedAsset;
 				server = void 0;
-				if (refused) throw new Error(`Ladle requested ${JSON.stringify(refused)}, which resolves outside the build. Include the asset in the build directory.`);
+				if (refused) throw new Error(`${adapter.name} requested ${JSON.stringify(refused)}, which resolves outside the build. Include the asset in the build directory.`);
 			}
 			return result.failed.length === 0;
-		});
+		}, adapter.allowPartialFirstCapture);
 		if (publication.cleanupWarning) result.cleanupWarning = publication.cleanupWarning;
 		if (!publication.published) {
 			result.captured = [];
-			log("Capture failed. Kept the previous stories directory.");
+			log("Capture stopped before publishing the stories directory.");
 		}
 		const byName = (a, b) => a.name < b.name ? -1 : 1;
 		result.captured.sort(byName);
@@ -4182,7 +4196,13 @@ async function runLadleCapture(options, launchBrowser) {
 function checkSource(options) {
 	if (!options.url === !options.buildDir) throw new Error("give exactly one of `url` and `buildDir`");
 }
-function validateLadleShard({ index, total }) {
+async function loadStories(url, source) {
+	const index = new URL(source.indexFile, url);
+	const response = await fetch(index);
+	if (!response.ok) throw new Error(`${index}: ${response.status}; is this a ${source.name}?`);
+	return source.parseIndex(await response.text(), index.href);
+}
+function validateStoryShard({ index, total }) {
 	if (!(Number.isInteger(index) && Number.isInteger(total) && index >= 1 && index <= total && total <= LIMITS.maxShards)) throw new Error(`expected a shard index from 1 through total, with total at most ${LIMITS.maxShards}`);
 }
 function storyShard(id, total) {
@@ -4190,16 +4210,18 @@ function storyShard(id, total) {
 	for (const byte of new TextEncoder().encode(id)) hash = Math.imul(hash ^ byte, 16777619);
 	return (hash >>> 0) % total + 1;
 }
-function planStories(stories, options) {
+function planStories(stories, options, defaultNamedViewports = DEFAULT_VIEWPORTS) {
 	const viewports = options.viewports ?? DEFAULT_VIEWPORTS;
+	const namedViewports = options.viewports ?? defaultNamedViewports;
+	const modes = options.modes ?? [void 0];
 	const skipped = [];
 	const failed = [];
 	const tasks = [];
 	const paths = [];
 	const matching = stories.filter(({ id }) => selected(id, options.include, options.exclude));
-	if (!matching.length && (options.include?.length || options.exclude?.length)) throw new Error("no stories match the include/exclude filters");
+	if (!matching.length && (options.include?.length || options.exclude?.length)) throw new Error("no stories match the include/exclude filters. Run --list without filters to see available story IDs.");
 	const { shard } = options;
-	if (shard) validateLadleShard(shard);
+	if (shard) validateStoryShard(shard);
 	let storyCount = 0;
 	for (const story of matching) {
 		const onShard = !shard || storyShard(story.id, shard.total) === shard.index;
@@ -4216,7 +4238,7 @@ function planStories(stories, options) {
 			if (onShard) skipped.push(story.id);
 			continue;
 		}
-		const chosen = storyViewports(parsed.data, viewports);
+		const chosen = storyViewports(parsed.data, viewports, namedViewports);
 		if (typeof chosen === "string") {
 			if (onShard) failed.push({
 				name: `stories/${story.id}`,
@@ -4224,8 +4246,11 @@ function planStories(stories, options) {
 			});
 			continue;
 		}
-		for (const viewport of chosen) {
-			const name = `stories/${story.id}/${viewport.name}`;
+		for (const { viewport, mode } of modes.flatMap((mode) => chosen.map((viewport) => ({
+			viewport,
+			mode
+		})))) {
+			const name = `stories/${story.id}/${mode ? `${mode.name}/` : ""}${viewport.name}`;
 			const tooLong = `${name}.png${SIDECAR_SUFFIX}`.split("/").some((part) => Buffer.byteLength(part) > 255);
 			const error = screenshotNameError(name) ?? (tooLong ? "PNG and sidecar path components must each fit in 255 UTF-8 bytes" : void 0);
 			if (error) {
@@ -4240,7 +4265,8 @@ function planStories(stories, options) {
 				...story,
 				name,
 				options: parsed.data,
-				viewport
+				viewport,
+				mode
 			});
 		}
 	}
@@ -4300,12 +4326,124 @@ function outputPathKey(destination) {
 	const path = toUSVString(normalize(destination));
 	return caseFold(path.normalize("NFD")).replace(/\p{Default_Ignorable_Code_Point}/gu, "").normalize("NFD");
 }
-/** The stories in a Ladle's `meta.json`, with their `meta.visualtests` options. */
-async function listStories(url) {
-	const metaUrl = new URL("meta.json", url);
-	const response = await fetch(metaUrl);
-	if (!response.ok) throw new Error(`${metaUrl}: ${response.status}; is this a Ladle?`);
-	return parseStories(await response.text(), metaUrl.toString());
+/** Whether a story id passes the include and exclude patterns (`*` matches anything). */
+function selected(id, include, exclude) {
+	const matches = (pattern) => matchesStoryPattern(id, pattern);
+	if (include?.length && !include.some(matches)) return false;
+	return !exclude?.some(matches);
+}
+function matchesStoryPattern(id, pattern) {
+	const firstWildcard = pattern.indexOf("*");
+	if (firstWildcard === -1) return id === pattern;
+	const prefix = pattern.slice(0, firstWildcard);
+	const suffix = pattern.slice(pattern.lastIndexOf("*") + 1);
+	const end = id.length - suffix.length;
+	if (prefix.length > end || !id.startsWith(prefix) || !id.endsWith(suffix)) return false;
+	const middle = id.slice(prefix.length, end);
+	let from = 0;
+	for (const part of pattern.split("*").slice(1, -1)) {
+		const index = middle.indexOf(part, from);
+		if (index === -1) return false;
+		from = index + part.length;
+	}
+	return true;
+}
+/** The story's viewports, or an error naming the unknown one. */
+function storyViewports(story, viewports, namedViewports = viewports) {
+	if (!story.viewports) return [...viewports];
+	const chosen = [];
+	for (const wanted of story.viewports) {
+		if (typeof wanted !== "string") {
+			chosen.push(wanted);
+			continue;
+		}
+		const found = namedViewports.find((viewport) => viewport.name === wanted);
+		if (!found) return `unknown viewport "${wanted}" in meta.visualtests.viewports (known: ${namedViewports.map((v) => v.name).join(", ")})`;
+		chosen.push(found);
+	}
+	return chosen;
+}
+async function captureStory(browser, base, task, options, adapter) {
+	const { id, name, viewport, mode, options: story } = task;
+	const context = await browser.newContext({
+		viewport: {
+			width: viewport.width,
+			height: viewport.height
+		},
+		deviceScaleFactor: viewport.deviceScaleFactor ?? 1
+	});
+	try {
+		const page = await context.newPage();
+		await adapter.watchPage?.(page);
+		if (options.freeze !== false) await freeze(page, options.freeze);
+		const details = await adapter.openStory(page, base, task, options.timeout ?? 15e3);
+		return await captureScreenshot(page, name, {
+			outDir: options.outDir,
+			fullPage: story.fullPage ?? options.fullPage ?? true,
+			mask: story.mask,
+			ignore: story.ignore,
+			checkStability: options.checkStability,
+			rendererEnvironment: options.rendererEnvironment,
+			meta: {
+				story: id,
+				viewport_name: viewport.name,
+				...mode && { mode: mode.name }
+			},
+			...details
+		}, void 0, name.slice(8));
+	} finally {
+		await context.close();
+	}
+}
+/** Run `work` over `items`, at most `limit` at a time. */
+async function pool(items, limit, work) {
+	let next = 0;
+	const worker = async () => {
+		while (next < items.length) await work(items[next++]);
+	};
+	const results = await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+	for (const result of results) if (result.status === "rejected") throw result.reason;
+}
+// src/ladle.ts
+const MetaJsonSchema = z.object({ stories: z.record(z.string(), z.object({
+	meta: z.record(z.string(), z.unknown()).optional(),
+	filePath: z.unknown().optional(),
+	locStart: z.unknown().optional()
+})) });
+const LADLE_NAMED_VIEWPORTS = [...DEFAULT_VIEWPORTS, {
+	name: "mobile",
+	width: 390,
+	height: 844
+}];
+const ladleSource = {
+	name: "Ladle",
+	indexFile: "meta.json",
+	parseIndex: parseStories,
+	defaultNamedViewports: LADLE_NAMED_VIEWPORTS
+};
+/** Capture the Ladle story suite. A failed refresh preserves the previous suite. */
+function runLadleCapture(options, launchBrowser) {
+	return runStoryCapture({
+		...options,
+		modes: void 0
+	}, launchBrowser, {
+		...ladleSource,
+		watchPage: watchStoryPage,
+		allowPartialFirstCapture: true,
+		async openStory(page, base, story, timeout) {
+			const url = new URL(base);
+			url.searchParams.set("story", story.id);
+			url.searchParams.set("mode", "preview");
+			await page.goto(url.toString());
+			await waitForStory(page, story.id, story.options.waitFor, timeout);
+			const replay = ladleReplay(options, story.options);
+			return { ladle: LadleCaptureSchema.safeParse({
+				story: story.id,
+				location: story.location,
+				replay
+			}).data };
+		}
+	});
 }
 function parseStories(text, source) {
 	let meta;
@@ -4323,78 +4461,16 @@ function parseStories(text, source) {
 		}).data
 	})).sort((a, b) => a.id < b.id ? -1 : 1);
 }
-/** Whether a story id passes the include and exclude patterns (`*` matches anything). */
-function selected(id, include, exclude) {
-	const matches = (pattern) => new RegExp(`^${pattern.split("*").map(escapeRegExp).join(".*")}$`).test(id);
-	if (include?.length && !include.some(matches)) return false;
-	return !exclude?.some(matches);
-}
-function escapeRegExp(text) {
-	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-/** The story's viewports, or an error naming the unknown one. */
-function storyViewports(story, viewports) {
-	if (!story.viewports) return [...viewports];
-	const chosen = [];
-	for (const wanted of story.viewports) {
-		if (typeof wanted !== "string") {
-			chosen.push(wanted);
-			continue;
-		}
-		const found = viewports.find((viewport) => viewport.name === wanted);
-		if (!found) return `unknown viewport "${wanted}" in meta.visualtests.viewports (known: ${viewports.map((v) => v.name).join(", ")})`;
-		chosen.push(found);
-	}
-	return chosen;
-}
-function ladleReplay(options) {
-	if (options.browser || options.freeze !== void 0) return void 0;
+function ladleReplay(options, story) {
+	const customCrop = options.fullPage === false && story.fullPage === void 0;
+	if (options.browser || options.freeze !== void 0 || customCrop) return void 0;
 	const source = options.buildDir ? normalize(relative(process.cwd(), options.buildDir)).split(sep).join("/") : options.url;
 	return LadleReplaySchema.safeParse({
 		source,
-		viewports: options.viewports?.map(({ name, width, height, deviceScaleFactor }) => `${name}=${width}x${height}${deviceScaleFactor === void 0 ? "" : `@${deviceScaleFactor}`}`),
+		viewports: (options.viewports ?? (story.viewports ? LADLE_NAMED_VIEWPORTS : DEFAULT_VIEWPORTS)).map(viewportSpec),
 		timeout: options.timeout,
 		single_frame: options.checkStability === false || void 0
 	}).data;
-}
-async function captureStory(browser, base, task, options, replay) {
-	const { id, name, viewport, options: story } = task;
-	const context = await browser.newContext({
-		viewport: {
-			width: viewport.width,
-			height: viewport.height
-		},
-		deviceScaleFactor: viewport.deviceScaleFactor ?? 1
-	});
-	try {
-		const page = await context.newPage();
-		await watchStoryPage(page);
-		if (options.freeze !== false) await freeze(page, options.freeze);
-		const url = new URL(base);
-		url.searchParams.set("story", id);
-		url.searchParams.set("mode", "preview");
-		await page.goto(url.toString());
-		await waitForStory(page, id, story.waitFor, options.timeout ?? 15e3);
-		return await captureScreenshot(page, name, {
-			outDir: options.outDir,
-			fullPage: story.fullPage ?? true,
-			mask: story.mask,
-			ignore: story.ignore,
-			checkStability: options.checkStability,
-			rendererEnvironment: options.rendererEnvironment,
-			meta: {
-				story: id,
-				viewport_name: viewport.name
-			},
-			ladle: LadleCaptureSchema.safeParse({
-				story: id,
-				location: task.location,
-				replay
-			}).data
-		}, void 0, name.slice(8));
-	} finally {
-		await context.close();
-	}
 }
 /**
 * Record, from before the page's own scripts run, what `waitForStory` needs to tell a rendered
@@ -4437,15 +4513,6 @@ async function waitForStory(page, id, waitFor, timeout) {
 		const reason = await because();
 		throw new Error(reason ? `story ${id} threw${reason}` : `story ${id} rendered nothing`);
 	}
-}
-/** Run `work` over `items`, at most `limit` at a time. */
-async function pool(items, limit, work) {
-	let next = 0;
-	const worker = async () => {
-		while (next < items.length) await work(items[next++]);
-	};
-	const results = await Promise.allSettled(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
-	for (const result of results) if (result.status === "rejected") throw result.reason;
 }
 // src/fixture.ts
 /** Capture with Playwright's metadata when called from a test, or to a local directory from a script. */
@@ -4520,6 +4587,9 @@ function fixtures() {
 // src/index.ts
 /** Capture Ladle stories from an existing Playwright project. */
 function captureLadle(options) {
-	return runLadleCapture(options, () => chromium.launch());
+	return runLadleCapture({
+		...options,
+		viewports: options.viewports ?? LADLE_NAMED_VIEWPORTS
+	}, () => chromium.launch());
 }
 export { captureLadle, expect, fixtures, freeze, screenshot, test };
