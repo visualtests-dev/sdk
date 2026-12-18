@@ -1,0 +1,39 @@
+name: Storybook visual review
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  visual:
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository ||
+       github.event_name != 'pull_request' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 201
+          persist-credentials: false
+      # Use the pnpm version in packageManager or devEngines.packageManager in package.json.
+      # If neither field declares pnpm, set the version in this step’s with block.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec visualtests-capture install --with-deps
+      - run: pnpm exec storybook build --output-dir storybook-static
+      - run: pnpm exec visualtests-capture storybook storybook-static --out test-results/storybook
+      - uses: visualtests-dev/action@25b374cbaeb284735ee27e5ebda9572ce36ea6ac
+        with:
+          suite: storybook
+          path: test-results/storybook
+          require-sidecars: true

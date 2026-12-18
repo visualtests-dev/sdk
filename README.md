@@ -4,15 +4,15 @@ Capture deterministic screenshots in your tests and upload them to
 [visualtests](https://visualtests.dev), which compares each one with your main branch and reports
 the differences on the pull request.
 
-| Package                                          | What it is                                             |
-| ------------------------------------------------ | ------------------------------------------------------ |
-| [`@visualtests/playwright`](packages/playwright) | Screenshots from Playwright tests                      |
-| [`@visualtests/cypress`](packages/cypress)       | Screenshots from Cypress tests                         |
-| [`@visualtests/capture`](packages/capture)       | The `visualtests-capture` command for Ladle stories    |
-| [`@visualtests/cli`](packages/cli)               | The `visualtests` command: uploads screenshots from CI |
+| Package                                          | What it is                                                |
+| ------------------------------------------------ | --------------------------------------------------------- |
+| [`@visualtests/playwright`](packages/playwright) | Screenshots from Playwright tests                         |
+| [`@visualtests/cypress`](packages/cypress)       | Screenshots from Cypress tests                            |
+| [`@visualtests/capture`](packages/capture)       | The `visualtests-capture` command for Ladle and Storybook |
+| [`@visualtests/cli`](packages/cli)               | The `visualtests` command: uploads screenshots from CI    |
 
-Capturing never touches the network, so Playwright's sharding and retries work as usual. Uploading
-the capture output directory is a separate step. Playwright clears output for the projects it
+Capture writes screenshots locally. Uploading the capture output is a separate step, and Playwright's
+sharding and retries work as usual. Playwright clears output for the projects it
 runs. For `--last-failed`, keep the previous run's `.last-run.json` so Playwright can select the
 failed tests first. If projects use separate output directories, upload only the selected projects'
 output to keep stale captures out. Use `visualtests upload --subset` with the regular suite name to
@@ -39,10 +39,13 @@ pnpm add -D @visualtests/playwright @visualtests/cli
 ```
 
 Node 22 or later. `@playwright/test` 1.50 or later is a peer dependency of the Playwright SDK.
-For a Ladle project, see the [Ladle capture quickstart](packages/capture).
+See the capture quickstarts for [Ladle](packages/capture/README.md#ladle) and
+[Storybook](packages/capture/README.md#storybook).
+Copy the [Ladle workflow](https://github.com/visualtests-dev/action/blob/main/examples/ladle.yml) or
+[Storybook workflow](https://github.com/visualtests-dev/action/blob/main/examples/storybook.yml)
+to capture and upload your stories in GitHub Actions.
 For Cypress, use the [GitHub preview and visual review example](examples/cypress).
-[Capture Storybook stories](https://visualtests.dev/docs/#storybook) or a
-[static deployment](https://visualtests.dev/docs/#static-deployments) with Playwright.
+Use Playwright to capture a [static deployment](https://visualtests.dev/docs/#static-deployments).
 [Upload PNGs from Vitest Browser Mode](https://visualtests.dev/docs/#vitest) with the CLI.
 Every release has a [provenance attestation](https://docs.npmjs.com/generating-provenance-statements)
 from this repository's Publish workflow; [CHANGELOG.md](CHANGELOG.md) lists what changed.
@@ -54,7 +57,7 @@ holds the latest build:
 npm install -D github:visualtests-dev/sdk#playwright github:visualtests-dev/sdk#cli
 ```
 
-For Ladle, use `github:visualtests-dev/sdk#capture` as the install specifier for `@visualtests/capture`.
+For Ladle and Storybook, use `github:visualtests-dev/sdk#capture` as the install specifier for `@visualtests/capture`.
 If you're moving capture to that package and use local replay with `visualtests diagnose`, install
 `@visualtests/cli` from `github:visualtests-dev/sdk#cli` too.
 

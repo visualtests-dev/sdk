@@ -182,26 +182,33 @@ declare const ViewportSchema: z.ZodObject<{
   deviceScaleFactor: z.ZodOptional<z.ZodNumber>;
 }, z.core.$strip>;
 type Viewport = z.infer<typeof ViewportSchema>;
-interface LadleShard {
+interface StoryMode {
+  name: string;
+  globals: Record<string, string>;
+}
+interface StoryShard {
   /** One-based index, as in Playwright's --shard. */
   index: number;
   total: number;
 }
-interface CaptureLadleOptions {
-  /** A running Ladle (`ladle serve` or `ladle preview`). Give this or `buildDir`. */
+interface CaptureStoriesOptions {
+  /** A running story preview. Give this or `buildDir`. */
   url?: string;
-  /** The output of `ladle build`, served on a free local port for the capture. */
+  /** A static build, served on a free local port for the capture. */
   buildDir?: string;
   /** Where PNGs and their sidecars go. `<outDir>/stories` is replaced. */
   outDir: string;
-  /** Every story is captured at each, unless it names its own (default desktop and mobile). */
+  /** Capture the whole page unless the adapter or story selects a viewport crop. */
+  fullPage?: boolean;
+  modes?: readonly StoryMode[];
+  /** Each story is captured at these sizes unless it specifies its own. Defaults to desktop=1280x800. */
   viewports?: readonly Viewport[];
   /** Story id patterns to capture, `*` matching anything (default all). */
   include?: readonly string[];
   /** Story id patterns to leave out. */
   exclude?: readonly string[];
   /** Assign whole stories to one of the upload's shards after filtering. */
-  shard?: LadleShard;
+  shard?: StoryShard;
   /** Pages captured at once (default 4). */
   concurrency?: number;
   /** How long a story may take to render (default 15 s). */
@@ -221,14 +228,15 @@ interface StoryFailure {
   name: string;
   error: string;
 }
-interface CaptureLadleResult {
+interface CaptureStoriesResult {
   /** New captures are live, but the staging directory needs manual cleanup before upload. */
   cleanupWarning?: string;
   captured: CaptureResult[];
-  /** Story ids skipped through `meta.visualtests.skip`. */
+  /** Story IDs opted out through Ladle metadata or Storybook tags. */
   skipped: string[];
   failed: StoryFailure[];
 }
+type CaptureLadleOptions = Omit<CaptureStoriesOptions, "modes">;
 type CaptureTestInfo = Pick<TestInfo, "attach" | "outputDir" | "file" | "line" | "tags" | "titlePath" | "testId" | "retry" | "repeatEachIndex"> & {
   config: {
     configFile?: string;
@@ -272,5 +280,5 @@ export declare const test: import("@playwright/test").TestType<PlaywrightTestArg
 /** The fixture definitions `test` is extended with, for composing into another `test.extend`. */
 export declare function fixtures(): Fixtures<VisualtestsFixtures, object, PlaywrightTestArgs & PlaywrightTestOptions, PlaywrightWorkerArgs & PlaywrightWorkerOptions>;
 /** Capture Ladle stories from an existing Playwright project. */
-export declare function captureLadle(options: CaptureLadleOptions): Promise<CaptureLadleResult>;
-export { type CaptureLadleOptions, type CaptureLadleResult, type CaptureResult, type FreezeOptions, type LadleShard, type RendererEnvironment, type ScreenshotOptions, type Target, type Visualtests, type VisualtestsOptions, expect };
+export declare function captureLadle(options: CaptureLadleOptions): Promise<CaptureStoriesResult>;
+export { type CaptureLadleOptions, type CaptureStoriesResult as CaptureLadleResult, type CaptureResult, type FreezeOptions, type StoryShard as LadleShard, type RendererEnvironment, type ScreenshotOptions, type Target, type Visualtests, type VisualtestsOptions, expect };

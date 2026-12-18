@@ -252,8 +252,10 @@ attempt's build a few minutes after the last one that does.
 
 Install [`@visualtests/capture`](https://github.com/visualtests-dev/sdk/tree/main/packages/capture)
 for the `visualtests-capture ladle` command. From an existing Playwright project, you can also call
-`captureLadle({ buildDir, outDir })` or pass `url` for a running Ladle. The capture guide describes
-story selection, viewports, and sharding for both entry points.
+`captureLadle({ buildDir, outDir })` or pass `url` for a running Ladle. `captureLadle()` defaults to
+desktop and mobile viewports. Set `viewports` to choose your own sizes. The capture guide covers
+story selection and sharding for both entry points.
+An unsharded capture that selects zero screenshots throws and keeps the previous output directory.
 
 ## Sidecar format
 

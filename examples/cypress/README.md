@@ -36,8 +36,27 @@ npx visualtests upload cypress/screenshots/visualtests-captures --suite cypress 
 - The helper marks screenshots from the last passing attempt after a successful Cypress run.
   `--require-sidecars` limits the upload to those marked captures. Cypress keeps ordinary
   `cy.screenshot()` images, earlier attempts and automatic failure screenshots for debugging.
-- Copy [visual.yml](visual.yml) into `.github/workflows/` after adding the repository to the
-  Visualtests GitHub App. The upload job gets GitHub OIDC permission and reads the screenshots
-  saved by the Cypress job. Run the complete visual suite on your default branch for baselines.
-  Keep the browser and OS consistent across baseline and pull request runs. For an intentionally
-  filtered pull request run, upload with `--subset` and the same suite name.
+
+## Run on GitHub Actions
+
+Add the repository to the Visualtests GitHub App and copy [visual.yml](visual.yml) into
+`.github/workflows/`. Keep your existing Cypress test command or use the
+[official Cypress Action](https://docs.cypress.io/app/continuous-integration/github-actions).
+For the Action, keep both install steps and use this step in place of `cypress run`.
+
+```yaml
+- uses: cypress-io/github-action@v7
+  with:
+    install: false
+    browser: chrome
+```
+
+The `capture` job saves `visualtests-captures` after Cypress succeeds. The `upload` job downloads
+that artifact by ID and runs the standard Visualtests upload Action with `require-sidecars: true`.
+Grant `id-token: write` only to `upload` so Cypress tests and dependency installation run without
+access to the upload identity. The example keeps artifacts for one day.
+[GitHub repository readers can download artifacts](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts).
+
+Run the full suite on your default branch to establish the baseline. Keep the browser and OS
+consistent across runs. For a filtered pull request run, set `subset: true` on the upload step
+and use the same suite name.

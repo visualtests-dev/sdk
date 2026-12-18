@@ -89,9 +89,16 @@ npx cypress run --browser chrome
 npx visualtests upload cypress/screenshots/visualtests-captures --suite cypress --require-sidecars --dry-run --json
 ```
 
-Drop `--dry-run` to upload, or use the Visualtests GitHub Action with `path: cypress/screenshots/visualtests-captures`
-and `require-sidecars: true`. Run the full visual suite on the default branch to establish the
+Drop `--dry-run` to upload. Run the full visual suite on the default branch to establish the
 baseline. Use `--subset` with the same suite name for an intentionally filtered pull request run.
+
+## GitHub Actions
+
+Run your tests with `cypress run` or the
+[official Cypress Action](https://docs.cypress.io/app/continuous-integration/github-actions).
+After a successful run, use the standard Visualtests upload Action with the `visualtests-captures`
+directory and `require-sidecars: true`. The [Cypress workflow example](https://github.com/visualtests-dev/sdk/tree/main/examples/cypress#run-on-github-actions)
+passes the captures as an artifact so only the upload job needs `id-token: write`.
 
 ## Troubleshoot
 
