@@ -289,6 +289,8 @@ const relativeFile = text.refine((value) => !/^(?:\/|[a-z]:)|\\|(?:^|\/)\.\.(?:\
 const resourceReference = /(?:\/\/\S|(?:data|blob):|[a-z][a-z\d+.-]*:\S|[?&][^\s=]+=)/i;
 /** Ladle source locations are relative to the project that built meta.json. */
 const localPath = relativeFile.refine((path) => !/[:?#&]|\/\//.test(path));
+const viewportSpec = z.string().regex(/^[\w.-]+=\d+x\d+(?:@\d+(?:\.\d+)?)?$/);
+const storyId = relativeFile.regex(/^[^*:?"<>|]+$/).refine((id) => !resourceReference.test(id));
 const LadleLocationSchema = z.object({
 	file: localPath,
 	line: z.number().int().positive()
@@ -296,14 +298,32 @@ const LadleLocationSchema = z.object({
 const LadleReplaySchema = z.object({
 	/** A checkout-relative build directory or a local development server origin. */
 	source: z.union([localPath, z.string().regex(/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/)]),
-	viewports: z.array(z.string().regex(/^[\w.-]+=\d+x\d+(?:@\d+(?:\.\d+)?)?$/)).max(128).optional(),
+	viewports: z.array(viewportSpec).max(128).optional(),
 	timeout: z.number().min(1).optional(),
 	single_frame: z.literal(true).optional()
 });
 const LadleCaptureSchema = z.object({
-	story: relativeFile.regex(/^[^*:?"<>|]+$/).refine((id) => !resourceReference.test(id)),
+	story: storyId,
 	location: LadleLocationSchema.optional(),
 	replay: LadleReplaySchema.optional()
+});
+const storybookModeName = z.string().regex(/^[\w-][\w.-]*$/, "mode names may use letters, numbers, underscores, hyphens and non-leading dots");
+const storybookGlobals = z.record(z.string().regex(/^[\w-]+$/, "global names may use letters, numbers, underscores and hyphens"), z.string().regex(/^[\w -]+$/, "global values may use letters, numbers, spaces, underscores and hyphens").refine((value) => !/^-?\d+$/.test(value), "Storybook converts numeric strings in URLs to numbers. Use a non-numeric global value.")).refine((globals) => Object.keys(globals).length > 0, "each mode needs at least one Storybook global");
+z.record(storybookModeName, storybookGlobals);
+const StorybookReplaySchema = z.object({
+	source: localPath,
+	viewport: viewportSpec,
+	mode: z.object({
+		name: storybookModeName,
+		globals: storybookGlobals
+	}).optional(),
+	timeout: z.number().min(1).max(0x7fffffff).optional(),
+	single_frame: z.boolean(),
+	full_page: z.boolean()
+});
+const StorybookCaptureSchema = z.object({
+	story: storyId,
+	replay: StorybookReplaySchema.optional()
 });
 const CaptureRerunSchema = z.object({
 	config: relativeFile.nullable(),
@@ -2068,7 +2088,9 @@ SidecarEntrySchema.extend({
 	capture_evidence: CaptureEvidenceSchema.optional(),
 	rerun: CaptureRerunSchema.optional(),
 	/** Local Ladle story identity and capture settings. Never uploaded. */
-	ladle: LadleCaptureSchema.optional().catch(void 0)
+	ladle: LadleCaptureSchema.optional().catch(void 0),
+	/** Local Storybook story identity and capture settings. Never uploaded. */
+	storybook: StorybookCaptureSchema.optional().catch(void 0)
 });
 // src/selection.ts
 /** Match captures to Cypress tests and keep only the final passing attempt for each. */
