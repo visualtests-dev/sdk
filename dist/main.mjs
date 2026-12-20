@@ -11,6 +11,42 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { clearTimeout, setTimeout } from "node:timers";
 import { createServer } from "node:http";
 import { lstatSync } from "node:fs";
+const AiFindingSchema = z.strictObject({
+	verdict: z.enum([
+		"aligned",
+		"misaligned",
+		"mixed",
+		"insufficient_context"
+	]),
+	evidence: z.string().trim().min(1).max(400)
+});
+const AiAnalysisStateSchema = z.object({ status: z.enum([
+	"pending",
+	"unavailable",
+	"stale"
+]) });
+const AiVerdictSchema = z.object({
+	status: z.literal("analyzed"),
+	verdict: AiFindingSchema.shape.verdict
+});
+z.discriminatedUnion("status", [AiAnalysisStateSchema, AiVerdictSchema]);
+const AiAnalysisSchema = z.discriminatedUnion("status", [AiAnalysisStateSchema, AiVerdictSchema.extend({ evidence: AiFindingSchema.shape.evidence })]);
+const AiCoverageSchema = z.object({
+	eligible: z.number().int().nonnegative(),
+	analyzed: z.number().int().nonnegative(),
+	flagged: z.number().int().nonnegative(),
+	processing: z.boolean().optional(),
+	pending: z.number().int().nonnegative()
+});
+const AiSettingsUpdateSchema = z.strictObject({
+	enabled: z.boolean(),
+	suites: z.array(z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/)).max(250),
+	revision: z.number().int().nonnegative()
+});
+const AiSettingsSchema = z.object({
+	...AiSettingsUpdateSchema.shape,
+	available: z.boolean()
+});
 const AutoTopUpAmount = z.number().int().min(2500).max(99999999);
 const AutoTopUpSetupSchema = z.object({
 	amount: AutoTopUpAmount,
@@ -759,6 +795,11 @@ const ReferenceReasonSchema = z.discriminatedUnion("code", [
 const SdkClientSchema = z.string().max(128).regex(/^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*@[0-9A-Za-z][0-9A-Za-z.+-]*$/);
 /** A build as the API returns it. */
 const BuildSchema = z.object({
+	ai_findings: z.array(z.object({
+		name: ScreenshotNameSchema,
+		result: AiAnalysisSchema
+	})).optional(),
+	ai_coverage: AiCoverageSchema.optional(),
 	id: z.string(),
 	number: z.number().int().positive(),
 	suite: z.string(),
@@ -822,6 +863,7 @@ const ImageViewSchema = z.object({
 });
 /** One results entry as the review UI sees it. */
 const ScreenshotViewSchema = DecisionViewSchema.extend({
+	ai_analysis: AiAnalysisSchema.optional(),
 	...captureFields,
 	status: z.enum(ENTRY_STATUSES),
 	head: ImageViewSchema.nullable(),
@@ -860,6 +902,7 @@ z.object({
 }).pick({ entries: true });
 const summaryImage = ImageViewSchema.omit({ url: true }).nullable();
 const ScreenshotSummarySchema = ScreenshotViewSchema.pick({
+	ai_analysis: true,
 	name: true,
 	status: true,
 	decision: true,
@@ -915,6 +958,10 @@ ScreenshotPageSchema.pick({
 	total: true
 }).extend({
 	decision_snapshot: z.string().min(1),
+	analysis: z.array(z.object({
+		name: ScreenshotNameSchema,
+		result: AiAnalysisSchema
+	})).optional(),
 	decisions: z.array(DecisionViewSchema)
 }).extend({ entries: z.array(ReviewCatalogEntrySchema) });
 const ReviewResultSchema = z.object({
@@ -987,6 +1034,7 @@ const BaselineViewSchema = z.object({
 * it completes. Billing will read the same counters.
 */
 const UsageTotalsSchema = z.object({
+	ai_analyzed: z.number().int().nonnegative().optional(),
 	builds: z.number().int().nonnegative(),
 	screenshots: z.number().int().nonnegative(),
 	changes: z.number().int().nonnegative()
@@ -1963,6 +2011,25 @@ const repositoryAgentReviewsPut = {
 	status: [200],
 	errors: ["all_suites_confirmation_required", "session_changed"]
 };
+const repositoryAiSettingsGet = {
+	id: "repository.aiSettings.get",
+	method: "GET",
+	path: "/v1/settings/ai-analysis",
+	summary: "Read the repository’s AI analysis preview settings.",
+	access: "review",
+	permission: configureSuites,
+	response: AiSettingsSchema,
+	status: [200],
+	errors: []
+};
+const repositoryAiSettingsPut = {
+	...repositoryAiSettingsGet,
+	id: "repository.aiSettings.put",
+	method: "PUT",
+	summary: "Opt this repository and its selected suites into the AI analysis preview.",
+	body: AiSettingsUpdateSchema,
+	errors: ["stale_ai_settings"]
+};
 const repositoryCheckSettingsGet = {
 	id: "repository.checkSettings.get",
 	method: "GET",
@@ -2081,7 +2148,7 @@ const annotationUpdate = {
 		"annotation_conflict"
 	]
 };
-({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotationUpdate }, { ...annotationUpdate }, [...annotationUpdate.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsImage, "repos.builds.image"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), { ...inRepository(buildsReview, "repos.builds.session-review") }, [...buildsReview.errors], { ...repositoryParams }, z.object({ queued: z.boolean() }), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, z.string().optional().transform((raw) => raw === "true"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"), inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
+({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotationUpdate }, { ...annotationUpdate }, [...annotationUpdate.errors], inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsImage, "repos.builds.image"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), { ...inRepository(buildsReview, "repos.builds.session-review") }, [...buildsReview.errors], { ...repositoryParams }, z.object({ queued: z.boolean() }), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, z.string().optional().transform((raw) => raw === "true"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(repositoryAiSettingsGet, "repos.repository.aiSettings.get"), inRepository(repositoryAiSettingsPut, "repos.repository.aiSettings.put"), inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"), inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
 repositoryAgentReviewsPut.body, repositoryCheckSettingsPut.body, suitesSettingsPut.body;
 // ../shared/src/capture-report.ts
 /** The same observations and replay identity in the local report and the repository's MCP response. */
