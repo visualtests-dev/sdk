@@ -7,6 +7,42 @@ import { createReadStream } from "node:fs";
 import { arrayBuffer } from "node:stream/consumers";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
+const AiFindingSchema = z.strictObject({
+	verdict: z.enum([
+		"aligned",
+		"misaligned",
+		"mixed",
+		"insufficient_context"
+	]),
+	evidence: z.string().trim().min(1).max(400)
+});
+const AiAnalysisStateSchema = z.object({ status: z.enum([
+	"pending",
+	"unavailable",
+	"stale"
+]) });
+const AiVerdictSchema = z.object({
+	status: z.literal("analyzed"),
+	verdict: AiFindingSchema.shape.verdict
+});
+z.discriminatedUnion("status", [AiAnalysisStateSchema, AiVerdictSchema]);
+const AiAnalysisSchema = z.discriminatedUnion("status", [AiAnalysisStateSchema, AiVerdictSchema.extend({ evidence: AiFindingSchema.shape.evidence })]);
+const AiCoverageSchema = z.object({
+	eligible: z.number().int().nonnegative(),
+	analyzed: z.number().int().nonnegative(),
+	flagged: z.number().int().nonnegative(),
+	processing: z.boolean().optional(),
+	pending: z.number().int().nonnegative()
+});
+const AiSettingsUpdateSchema = z.strictObject({
+	enabled: z.boolean(),
+	suites: z.array(z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/)).max(250),
+	revision: z.number().int().nonnegative()
+});
+const AiSettingsSchema = z.object({
+	...AiSettingsUpdateSchema.shape,
+	available: z.boolean()
+});
 // ../shared/src/api/endpoint.ts
 /** The path with its parameters filled in, each URI-encoded. */
 function endpointPath(endpoint, params = {}) {
@@ -795,6 +831,11 @@ function referenceExplanation(suite, reason) {
 const SdkClientSchema = z.string().max(128).regex(/^@[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*@[0-9A-Za-z][0-9A-Za-z.+-]*$/);
 /** A build as the API returns it. */
 const BuildSchema = z.object({
+	ai_findings: z.array(z.object({
+		name: ScreenshotNameSchema,
+		result: AiAnalysisSchema
+	})).optional(),
+	ai_coverage: AiCoverageSchema.optional(),
 	id: z.string(),
 	number: z.number().int().positive(),
 	suite: z.string(),
@@ -878,6 +919,7 @@ const ImageViewSchema = z.object({
 });
 /** One results entry as the review UI sees it. */
 const ScreenshotViewSchema = DecisionViewSchema.extend({
+	ai_analysis: AiAnalysisSchema.optional(),
 	...captureFields,
 	status: z.enum(ENTRY_STATUSES),
 	head: ImageViewSchema.nullable(),
@@ -917,6 +959,7 @@ const ImageRenewalSchema = z.object({
 const ImageLinksSchema = ImageRenewalSchema.pick({ entries: true });
 const summaryImage = ImageViewSchema.omit({ url: true }).nullable();
 const ScreenshotSummarySchema = ScreenshotViewSchema.pick({
+	ai_analysis: true,
 	name: true,
 	status: true,
 	decision: true,
@@ -973,6 +1016,10 @@ const ReviewDecisionPageSchema = ScreenshotPageSchema.pick({
 	total: true
 }).extend({
 	decision_snapshot: z.string().min(1),
+	analysis: z.array(z.object({
+		name: ScreenshotNameSchema,
+		result: AiAnalysisSchema
+	})).optional(),
 	decisions: z.array(DecisionViewSchema)
 });
 const ReviewCatalogPageSchema = ReviewDecisionPageSchema.extend({ entries: z.array(ReviewCatalogEntrySchema) });
@@ -1046,6 +1093,7 @@ const BaselineViewSchema = z.object({
 * it completes. Billing will read the same counters.
 */
 const UsageTotalsSchema = z.object({
+	ai_analyzed: z.number().int().nonnegative().optional(),
 	builds: z.number().int().nonnegative(),
 	screenshots: z.number().int().nonnegative(),
 	changes: z.number().int().nonnegative()
@@ -2080,6 +2128,25 @@ const repositoryAgentReviewsPut = {
 	status: [200],
 	errors: ["all_suites_confirmation_required", "session_changed"]
 };
+const repositoryAiSettingsGet = {
+	id: "repository.aiSettings.get",
+	method: "GET",
+	path: "/v1/settings/ai-analysis",
+	summary: "Read the repository’s AI analysis preview settings.",
+	access: "review",
+	permission: configureSuites,
+	response: AiSettingsSchema,
+	status: [200],
+	errors: []
+};
+const repositoryAiSettingsPut = {
+	...repositoryAiSettingsGet,
+	id: "repository.aiSettings.put",
+	method: "PUT",
+	summary: "Opt this repository and its selected suites into the AI analysis preview.",
+	body: AiSettingsUpdateSchema,
+	errors: ["stale_ai_settings"]
+};
 const repositoryCheckSettingsGet = {
 	id: "repository.checkSettings.get",
 	method: "GET",
@@ -2784,7 +2851,7 @@ const endpoints = {
 		access: "public",
 		response: LogoutResultSchema,
 		status: [200],
-		errors: ["cross_origin"]
+		errors: ["cross_origin", "session_changed"]
 	},
 	"me.get": {
 		id: "me.get",
@@ -2897,6 +2964,8 @@ const endpoints = {
 	"repos.suites.list": inRepository(suitesList, "repos.suites.list"),
 	"suites.agentReviews.put": repositoryAgentReviewsPut,
 	"repos.suites.agentReviews.put": inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"),
+	"repos.repository.aiSettings.get": inRepository(repositoryAiSettingsGet, "repos.repository.aiSettings.get"),
+	"repos.repository.aiSettings.put": inRepository(repositoryAiSettingsPut, "repos.repository.aiSettings.put"),
 	"repository.checkSettings.get": repositoryCheckSettingsGet,
 	"repos.repository.checkSettings.get": inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"),
 	"repository.checkSettings.put": repositoryCheckSettingsPut,
