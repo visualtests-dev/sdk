@@ -1613,6 +1613,14 @@ const PermissionSchema = z.enum([
 	"installations:link",
 	"github:replay"
 ]);
+// ../shared/src/api/endpoints.ts
+const SignInTestOrganizationsSchema = z.object({
+	attempt: z.string(),
+	organizations: z.array(z.object({
+		id: z.string(),
+		name: z.string()
+	}))
+});
 const buildId = {
 	schema: z.string().regex(/^b_[0-9a-f]{32}$/, "a build id: b_ and 32 hex digits"),
 	description: "The build's id, `b_` and 32 hex digits.",
@@ -2848,6 +2856,22 @@ const endpoints = {
 			"images_missing",
 			"pr_mismatch",
 			"ref_mismatch"
+		]
+	},
+	"auth.signInTestOrganizations": {
+		id: "auth.signInTestOrganizations",
+		method: "GET",
+		path: "/v1/auth/login-test/organization",
+		summary: "List organizations offered for the current test sign-in attempt.",
+		access: "public",
+		query: { attempt: queryString("The attempt named in the browser's organization picker URL.") },
+		response: SignInTestOrganizationsSchema,
+		status: [200],
+		errors: [
+			"login_expired",
+			"not_found",
+			"sign_in_unavailable",
+			"cross_origin"
 		]
 	},
 	"auth.logout": {
