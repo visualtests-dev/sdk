@@ -949,6 +949,8 @@ const ScreenshotViewSchema = DecisionViewSchema.extend({
 	error: z.string().optional()
 });
 const ImageRenewalRequestSchema = z.object({ names: z.array(ScreenshotNameSchema).min(1).max(32) });
+/** Match pending image hints only when the account lookup did not rotate the session. */
+const ImageLinksRequestSchema = ImageRenewalRequestSchema.extend({ preload: z.literal(true).optional() });
 const ReviewImagesSchema = ScreenshotViewSchema.pick({
 	name: true,
 	head: true,
@@ -1017,6 +1019,8 @@ const ReviewCatalogEntrySchema = ScreenshotViewSchema.pick({
 });
 /** Sparse decisions on a page of immutable renders. An absent name is undecided. */
 const ReviewDecisionPageSchema = ScreenshotPageSchema.pick({
+	/** The serving API supports authenticated download paths for catalog images. */
+	image_access: true,
 	build: true,
 	ready: true,
 	next_cursor: true,
@@ -2638,6 +2642,16 @@ const endpoints = {
 	"builds.tests": buildsTests,
 	"builds.screenshots": buildsScreenshots,
 	"builds.image": buildsImage,
+	"images.preload": {
+		...buildsImage,
+		id: "images.preload",
+		path: "/v1/preload/{org}/{repo}/builds/{id}/images/{sha256}",
+		summary: "Read a published PNG without refreshing or clearing the browser session.",
+		params: {
+			...repositoryParams,
+			...buildsImage.params
+		}
+	},
 	"builds.review": buildsReview,
 	"session.get": sessionGet,
 	"pulls.list": pullsList,
@@ -2694,7 +2708,7 @@ const endpoints = {
 			...repositoryParams,
 			id: buildId
 		},
-		body: ImageRenewalRequestSchema,
+		body: ImageLinksRequestSchema,
 		response: ImageLinksSchema,
 		status: [200],
 		errors: ["results_not_ready", "screenshot_not_found"]
