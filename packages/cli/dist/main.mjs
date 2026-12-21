@@ -659,7 +659,7 @@ const ResultEntrySchema = z.object({
 	region_detail: LocationSchema.optional(),
 	/** Absent for legacy results, null for unavailable geometry, zero for a known empty list. */
 	region_count: z.number().int().nonnegative().nullable().optional(),
-	/** The head's 400 px wide thumbnail. */
+	/** The stored preview of the head, with its actual encoded dimensions. */
 	thumb: LocationSchema.optional(),
 	/** Equal for identical changes on different screenshots (`fp1_…`); see diff-core's NOTES.md. */
 	fingerprint: z.string().optional(),
@@ -935,7 +935,13 @@ const ScreenshotViewSchema = DecisionViewSchema.extend({
 	/** URLs for the change mask and the head's thumbnail. */
 	mask_url: z.string().optional(),
 	region_count: ResultEntrySchema.shape.region_count,
+	/** A full-page preview. Older clients fall back to the head for cropped previews. */
 	thumb_url: z.string().optional(),
+	/** A top crop, with the number of rows covered in the original screenshot. */
+	thumb_crop: z.object({
+		url: z.string(),
+		source_height: z.number().int().positive()
+	}).optional(),
 	fingerprint: z.string().optional(),
 	changed_pixels: z.number().int().nonnegative().optional(),
 	changed_ratio: z.number().min(0).max(1).optional(),
@@ -950,7 +956,8 @@ const ReviewImagesSchema = ScreenshotViewSchema.pick({
 	mask_url: true,
 	region_count: true,
 	regions: true,
-	thumb_url: true
+	thumb_url: true,
+	thumb_crop: true
 });
 const ImageRenewalSchema = z.object({
 	entries: z.array(ReviewImagesSchema).min(1).max(32),
