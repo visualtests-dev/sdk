@@ -1,6 +1,6 @@
 {
 	"name": "@visualtests/cypress",
-	"version": "0.1.1-dev.g8ca33f3d37ab",
+	"version": "0.1.1-dev.g1546aa6b3cac",
 	"description": "Visualtests screenshot capture for Cypress.",
 	"license": "MIT",
 	"homepage": "https://github.com/visualtests-dev/sdk/tree/main/packages/cypress#readme",
