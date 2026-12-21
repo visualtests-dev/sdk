@@ -4385,7 +4385,8 @@ const GITHUB_WEBHOOKS = {
 			repository: {
 				...checkout,
 				name: "pay",
-				full_name: "octo-shop/pay"
+				full_name: "octo-shop/pay",
+				updated_at: "2027-01-19T12:00:00Z"
 			},
 			installation: { id: OCTO_SHOP.installation },
 			sender
