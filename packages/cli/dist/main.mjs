@@ -1628,6 +1628,7 @@ const SignInOrganizationsSchema = z.object({
 		name: z.string()
 	}))
 });
+const SignInOptionsSchema = z.object({ github_direct_fallback: z.boolean() });
 const buildId = {
 	schema: z.string().regex(/^b_[0-9a-f]{32}$/, "a build id: b_ and 32 hex digits"),
 	description: "The build's id, `b_` and 32 hex digits.",
@@ -2890,6 +2891,16 @@ const endpoints = {
 			"ref_mismatch"
 		]
 	},
+	"auth.signInOptions": {
+		id: "auth.signInOptions",
+		method: "GET",
+		path: "/v1/auth/login/options",
+		access: "public",
+		summary: "Check whether native GitHub sign-in is offered alongside the default sign-in methods.",
+		response: SignInOptionsSchema,
+		status: [200],
+		errors: []
+	},
 	"auth.signInOrganizations": signInOrganizations,
 	"auth.signInTestOrganizations": {
 		...signInOrganizations,
@@ -2989,6 +3000,7 @@ const endpoints = {
 			"installation_not_yours",
 			"installation_inactive",
 			"installation_linked",
+			"workos_signup_pending",
 			"github_unavailable",
 			"auth_unavailable",
 			"intake_paused",
