@@ -1618,7 +1618,7 @@ const PermissionSchema = z.enum([
 	"github:replay"
 ]);
 // ../shared/src/api/endpoints.ts
-const SignInTestOrganizationsSchema = z.object({
+const SignInOrganizationsSchema = z.object({
 	attempt: z.string(),
 	organizations: z.array(z.object({
 		id: z.string(),
@@ -2545,6 +2545,21 @@ const annotationUpdate = {
 		"annotation_conflict"
 	]
 };
+const signInOrganizations = {
+	id: "auth.signInOrganizations",
+	method: "GET",
+	path: "/v1/auth/login/organization",
+	summary: "List organizations offered for the current sign-in attempt.",
+	access: "public",
+	query: { attempt: queryString("The attempt named in the browser's organization picker URL.") },
+	response: SignInOrganizationsSchema,
+	status: [200],
+	errors: [
+		"login_expired",
+		"sign_in_unavailable",
+		"cross_origin"
+	]
+};
 const endpoints = {
 	"repos.builds.summary": {
 		id: "repos.builds.summary",
@@ -2872,15 +2887,12 @@ const endpoints = {
 			"ref_mismatch"
 		]
 	},
+	"auth.signInOrganizations": signInOrganizations,
 	"auth.signInTestOrganizations": {
+		...signInOrganizations,
 		id: "auth.signInTestOrganizations",
-		method: "GET",
 		path: "/v1/auth/login-test/organization",
-		summary: "List organizations offered for the current test sign-in attempt.",
-		access: "public",
-		query: { attempt: queryString("The attempt named in the browser's organization picker URL.") },
-		response: SignInTestOrganizationsSchema,
-		status: [200],
+		summary: "List organizations for a sign-in started on the former test page.",
 		errors: [
 			"login_expired",
 			"not_found",
