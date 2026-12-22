@@ -2966,7 +2966,8 @@ const endpoints = {
 			"github_identity_required",
 			"installation_not_found",
 			"installation_not_yours",
-			"github_unavailable"
+			"github_unavailable",
+			"session_changed"
 		]
 	},
 	"github.installations.link": {
