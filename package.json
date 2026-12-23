@@ -1,6 +1,6 @@
 {
 	"name": "@visualtests/playwright",
-	"version": "0.1.2-dev.g31b681ffae80",
+	"version": "0.1.2-dev.g8b62b9f087a6",
 	"description": "Deterministic screenshots for visualtests from Playwright tests.",
 	"license": "MIT",
 	"homepage": "https://github.com/visualtests-dev/sdk/tree/main/packages/playwright#readme",
