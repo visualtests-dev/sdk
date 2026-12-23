@@ -47,23 +47,26 @@ code is 0 when the build is done, 1 when it failed (or, with `--fail-on-changes`
 
 ## Review a pull request
 
-Use Node.js 22 or newer. Check that `npx --yes @visualtests/cli review --help` lists
-`review download`. If your npm version lacks review commands, use the CLI preview from the
-[SDK install guide](../../README.md#install). With an installed preview, replace
-`npx --yes @visualtests/cli` below with `npx visualtests`.
+Use Node.js 22 or newer and a trusted folder outside unreviewed pull request code.
+Set `VISUALTESTS_TOKEN` to a repository API token from your secret store. Keep it out of
+arguments, files and logs. The CLI talks directly to the API without MCP or GitHub Actions
+upload credentials.
 
-Run from a trusted directory outside unreviewed pull request code. Supply a repository API
-token through `VISUALTESTS_TOKEN` from your secret store. The CLI calls the visualtests API
-directly. Review requires no MCP configuration and does not use GitHub Actions upload
-credentials. Keep tokens out of arguments, files and logs.
+Review requires `@visualtests/cli` 0.2.0 or later. Use `@latest` on every command so an
+older local install cannot take over. Check that `npx @visualtests/cli@latest review --help`
+lists `review download`. If your registry lacks review support, replace `npx @visualtests/cli@latest`
+in every example with `npx "github:visualtests-dev/sdk#cli"` to run the
+[GitHub preview](https://github.com/visualtests-dev/sdk#install).
 
 ### Download a numbered review
 
+Replace the URL with your GitHub pull request URL and `42` with its number.
+Use a screenshot number from the download in place of `3`.
+
 ```sh
-npx --yes @visualtests/cli review download 42
-npx --yes @visualtests/cli review status --pr 42
-npx --yes @visualtests/cli review show 3 --pr 42
-npx --yes @visualtests/cli review show 3 --pr 42 --crop changed
+npx @visualtests/cli@latest review download https://github.com/acme/site/pull/42
+npx @visualtests/cli@latest review status --pr 42
+npx @visualtests/cli@latest review show 3 --pr 42
 ```
 
 Use a PR number or a GitHub pull request URL. The CLI follows pagination across suites and
@@ -72,7 +75,7 @@ decided screenshots, so a number keeps its meaning as decisions change. Add `--d
 check the scope and destination without writing files. Add `--json` for machine-readable output.
 
 The default folder is `.visualtests/reviews/42/` under the Git root or the current directory
-outside Git. Run the examples from the repository. Replace `42` with your PR number.
+outside Git. Run the examples from the same trusted folder.
 You can omit `--pr 42` inside the downloaded folder or when there is only one download.
 For a custom folder, add `--dir <folder>` to `download` and use that same `--dir <folder>`
 in place of `--pr 42` on subsequent commands.
@@ -81,7 +84,7 @@ Keep the folder private. The CLI creates a local `.gitignore` and saves no crede
 Get the full PR head SHA and expected suites from GitHub and CI when available.
 
 ```sh
-npx --yes @visualtests/cli review download 42 --commit "$HEAD_SHA" --expect-suite pages --expect-suite components
+npx @visualtests/cli@latest review download 42 --commit "$HEAD_SHA" --expect-suite pages --expect-suite components
 ```
 
 The CLI checks the latest uploaded builds. It cannot detect a new GitHub commit before a
@@ -103,9 +106,9 @@ in a read-only folder. Neither command overwrites a different file.
 you inspected. The token needs review access and the repository must allow agent reviews.
 
 ```sh
-npx --yes @visualtests/cli review approve 1 3 4 --pr 42 --note "Expected spacing and colour changes"
-npx --yes @visualtests/cli review reject 2 5 --pr 42 --reason "The price is clipped on mobile"
-npx --yes @visualtests/cli review status --pr 42
+npx @visualtests/cli@latest review approve 1 3 4 --pr 42 --note "Expected spacing and colour changes"
+npx @visualtests/cli@latest review reject 2 5 --pr 42 --reason "The price is clipped on mobile"
+npx @visualtests/cli@latest review status --pr 42
 ```
 
 Choose 1–50 distinct numbers. An approval note is optional. A rejection needs a reason.
@@ -164,9 +167,9 @@ folders for concurrent reviews. Do not repeat a target flag such as `--pr` or `-
 For automation that manages its own build IDs and image hashes, use these lower-level commands.
 
 ```sh
-npx --yes @visualtests/cli review pr 42 --commit "$HEAD_SHA" --expect-suite pages --expect-suite components
-npx --yes @visualtests/cli review changes "$BUILD_ID" --needs-review --limit 25
-npx --yes @visualtests/cli review view "$BUILD_ID" --name 'Button/primary' --out comparison.png
+npx @visualtests/cli@latest review pr 42 --commit "$HEAD_SHA" --expect-suite pages --expect-suite components
+npx @visualtests/cli@latest review changes "$BUILD_ID" --needs-review --limit 25
+npx @visualtests/cli@latest review view "$BUILD_ID" --name 'Button/primary' --out comparison.png
 ```
 
 1. Get the full PR head SHA from GitHub and the expected suites from CI. Verify `repository`
@@ -215,9 +218,9 @@ hash of a removal. A note of 1–500 characters applies to the whole batch and s
 reason for each rejection. It can appear on the PR. Use separate batches for different reasons.
 
 ```sh
-npx --yes @visualtests/cli review submit batch.json --dry-run
+npx @visualtests/cli@latest review submit batch.json --dry-run
 # Only after authorization for this exact batch
-npx --yes @visualtests/cli review submit batch.json --confirm
+npx @visualtests/cli@latest review submit batch.json --confirm
 ```
 
 `--dry-run` checks the file offline. It cannot verify permissions, image hashes or the current

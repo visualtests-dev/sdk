@@ -3,6 +3,18 @@
 Each release of the SDK's packages on npm, newest first. Builds between releases carry a
 prerelease version (`0.1.1-dev.g<commit>`) and install only from this repository's branches.
 
+## @visualtests/cli 0.2.0 (2026-12-23)
+
+- Review pull requests from a terminal or coding agent with a repository token. Use
+  `review download` to save numbered comparisons, `review show` to inspect a screenshot
+  or crop, and `review status` to check decisions on the downloaded builds.
+- `review approve` and `review reject` publish immediately for one or more screenshot
+  numbers. Saves are separate per build. After an interruption, check the confirmed
+  numbers and run `review status` before retrying. See the [review guide](packages/cli#review-a-pull-request).
+- `diagnose` identifies Storybook captures and can prepare a local rerun when the
+  sidecar includes the replay settings.
+- Upload summaries omit the region count when change outlines are unavailable.
+
 ## @visualtests/cypress 0.1.0 (2026-12-15)
 
 - First Cypress SDK release. Capture a page or element by name with `cy.visualScreenshot()`.
