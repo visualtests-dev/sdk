@@ -98,7 +98,8 @@ Run your tests with `cypress run` or the
 [official Cypress Action](https://docs.cypress.io/app/continuous-integration/github-actions).
 After a successful run, use the standard Visualtests upload Action with the `visualtests-captures`
 directory and `require-sidecars: true`. The [Cypress workflow example](https://github.com/visualtests-dev/sdk/tree/main/examples/cypress#run-on-github-actions)
-passes the captures as an artifact so only the upload job needs `id-token: write`.
+captures and uploads in the same job, using `id-token: write` for GitHub OIDC.
+The permission applies to the whole job. Run it on trusted events with dependencies you trust.
 
 ## Troubleshoot
 
