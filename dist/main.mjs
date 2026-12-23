@@ -477,6 +477,18 @@ const GitHubContextSchema = z.object({
 	*/
 	title_at: z.number().int().nonnegative().optional()
 });
+const ForkPreviewSettingsSchema = z.object({ allow_fork_previews: z.boolean() });
+z.strictObject({
+	repository: z.string().max(200).regex(/^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_.-]+$/),
+	run: z.number().int().positive(),
+	attempt: z.number().int().positive(),
+	pr: z.number().int().positive(),
+	suite: SuiteSchema,
+	head: CommitShaSchema,
+	artifact: z.number().int().positive(),
+	proof: Sha256Schema
+});
+z.object({ token: z.string().regex(new RegExp(`^vtfork_[A-Za-z0-9._-]+$`)) });
 z.object({
 	suite: SuiteSchema,
 	mode: z.enum(["full", "subset"]).optional(),
@@ -813,6 +825,8 @@ const BuildSchema = z.object({
 	status: z.enum(BUILD_STATUSES),
 	/** Present only for an explicitly selected upload. */
 	mode: z.literal("subset").optional(),
+	/** Uploaded by untrusted fork CI. Scoped to its own pull request preview. */
+	fork_preview: z.literal(true).optional(),
 	/** Full reference size for a completed subset, when it had a reference. */
 	reference_screenshots: z.number().int().nonnegative().optional(),
 	/** Why a build failed, when it did. */
@@ -1733,7 +1747,11 @@ const buildsGet = {
 	params: { id: buildId },
 	response: BuildSchema,
 	status: [200],
-	errors: ["pr_mismatch", "ref_mismatch"]
+	errors: [
+		"pr_mismatch",
+		"ref_mismatch",
+		"build_not_found"
+	]
 };
 const buildsResults = {
 	id: "builds.results",
@@ -2075,6 +2093,23 @@ const repositoryCheckSettingsPut = {
 	body: RepositoryCheckSettingsUpdateSchema.extend(settingsSession),
 	errors: ["session_changed"]
 };
+const forkPreviewSettingsGet = {
+	...repositoryCheckSettingsGet,
+	id: "repository.forkPreviews.get",
+	path: "/v1/settings/fork-previews",
+	summary: "Whether this repository accepts preview uploads from fork pull requests.",
+	response: ForkPreviewSettingsSchema
+};
+const forkPreviewSettingsPut = {
+	...forkPreviewSettingsGet,
+	id: "repository.forkPreviews.put",
+	method: "PUT",
+	summary: "Allow or stop preview uploads from fork pull requests. Requires a browser owner or admin.",
+	access: "review",
+	permission: configureSuites,
+	body: ForkPreviewSettingsSchema.extend(settingsSession).strict(),
+	errors: ["session_changed", "not_found"]
+};
 const suitesSettingsGet = {
 	id: "suites.settings.get",
 	method: "GET",
@@ -2190,8 +2225,8 @@ const signInOrganizations = {
 ({ ...repositoryParams }), z.enum(["review", "comparison"]).default("review"), `${annotations.path}`, annotations.access, annotations.params, annotations.status, [...annotations.errors], { ...annotations }, { ...annotationUpdate }, { ...annotationUpdate }, [...annotationUpdate.errors], { ...buildsImage }, {
 	...repositoryParams,
 	...buildsImage.params
-}, { ...buildsReview }, inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsImage, "repos.builds.image"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), { ...inRepository(buildsReview, "repos.builds.session-review") }, [...buildsReview.errors], { ...repositoryParams }, z.object({ queued: z.boolean() }), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, z.string().optional().transform((raw) => raw === "true"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), { ...signInOrganizations }, LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(repositoryAiSettingsGet, "repos.repository.aiSettings.get"), inRepository(repositoryAiSettingsPut, "repos.repository.aiSettings.put"), inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"), inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
-repositoryAgentReviewsPut.body, repositoryCheckSettingsPut.body, suitesSettingsPut.body;
+}, { ...buildsReview }, inRepository(buildsList, "repos.builds.list"), inRepository(buildsGet, "repos.builds.get"), inRepository(buildsResults, "repos.builds.results"), inRepository(buildsTests, "repos.builds.tests"), inRepository(buildsScreenshots, "repos.builds.screenshots"), inRepository(buildsImage, "repos.builds.image"), { ...inRepository(buildsScreenshots, "repos.builds.review-catalog") }, { ...inRepository(buildsScreenshots, "repos.builds.review-decisions") }, { ...repositoryParams }, { ...repositoryParams }, inRepository(buildsReview, "repos.builds.review"), { ...inRepository(buildsReview, "repos.builds.session-review") }, [...buildsReview.errors], { ...repositoryParams }, z.object({ queued: z.boolean() }), inRepository(buildsRender, "repos.builds.render"), { ...repositoryParams }, buildsRender.query.name, z.string().optional().transform((raw) => raw === "true"), inRepository(sessionGet, "repos.session.get"), inRepository(pullsList, "repos.pulls.list"), inRepository(pullsSearch, "repos.pulls.search"), inRepository(pullsGet, "repos.pulls.get"), inRepository(baselinesList, "repos.baselines.list"), LIMITS.maxRegistrationBytes, z.string(), { ...signInOrganizations }, LIMITS.maxStripeWebhookBytes, LIMITS.maxGithubWebhookBytes, inRepository(suitesList, "repos.suites.list"), inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"), inRepository(repositoryAiSettingsGet, "repos.repository.aiSettings.get"), inRepository(repositoryAiSettingsPut, "repos.repository.aiSettings.put"), inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"), inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"), inRepository(forkPreviewSettingsGet, "repos.repository.forkPreviews.get"), inRepository(forkPreviewSettingsPut, "repos.repository.forkPreviews.put"), inRepository(suitesSettingsGet, "repos.suites.settings.get"), inRepository(suitesSettingsPut, "repos.suites.settings.put"), z.object({ days: z.number().int().nonnegative() });
+forkPreviewSettingsPut.body, repositoryAgentReviewsPut.body, repositoryCheckSettingsPut.body, suitesSettingsPut.body;
 // ../shared/src/capture-report.ts
 /** The same observations and replay identity in the local report and the repository's MCP response. */
 function captureDiagnostics(evidence, rerun) {
