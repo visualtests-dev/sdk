@@ -246,8 +246,28 @@ const LIMITS = {
 const TRAFFIC_LIMITS = {
 	api: 600,
 	mcp: 120,
+	forkPreview: 20,
 	period: 60
 };
+// ../shared/src/bytes.ts
+/** SHA-256 of some bytes, as lowercase hex. */
+async function sha256Hex(bytes) {
+	return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
+}
+function toHex(bytes) {
+	let out = "";
+	for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
+	return out;
+}
+function concat(parts) {
+	const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+	let offset = 0;
+	for (const part of parts) {
+		out.set(part, offset);
+		offset += part.length;
+	}
+	return out;
+}
 // ../shared/src/diagnostics.ts
 /** Bounded observations made by the capture SDK. Application-specific readiness is known by the test. */
 const CAPTURE_WAITS = [
@@ -489,6 +509,18 @@ const GitHubContextSchema = z.object({
 	*/
 	title_at: z.number().int().nonnegative().optional()
 });
+const ForkPreviewSettingsSchema = z.object({ allow_fork_previews: z.boolean() });
+const ForkPreviewRequestSchema = z.strictObject({
+	repository: z.string().max(200).regex(/^[a-zA-Z0-9_-]+\/[a-zA-Z0-9_.-]+$/),
+	run: z.number().int().positive(),
+	attempt: z.number().int().positive(),
+	pr: z.number().int().positive(),
+	suite: SuiteSchema,
+	head: CommitShaSchema,
+	artifact: z.number().int().positive(),
+	proof: Sha256Schema
+});
+const ForkPreviewReceiptSchema = z.object({ token: z.string().regex(new RegExp(`^vtfork_[A-Za-z0-9._-]+$`)) });
 const CreateBuildSchema = z.object({
 	suite: SuiteSchema,
 	mode: z.enum(["full", "subset"]).optional(),
@@ -862,6 +894,8 @@ const BuildSchema = z.object({
 	status: z.enum(BUILD_STATUSES),
 	/** Present only for an explicitly selected upload. */
 	mode: z.literal("subset").optional(),
+	/** Uploaded by untrusted fork CI. Scoped to its own pull request preview. */
+	fork_preview: z.literal(true).optional(),
 	/** Full reference size for a completed subset, when it had a reference. */
 	reference_screenshots: z.number().int().nonnegative().optional(),
 	/** Why a build failed, when it did. */
@@ -1877,7 +1911,11 @@ const buildsGet = {
 	params: { id: buildId$1 },
 	response: BuildSchema,
 	status: [200],
-	errors: ["pr_mismatch", "ref_mismatch"]
+	errors: [
+		"pr_mismatch",
+		"ref_mismatch",
+		"build_not_found"
+	]
 };
 const buildsResults = {
 	id: "builds.results",
@@ -2218,6 +2256,23 @@ const repositoryCheckSettingsPut = {
 	permission: configureSuites,
 	body: RepositoryCheckSettingsUpdateSchema.extend(settingsSession),
 	errors: ["session_changed"]
+};
+const forkPreviewSettingsGet = {
+	...repositoryCheckSettingsGet,
+	id: "repository.forkPreviews.get",
+	path: "/v1/settings/fork-previews",
+	summary: "Whether this repository accepts preview uploads from fork pull requests.",
+	response: ForkPreviewSettingsSchema
+};
+const forkPreviewSettingsPut = {
+	...forkPreviewSettingsGet,
+	id: "repository.forkPreviews.put",
+	method: "PUT",
+	summary: "Allow or stop preview uploads from fork pull requests. Requires a browser owner or admin.",
+	access: "review",
+	permission: configureSuites,
+	body: ForkPreviewSettingsSchema.extend(settingsSession).strict(),
+	errors: ["session_changed", "not_found"]
 };
 const suitesSettingsGet = {
 	id: "suites.settings.get",
@@ -2680,7 +2735,26 @@ const endpoints = {
 			"organization_suspended",
 			"intake_paused",
 			"too_many_pending_builds",
-			"registration_unavailable"
+			"registration_unavailable",
+			"invalid"
+		]
+	},
+	"builds.forkPreview.authorize": {
+		id: "builds.forkPreview.authorize",
+		method: "POST",
+		path: "/v1/builds/fork-previews",
+		summary: "Request a short-lived credential for a fork PR preview in an active GitHub Actions run.",
+		access: "public",
+		body: ForkPreviewRequestSchema,
+		jsonBodyLimit: 2048,
+		response: ForkPreviewReceiptSchema,
+		status: [200],
+		errors: [
+			"fork_previews_off",
+			"fork_proof_pending",
+			"forbidden",
+			"github_unavailable",
+			"request_rate_limited"
 		]
 	},
 	"builds.list": buildsList,
@@ -2869,6 +2943,7 @@ const endpoints = {
 			"shard_finalized",
 			"shard_inherited",
 			"too_many_screenshots",
+			"nonce_conflict",
 			"manifest_budget_exceeded",
 			"credits_exhausted",
 			"registration_unavailable",
@@ -2923,6 +2998,7 @@ const endpoints = {
 			"shard_finalized",
 			"shard_not_registered",
 			"images_missing",
+			"nonce_conflict",
 			"pr_mismatch",
 			"ref_mismatch"
 		]
@@ -3079,6 +3155,10 @@ const endpoints = {
 	"repos.repository.checkSettings.get": inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"),
 	"repository.checkSettings.put": repositoryCheckSettingsPut,
 	"repos.repository.checkSettings.put": inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"),
+	"repository.forkPreviews.get": forkPreviewSettingsGet,
+	"repos.repository.forkPreviews.get": inRepository(forkPreviewSettingsGet, "repos.repository.forkPreviews.get"),
+	"repository.forkPreviews.put": forkPreviewSettingsPut,
+	"repos.repository.forkPreviews.put": inRepository(forkPreviewSettingsPut, "repos.repository.forkPreviews.put"),
 	"suites.settings.get": suitesSettingsGet,
 	"repos.suites.settings.get": inRepository(suitesSettingsGet, "repos.suites.settings.get"),
 	"suites.settings.put": suitesSettingsPut,
@@ -3171,7 +3251,7 @@ const endpoints = {
 		dev: true
 	}
 };
-repositoryAgentReviewsPut.body, repositoryCheckSettingsPut.body, suitesSettingsPut.body;
+forkPreviewSettingsPut.body, repositoryAgentReviewsPut.body, repositoryCheckSettingsPut.body, suitesSettingsPut.body;
 // ../shared/src/api/request.ts
 function buildEndpointRequest(endpoint, input) {
 	const { params, query, body, headers } = input ?? {};
@@ -3243,25 +3323,6 @@ function describeThrottle(headers, now = Date.now) {
 		rayId,
 		retryAfterSeconds
 	};
-}
-// ../shared/src/bytes.ts
-/** SHA-256 of some bytes, as lowercase hex. */
-async function sha256Hex(bytes) {
-	return toHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)));
-}
-function toHex(bytes) {
-	let out = "";
-	for (const byte of bytes) out += byte.toString(16).padStart(2, "0");
-	return out;
-}
-function concat(parts) {
-	const out = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
-	let offset = 0;
-	for (const part of parts) {
-		out.set(part, offset);
-		offset += part.length;
-	}
-	return out;
 }
 // ../shared/src/capture-report.ts
 /** The CLI and review UI use the same labels for recorded observations and caller declarations. */
@@ -5392,8 +5453,8 @@ function pullTitle(event) {
 	};
 }
 /**
-* Whether this run is for a pull request from a fork, from the event payload: GitHub gives such a
-* run no OIDC token (and no secrets), so it can't upload. False whenever the payload can't tell.
+* Whether the event payload identifies a pull request from another repository.
+* False whenever the payload can't tell.
 */
 async function fromFork(env, readText) {
 	if (!env.GITHUB_EVENT_NAME?.startsWith("pull_request") || !env.GITHUB_EVENT_PATH) return false;
@@ -5530,6 +5591,7 @@ function buildInfo(b) {
 		reference_build_id: b.reference_build_id,
 		reference_reason: b.reference_reason,
 		mode: b.mode,
+		fork_preview: b.fork_preview,
 		counts: b.counts,
 		review: b.review,
 		review_revision: b.review_revision ?? 0
@@ -5564,6 +5626,7 @@ async function readPull(client, target, expected, required) {
 function screenshotPage(id, response) {
 	const page = ScreenshotPageSchema.parse(response);
 	if (page.build.id !== id) throw new Error("The service returned a different build.");
+	if (page.build.fork_preview) delete page.decision_snapshot;
 	return page;
 }
 async function getShot(client, id, name) {
@@ -6697,10 +6760,14 @@ async function uploadShard(options) {
 	});
 	const mode = options.build.mode ?? "full";
 	if ((created.mode ?? "full") !== mode) throw new Error(`The service did not confirm the requested ${mode} upload mode`);
+	if (options.forkPreview && !created.fork_preview) throw new Error("The service did not confirm the requested fork preview.");
 	options.onBuild?.(created);
-	const reference = created.reference_reason ? referenceExplanation(created.suite, created.reference_reason) : `reference ${created.reference_build_id ?? "none"}`;
-	log(`${created.mode === "subset" ? "Subset build" : "Build"} #${created.number} (${created.id}), ${reference}`);
-	if (mode === "full" && created.reference_build_id === null) log("Screenshot removals could not be checked.");
+	if (created.fork_preview) log(`Fork preview #${created.number} (${created.id})`);
+	else {
+		const reference = created.reference_reason ? referenceExplanation(created.suite, created.reference_reason) : `reference ${created.reference_build_id ?? "none"}`;
+		log(`${created.mode === "subset" ? "Subset build" : "Build"} #${created.number} (${created.id}), ${reference}`);
+		if (mode === "full" && created.reference_build_id === null) log("Screenshot removals could not be checked.");
+	}
 	const { missing } = await client.register(created.id, shard, entries);
 	try {
 		await uploadMissing(client, created.id, screenshots, missing, log);
@@ -7036,12 +7103,12 @@ async function uploadCommand(dir, values, deps) {
 	} catch (error) {
 		return failed(`error: ${error.message}`);
 	}
-	const bearer = values.token || deps.env.VISUALTESTS_TOKEN;
-	const token = bearer || githubOidcToken(deps.env, deps.fetch, Date.now, { sleep: deps.sleep });
+	const bearer = deps.forkPreviewToken ? void 0 : values.token || deps.env.VISUALTESTS_TOKEN;
+	const token = bearer || deps.forkPreviewToken || githubOidcToken(deps.env, deps.fetch, Date.now, { sleep: deps.sleep });
 	if (!token && !values["dry-run"]) return failed(await noTokenAdvice(deps));
 	let access;
 	try {
-		if (!values["dry-run"]) access = accessFromEnv(deps.env);
+		if (!values["dry-run"] && !deps.forkPreviewToken) access = accessFromEnv(deps.env);
 	} catch (error) {
 		return failed(`error: ${error.message}`);
 	}
@@ -7099,6 +7166,7 @@ async function uploadCommand(dir, values, deps) {
 		try {
 			build = await uploadShard({
 				client,
+				forkPreview: Boolean(deps.forkPreviewToken),
 				screenshots,
 				shard: flags.shard,
 				wait: !values["no-wait"],
@@ -7154,7 +7222,7 @@ async function uploadCommand(dir, values, deps) {
 * token (or secrets) from GitHub, so `id-token: write` would not help there.
 */
 async function noTokenAdvice(deps) {
-	if (await fromFork(deps.env, deps.readText)) return "no token: this pull request comes from a fork, and GitHub gives a fork's pull request runs no OIDC token or secrets, so they can't upload to visualtests; it's built once the change is on a branch of this repository";
+	if (await fromFork(deps.env, deps.readText)) return "no token: for a fork pull request, enable fork PR uploads in the upstream repository’s Visualtests settings and use visualtests-dev/action/fork-preview";
 	return "no token: in GitHub Actions, give the job `permissions: id-token: write`; elsewhere, set --token or VISUALTESTS_TOKEN";
 }
 /** `upload`'s numbers and nonce, checked before anything is sent; a string says what's wrong. */
