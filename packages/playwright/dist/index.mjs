@@ -1594,6 +1594,8 @@ z.object({
 		github_user_id: z.string().nullable(),
 		workos_user_id: z.string().nullable()
 	}),
+	/** An omitted organization may be temporarily unverifiable. */
+	organizations_complete: z.literal(false).optional(),
 	organizations: z.array(z.object({
 		id: z.string(),
 		slug: z.string(),
@@ -1603,6 +1605,8 @@ z.object({
 		workos_org_id: z.string().nullable(),
 		role: RoleSchema,
 		permissions: PermissionSchema.array().optional(),
+		/** Missing repositories may still be accessible by their exact path. */
+		repositories_complete: z.literal(false).optional(),
 		repositories: z.array(z.object({
 			id: z.string(),
 			slug: z.string(),
