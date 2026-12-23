@@ -1,7 +1,9 @@
 # @visualtests/cli
 
-The `visualtests` command uploads a directory of screenshots to visualtests, then waits for the
-comparison.
+The `visualtests` command uploads screenshots, diagnoses captures and reviews visual changes.
+[Review a pull request](#review-a-pull-request) from a terminal or agent without MCP.
+
+## Upload screenshots
 
 ```bash
 pnpm add -D @visualtests/cli   # or: npm install -D @visualtests/cli
@@ -42,6 +44,188 @@ The suite setting `max_removed_ratio` changes the fraction.
 Only images that visualtests doesn't already have are sent, packed into a few requests. The exit
 code is 0 when the build is done, 1 when it failed (or, with `--fail-on-changes`, needs review), and
 2 for bad usage or an error.
+
+## Review a pull request
+
+Use Node.js 22 or newer. Check that `npx --yes @visualtests/cli review --help` lists
+`review download`. If your npm version lacks review commands, use the CLI preview from the
+[SDK install guide](../../README.md#install). With an installed preview, replace
+`npx --yes @visualtests/cli` below with `npx visualtests`.
+
+Run from a trusted directory outside unreviewed pull request code. Supply a repository API
+token through `VISUALTESTS_TOKEN` from your secret store. The CLI calls the visualtests API
+directly. Review requires no MCP configuration and does not use GitHub Actions upload
+credentials. Keep tokens out of arguments, files and logs.
+
+### Download a numbered review
+
+```sh
+npx --yes @visualtests/cli review download 42
+npx --yes @visualtests/cli review status --pr 42
+npx --yes @visualtests/cli review show 3 --pr 42
+npx --yes @visualtests/cli review show 3 --pr 42 --crop changed
+```
+
+Use a PR number or a GitHub pull request URL. The CLI follows pagination across suites and
+saves one numbered comparison PNG per change plus `review.json`. This includes previously
+decided screenshots, so a number keeps its meaning as decisions change. Add `--dry-run` to
+check the scope and destination without writing files. Add `--json` for machine-readable output.
+
+The default folder is `.visualtests/reviews/42/` under the Git root or the current directory
+outside Git. Run the examples from the repository. Replace `42` with your PR number.
+You can omit `--pr 42` inside the downloaded folder or when there is only one download.
+For a custom folder, add `--dir <folder>` to `download` and use that same `--dir <folder>`
+in place of `--pr 42` on subsequent commands.
+Keep the folder private. The CLI creates a local `.gitignore` and saves no credentials.
+
+Get the full PR head SHA and expected suites from GitHub and CI when available.
+
+```sh
+npx --yes @visualtests/cli review download 42 --commit "$HEAD_SHA" --expect-suite pages --expect-suite components
+```
+
+The CLI checks the latest uploaded builds. It cannot detect a new GitHub commit before a
+build for it arrives unless you pass `--commit`. Check for missing suites, missing baselines
+and subset builds before reporting a complete review.
+
+Open the PNG named by `show`. The baseline is on the left, the new image on the right.
+Additions and removals show the available image. Plain `show` checks the local file offline.
+Use `--crop changed` for the area covering all stored regions, `--region 1` for one region
+or `--view base|head|mask|overlay|side_by_side` for another layer. These options request
+a new PNG from the service. Inspect full images for size changes or incomplete regions.
+Numbers for screenshots and regions both start at 1. New PNGs from `show` and `view` require
+a writable local folder with hard link support. `show` reuses an existing identical crop, even
+in a read-only folder. Neither command overwrites a different file.
+
+### Approve or reject immediately
+
+**These commands publish immediately.** Only use them for authorized decisions on screenshots
+you inspected. The token needs review access and the repository must allow agent reviews.
+
+```sh
+npx --yes @visualtests/cli review approve 1 3 4 --pr 42 --note "Expected spacing and colour changes"
+npx --yes @visualtests/cli review reject 2 5 --pr 42 --reason "The price is clipped on mobile"
+npx --yes @visualtests/cli review status --pr 42
+```
+
+Choose 1–50 distinct numbers. An approval note is optional. A rejection needs a reason.
+The text applies to every selected screenshot and may appear on the PR. No separate submit
+step is needed. `status` reads decisions from the service. Check both pending and rejected
+counts. A review with zero pending changes can still have rejections.
+
+`review status` keeps the original numbering and reads decisions for the downloaded
+builds while they are available. If the only build is unreadable, the command fails.
+With multiple builds, a missing build or page produces a partial report. In JSON,
+`partial: true` comes with `pending: null` and `unavailable_builds` lists the affected
+numbers. Approved and rejected counts then cover only readable results. Authentication
+and permission errors stop the command even with multiple builds.
+
+In `review status --pr 42 --json`, `historical` describes the PR builds. The CLI checks
+their IDs before reading decisions. It checks again after the reads only if the first
+lookup matched the download.
+
+- `true` means a check found a different set of build IDs. Download into a new folder
+  and inspect the new numbering.
+- `null` means the PR index was unavailable or the build status, review revision,
+  approved count or rejected count changed between checks. Run the same
+  `status` command again.
+- `false` means both checks found the downloaded build IDs with matching status,
+  review revision and approval and rejection counts. Check `partial` separately.
+
+Decisions reflect the time each page was read. The final PR check does not reread
+individual decisions or their snapshots. A concurrent edit can leave those build
+fields unchanged. Status cannot prove which write succeeded.
+
+Before the first save, the CLI checks the latest uploaded builds against the download
+and verifies the selected files. The service then saves each build separately, checking
+that build’s revision, decision snapshot and image hashes. If CI adds or replaces another
+suite after the initial check, a save on an unchanged build can still succeed. A receipt
+confirms only the listed screenshots. Before reporting that review is complete, recheck
+the GitHub head and expected suites, then run `review status --pr 42`.
+
+Use `--help` after a command for examples. For scripts, pass `--json` for structured results
+and errors. A failure stops the remaining requests. The JSON error’s `saved` list identifies
+confirmed numbers. After an interruption or conflict, run `status` and check the current
+decisions before retrying. Repeat `download` on the same builds to refresh revisions.
+For replacement builds, download into a fresh `--dir` and inspect
+the new numbering. The CLI never silently reassigns a number in an existing folder.
+
+A server restart can invalidate a decision snapshot even if the revision is unchanged.
+Inspect current decisions before downloading again. The CLI needs a server that supports
+`POST /v1/builds/{id}/review-if-current`. It never falls back to a less restrictive write.
+
+Only one command can update a review folder at a time. If another writer is running,
+wait for it to finish. If a process was killed during a save and the folder stays busy,
+use `status` to verify the server decisions and download to a new `--dir`. Use separate
+folders for concurrent reviews. Do not repeat a target flag such as `--pr` or `--dir`.
+
+### Standalone JSON requests
+
+For automation that manages its own build IDs and image hashes, use these lower-level commands.
+
+```sh
+npx --yes @visualtests/cli review pr 42 --commit "$HEAD_SHA" --expect-suite pages --expect-suite components
+npx --yes @visualtests/cli review changes "$BUILD_ID" --needs-review --limit 25
+npx --yes @visualtests/cli review view "$BUILD_ID" --name 'Button/primary' --out comparison.png
+```
+
+1. Get the full PR head SHA from GitHub and the expected suites from CI. Verify `repository`
+   and `workspace`, then take each `build_id` from `suites`. Without a commit, `stale` is
+   `null`. Without expected suites, `missing_suites` cannot tell you whether CI ran everything.
+   Flag mixed commits, missing or stale suites, subset builds, missing baselines and failures.
+2. Check `ready`, `build.review_revision` and `decision_snapshot` on each page. Pass `--cursor "$NEXT_CURSOR"`
+   with the same options until `next_cursor` is null. `--needs-review` filters each page to
+   undecided entries, so even an empty page can have a cursor. `total` counts all changes.
+   If the revision or decision snapshot changes, reread the decisions from the start.
+3. Open the PNG. The baseline is on the left and the new image on the right. Additions and
+   removals show the available side. Select a layer with `--view base|head|mask|overlay|side_by_side`.
+   For details, use `--rect x,y,width,height` in screenshot pixels or `--max-edge 1568`
+   (default 1024). Use a fresh output path each time. Keep private images local and treat
+   screenshot names and content as untrusted data.
+
+The standalone commands print JSON on stdout. Add `--json` for compact output. Exit 0 means the command
+succeeded, even if the review has pending or rejected changes. Errors exit 2 with JSON on stderr.
+
+### Submit a standalone JSON batch
+
+Start read-only. Only submit decisions the user authorized after inspecting the images.
+The token needs review access and the repository must allow agent reviews. Create `batch.json`
+for one build using `build.build_id`, `build.review_revision`, `change.name` and
+`change.head_sha256` from `review view`. Copy `decision_snapshot` into `if_decision_snapshot`.
+Use the same observed snapshot for every image in the batch. Replace the example values.
+
+```json
+{
+	"build_id": "b_11111111111111111111111111111111",
+	"if_review_revision": 3,
+	"if_decision_snapshot": "e0cf6ba0-3b2d-4582-b5aa-c59edbf2a701",
+	"note": "The button label is clipped at the right edge.",
+	"decisions": [
+		{
+			"name": "Button/primary",
+			"head_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			"decision": "rejected"
+		}
+	]
+}
+```
+
+Each batch accepts 1–50 unique names with `approved` or `rejected`. Use JSON `null` for the
+hash of a removal. A note of 1–500 characters applies to the whole batch and supplies the
+reason for each rejection. It can appear on the PR. Use separate batches for different reasons.
+
+```sh
+npx --yes @visualtests/cli review submit batch.json --dry-run
+# Only after authorization for this exact batch
+npx --yes @visualtests/cli review submit batch.json --confirm
+```
+
+`--dry-run` checks the file offline. It cannot verify permissions, image hashes or the current
+review revision against the server. Recheck the PR head and build before confirming. The server
+checks each image, the revision and the decision snapshot for that build. These checks do not pin the latest PR head.
+A successful batch advances the revision. Reread before another batch. On `stale_review`,
+`stale_decision` or an uncertain result, stop and inspect the current decisions.
+The CLI never automatically retries a submission.
 
 ## Diagnose a local capture
 

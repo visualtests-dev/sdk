@@ -1,7 +1,7 @@
 {
 	"name": "@visualtests/cli",
-	"version": "0.1.2-dev.g25d30fba5a24",
-	"description": "Upload screenshots to visualtests from CI: the `visualtests` command.",
+	"version": "0.1.2-dev.gcf2686781c19",
+	"description": "Upload screenshots and review visual changes from the command line.",
 	"license": "MIT",
 	"homepage": "https://github.com/visualtests-dev/sdk/tree/main/packages/cli#readme",
 	"repository": {

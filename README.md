@@ -9,7 +9,7 @@ the differences on the pull request.
 | [`@visualtests/playwright`](packages/playwright) | Screenshots from Playwright tests                         |
 | [`@visualtests/cypress`](packages/cypress)       | Screenshots from Cypress tests                            |
 | [`@visualtests/capture`](packages/capture)       | The `visualtests-capture` command for Ladle and Storybook |
-| [`@visualtests/cli`](packages/cli)               | The `visualtests` command: uploads screenshots from CI    |
+| [`@visualtests/cli`](packages/cli)               | Upload screenshots and review pull requests from the CLI  |
 
 Capture writes screenshots locally. Uploading the capture output is a separate step, and Playwright's
 sharding and retries work as usual. Playwright clears output for the projects it
