@@ -3479,7 +3479,7 @@ const ScreenshotSidecarSchema = SidecarEntrySchema.extend({
 });
 // package.json
 var name$1 = "@visualtests/client";
-var version$1 = "0.1.1";
+var version$1 = "0.2.0";
 // src/deadline.ts
 /** Bound the caller even when a custom fetch, credential source or sleep ignores cancellation.
 * Check the clock as well as the timer: a buffered response can resume before the timer runs. */
