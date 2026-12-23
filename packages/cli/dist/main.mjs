@@ -3163,7 +3163,11 @@ const endpoints = {
 		access: "public",
 		response: DevResetResultSchema,
 		status: [200],
-		errors: [],
+		errors: [
+			"intake_paused",
+			"management_unavailable",
+			"wrong_object"
+		],
 		dev: true
 	}
 };
