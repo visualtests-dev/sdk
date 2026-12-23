@@ -124,7 +124,7 @@ screenshots as added. If this repository has other suites, the message names a f
 close spelling. For an existing suite, check how many ancestors were supplied and whether a usable
 build exists on that history. Older builds can lack this diagnostic.
 
-Upload the first full baseline from a push or manual run on the baseline branch. For a non-`main`
+Upload the first full baseline from a push to the baseline branch. For a non-`main`
 baseline, pass `--base-branch` with the branch name on every upload from that branch. The flag
 applies to the current upload. Before verifying PR runs, check that Baselines shows a passed or
 accepted build on the intended branch.

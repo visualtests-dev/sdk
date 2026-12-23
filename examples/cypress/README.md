@@ -40,9 +40,10 @@ npx visualtests upload cypress/screenshots/visualtests-captures --suite cypress 
 ## Run on GitHub Actions
 
 Add the repository to the Visualtests GitHub App and copy [visual.yml](visual.yml) into
-`.github/workflows/`. Keep your existing Cypress test command or use the
-[official Cypress Action](https://docs.cypress.io/app/continuous-integration/github-actions).
-For the Action, keep both install steps and use this step in place of `cypress run`.
+`.github/workflows/`. Change `main` in the triggers if your default branch has a different name.
+The example uses `cypress run`. If your workflow uses the
+[official Cypress Action](https://docs.cypress.io/app/continuous-integration/github-actions),
+keep the earlier dependency and browser installs and use this step to run the tests.
 
 ```yaml
 - uses: cypress-io/github-action@v7
@@ -51,12 +52,13 @@ For the Action, keep both install steps and use this step in place of `cypress r
     browser: chrome
 ```
 
-The `capture` job saves `visualtests-captures` after Cypress succeeds. The `upload` job downloads
-that artifact by ID and runs the standard Visualtests upload Action with `require-sidecars: true`.
-Grant `id-token: write` only to `upload` so Cypress tests and dependency installation run without
-access to the upload identity. The example keeps artifacts for one day.
-[GitHub repository readers can download artifacts](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts).
+After Cypress succeeds, the Visualtests Action reads `cypress/screenshots/visualtests-captures`
+from the same job’s workspace. The job uses `id-token: write` for GitHub OIDC and runs on
+default-branch pushes and same-repository pull requests from contributors other than Dependabot.
+Every step in the job can request that identity, including dependency installation and Cypress.
+Use the example for changes and dependencies you trust to run with the repository’s upload permission.
 
-Run the full suite on your default branch to establish the baseline. Keep the browser and OS
-consistent across runs. For a filtered pull request run, set `subset: true` on the upload step
-and use the same suite name.
+Run the full suite on your default branch and wait for an accepted baseline. Then open a pull
+request from a branch in the same repository and follow the review link in the GitHub check.
+Keep the browser and OS consistent across runs. For a filtered pull request run, set
+`subset: true` on the upload step and use the same suite name.

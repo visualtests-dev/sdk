@@ -7,39 +7,9 @@ on:
 
 jobs:
   capture:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    outputs:
-      screenshots: ${{ steps.screenshots.outputs.artifact-id }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci --allow-git=root
-      - run: npx cypress install
-      - run: npx cypress run --browser chrome
-      - name: Save screenshots for upload
-        id: screenshots
-        if: >-
-          github.actor != 'dependabot[bot]' &&
-          (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: cypress-screenshots-${{ github.run_attempt }}
-          path: cypress/screenshots/visualtests-captures
-          if-no-files-found: error
-          retention-days: 1
-
-  upload:
-    needs: capture
     if: >-
-      needs.capture.outputs.screenshots != '' && github.actor != 'dependabot[bot]' &&
-      (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
+      github.actor != 'dependabot[bot]' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -49,14 +19,17 @@ jobs:
         with:
           fetch-depth: 201
           persist-credentials: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          artifact-ids: ${{ needs.capture.outputs.screenshots }}
-          path: ${{ runner.temp }}/cypress-screenshots
-          merge-multiple: true
+          node-version: 22
+          cache: npm
+      - run: npm ci --allow-git=root
+      - run: npx cypress install
+      # Build and start your app here, then wait for the URL your tests will open.
+      - run: npx cypress run --browser chrome
       - name: Upload screenshots
         uses: visualtests-dev/action@25b374cbaeb284735ee27e5ebda9572ce36ea6ac
         with:
           suite: cypress
-          path: ${{ runner.temp }}/cypress-screenshots
+          path: cypress/screenshots/visualtests-captures
           require-sidecars: true

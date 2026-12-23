@@ -45,8 +45,10 @@ Use `--include` and `--exclude` with story ID patterns
 to define your suite. For a one-off filtered pull request run, pass `--subset` to
 `visualtests upload` with the same suite name. Run the full suite on your default branch.
 
-If you need to keep the screenshots as CI artifacts, use the [separate capture and upload workflow](https://github.com/visualtests-dev/sdk/blob/main/examples/storybook/visual.yml). A failed story makes capture exit with an error and preserves the previous completed output. For a deployed URL or a screenshot at a specific point in an interaction,
-use the [Storybook Playwright recipe](https://visualtests.dev/docs/#storybook).
+The [Storybook CLI workflow](https://github.com/visualtests-dev/sdk/blob/main/examples/storybook/visual.yml)
+builds, captures, and uploads in one job. A failed story makes capture exit with an error and
+preserves the previous completed output. For a deployed URL or a screenshot at a specific point
+in an interaction, use the [Storybook Playwright recipe](https://visualtests.dev/docs/#storybook).
 
 For a local capture that needs a closer look, run `visualtests diagnose <png>` with the CLI preview
 from `github:visualtests-dev/sdk#cli`. It prints a command for the same story, viewport and mode

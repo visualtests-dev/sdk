@@ -44,8 +44,10 @@ See the capture quickstarts for [Ladle](packages/capture/README.md#ladle) and
 Copy the [Ladle workflow](https://github.com/visualtests-dev/action/blob/main/examples/ladle.yml) or
 [Storybook workflow](https://github.com/visualtests-dev/action/blob/main/examples/storybook.yml)
 to capture and upload your stories in GitHub Actions.
-For Cypress, use the [GitHub preview and visual review example](examples/cypress).
+For Cypress, follow the [visual review example](examples/cypress).
 Use Playwright to capture a [static deployment](https://visualtests.dev/docs/#static-deployments).
+See the [cross-browser guide](https://visualtests.dev/docs/cross-browser/) for GitHub Actions
+examples covering Chrome, Edge, Firefox, and native Safari.
 [Upload PNGs from Vitest Browser Mode](https://visualtests.dev/docs/#vitest) with the CLI.
 Every release has a [provenance attestation](https://docs.npmjs.com/generating-provenance-statements)
 from this repository's Publish workflow; [CHANGELOG.md](CHANGELOG.md) lists what changed.
@@ -103,9 +105,10 @@ npx visualtests upload test-results --suite cards --require-sidecars --dry-run -
    command above. Keep baseline and comparison runs on the same browser and OS.
 
 A downstream GitHub Actions job with `needs: card` can read
-`needs.card.outputs.screenshots` (a JSON array containing `"components/plan-card"`),
 `needs.card.outputs.changed` (`"1"` for the title edit) and `needs.card.outputs.review_url` (the
-URL to open). If GitHub cannot supply a job identity, the local capture and upload plan still work.
+URL to open). To list captured screenshot names locally, run the CLI preview above.
+If a downstream job in your current workflow reads `needs.card.outputs.screenshots`, keep the
+existing capture plan step and its `screenshots` output mapping when updating your copy.
 
 ## About this repository
 
