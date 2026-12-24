@@ -110,6 +110,25 @@ URL to open). To list captured screenshot names locally, run the CLI preview abo
 If a downstream job in your current workflow reads `needs.card.outputs.screenshots`, keep the
 existing capture plan step and its `screenshots` output mapping when updating your copy.
 
+## Test CLI reviews locally
+
+From the `main` branch of this repository, install the CLI dependencies once with Node.js 22
+or newer. Then run the test offline.
+
+```sh
+npm --prefix packages/cli install --no-package-lock --ignore-scripts
+node test/cli-review.test.mjs
+```
+
+The [review emulator](test/review-emulator.mjs) serves one read-only fixture, `acme/site`
+PR #42, on a random loopback port. It needs no account. The test downloads a PNG, opens
+it, refreshes the review and verifies that an edited file is detected. It uses a temporary
+folder with spaces, Unicode and a path longer than 260 characters.
+
+For your own tests, call `await startReviewEmulator()` and pass the returned `env` to the
+CLI subprocess. Call `close()` in a `finally` block. The emulator does not accept uploads,
+issue OAuth grants or save decisions.
+
 ## About this repository
 
 The SDK is developed in the visualtests monorepo, alongside the service whose API it speaks.

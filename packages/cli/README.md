@@ -48,15 +48,75 @@ code is 0 when the build is done, 1 when it failed (or, with `--fail-on-changes`
 ## Review a pull request
 
 Use Node.js 22 or newer and a trusted folder outside unreviewed pull request code.
-Set `VISUALTESTS_TOKEN` to a repository API token from your secret store. Keep it out of
-arguments, files and logs. The CLI talks directly to the API without MCP or GitHub Actions
-upload credentials.
+The CLI talks directly to the API. You can sign in through GitHub when both the CLI
+and the service support it, or supply a repository API token through `VISUALTESTS_TOKEN`.
+Keep credentials out of arguments, files and logs.
 
 Review requires `@visualtests/cli` 0.2.0 or later. Use `@latest` on every command so an
 older local install cannot take over. Check that `npx @visualtests/cli@latest review --help`
 lists `review download`. If your registry lacks review support, replace `npx @visualtests/cli@latest`
 in every example with `npx "github:visualtests-dev/sdk#cli"` to run the
 [GitHub preview](https://github.com/visualtests-dev/sdk#install).
+
+### Sign in once
+
+If `npx @visualtests/cli@latest --help` lists `auth`, sign in and check your repository.
+
+```sh
+npx @visualtests/cli@latest auth login
+npx @visualtests/cli@latest auth status
+```
+
+Match the client ID printed in the terminal with the consent page. Sign in through
+GitHub, choose one repository and allow access. If the list is incomplete, enter the
+GitHub name, such as `acme/site`. Use `--no-browser` to open the link yourself on the
+same computer. The callback listens only on the local loopback interface.
+
+Wait for the CLI to confirm the repository before starting a review. If it never receives
+the initial credentials, the unconfirmed connection expires within five minutes. You can
+start sign-in again. If confirmation was rate limited, follow the printed `auth status`
+command to finish signing in with the saved profile.
+
+A new login is read-only. For decisions, use `auth login --review` and check the box in
+the browser. The service also checks your role and the repository’s Agent reviews setting.
+Sign out before replacing a login, or use a separate profile for another repository or
+a trusted agent. This POSIX shell example keeps the same profile on subsequent commands.
+
+```sh
+export VISUALTESTS_PROFILE=agent
+npx @visualtests/cli@latest auth login --review
+npx @visualtests/cli@latest auth status --json
+npx @visualtests/cli@latest review download https://github.com/acme/site/pull/42
+```
+
+`auth status` shows the active credential source, repository and permissions. With
+`--json`, check `review` and `upload` separately. Use `--profile agent` on an auth
+command to manage that profile without changing the default.
+
+Each profile and HTTPS API origin has a separate OS credential entry. The CLI uses
+macOS Keychain, Windows Credential Manager or Linux Secret Service. It never falls back
+to a plaintext token file. macOS may ask again if your Node installation changes.
+Use a trusted machine and runtime. Programs running as you may be able to use the same
+credential store. Separate profiles help manage grants but do not isolate untrusted code.
+
+`auth logout` revokes the connection before removing its local credential. If you are
+offline, `auth logout --local` only clears this computer. Disconnect the grant under
+[Connected apps on production](https://app.visualtests.dev/v1/auth/mcp/connections).
+For staging or another instance, open `/v1/auth/mcp/connections` on the app host
+where you authorized the login instead.
+
+If a credential prompt times out, unlock your OS credential store and retry. Make sure
+D-Bus and Secret Service are running on Linux. If the service confirms that a renewal
+was rate limited before it started, wait for the indicated retry interval and repeat
+the command. You can keep your saved login. If the CLI reports an interrupted renewal,
+use the printed `auth logout --if-client=…` command before signing in again. If the server
+revoked access but local cleanup failed, use the printed command with `--local`. Both
+commands check the original client ID and stop if the profile has changed.
+
+If sign-in is unavailable, supply `VISUALTESTS_TOKEN` from a secret manager for the
+command. This token takes precedence over saved profiles. Unset it before browser login.
+CI review commands require a repository token. Uploads keep their own API token or
+GitHub Actions OIDC flow.
 
 ### Download a numbered review
 
@@ -103,7 +163,7 @@ in a read-only folder. Neither command overwrites a different file.
 ### Approve or reject immediately
 
 **These commands publish immediately.** Only use them for authorized decisions on screenshots
-you inspected. The token needs review access and the repository must allow agent reviews.
+you inspected. Your credential needs review access and the repository must allow agent reviews.
 
 ```sh
 npx @visualtests/cli@latest review approve 1 3 4 --pr 42 --note "Expected spacing and colour changes"
@@ -192,7 +252,7 @@ succeeded, even if the review has pending or rejected changes. Errors exit 2 wit
 ### Submit a standalone JSON batch
 
 Start read-only. Only submit decisions the user authorized after inspecting the images.
-The token needs review access and the repository must allow agent reviews. Create `batch.json`
+Your credential needs review access and the repository must allow agent reviews. Create `batch.json`
 for one build using `build.build_id`, `build.review_revision`, `change.name` and
 `change.head_sha256` from `review view`. Copy `decision_snapshot` into `if_decision_snapshot`.
 Use the same observed snapshot for every image in the batch. Replace the example values.
@@ -229,6 +289,19 @@ checks each image, the revision and the decision snapshot for that build. These 
 A successful batch advances the revision. Reread before another batch. On `stale_review`,
 `stale_decision` or an uncertain result, stop and inspect the current decisions.
 The CLI never automatically retries a submission.
+
+### Sign out after review
+
+If you used the `agent` profile above, keep it selected until you have checked your final
+decisions. When you are finished, revoke the grant and switch back to the default profile.
+
+```sh
+npx @visualtests/cli@latest auth logout --profile agent
+unset VISUALTESTS_PROFILE
+```
+
+If the profile was already removed locally, the CLI cannot confirm remote revocation.
+Check Connected apps on the same instance and disconnect any remaining grant.
 
 ## Diagnose a local capture
 
