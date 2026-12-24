@@ -765,7 +765,11 @@ const ReviewRequestSchema = z.object({
 const SessionReviewRequestSchema = ReviewRequestSchema.safeExtend({
 	if_review_revision: ReviewRequestSchema.shape.if_review_revision.unwrap(),
 	if_decision_snapshot: z.string().min(1).max(200)
-}).safeExtend({ if_reviewer: ReviewerSubjectSchema });
+}).safeExtend({
+	/** Fresh per browser batch. A read can confirm the commit after a lost response. */
+	operation_id: z.uuid().optional(),
+	if_reviewer: ReviewerSubjectSchema
+});
 /**
 * A re-run build's link to the previous attempt (`rerun_of` at create). Shards that don't register
 * by `settles_at` are filled from `build_id` (`inherited_shards`): their screenshots as that build
@@ -978,6 +982,8 @@ ScreenshotPageSchema.pick({
 	total: true
 }).extend({
 	decision_snapshot: z.string().min(1),
+	/** Present only for the caller's last committed operation at this build revision. */
+	last_operation_id: z.uuid().optional(),
 	analysis: z.array(z.object({
 		name: ScreenshotNameSchema,
 		result: AiAnalysisSchema
@@ -986,6 +992,7 @@ ScreenshotPageSchema.pick({
 }).extend({ entries: z.array(ReviewCatalogEntrySchema) });
 const ReviewResultSchema = z.object({
 	build: BuildSchema,
+	operation_id: z.uuid().optional(),
 	decisions: z.array(DecisionViewSchema),
 	/** A session receipt pins the next batch to the decisions just written. */
 	decision_snapshot: z.string().min(1).optional()
