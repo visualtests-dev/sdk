@@ -1438,6 +1438,31 @@ const CreatedApiKeySchema = z.object({
 	secret: z.string()
 });
 const ManagementResultSchema = z.object({ ok: z.literal(true) });
+const RepositoryReviewersSchema = z.object({ reviewers: z.array(z.object({
+	id: z.uuid(),
+	login: z.string(),
+	github_id: z.string(),
+	repository: z.string().nullable(),
+	created_at: z.number().int()
+})) });
+/** Optimistic precondition only. The server still checks the live installation and admin. */
+const ReviewerBindingSchema = z.object({
+	installation_id: Id,
+	github_home_revision: z.number().int().nonnegative()
+});
+const ReviewerLookupSchema = z.object({ login: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/) });
+const ReviewerIdentitySchema = z.object({ github_id: z.string().regex(/^[1-9][0-9]{0,19}$/) });
+const ReviewerChangeSchema = z.discriminatedUnion("action", [ReviewerLookupSchema.extend({
+	...ReviewerIdentitySchema.shape,
+	action: z.literal("invite"),
+	id: z.uuid(),
+	repository: Id,
+	repository_id: Id,
+	reviewer_binding: ReviewerBindingSchema
+}), z.object({
+	action: z.literal("revoke"),
+	id: z.uuid()
+})]);
 // ../shared/src/github.ts
 /** A GitHub id (installation, account, repository), as a decimal string. */
 const GitHubIdSchema = z.string().regex(/^[1-9][0-9]{0,19}$/, "a GitHub id: decimal digits");
@@ -1780,13 +1805,16 @@ const MeSchema = z.object({
 		workos_org_id: z.string().nullable(),
 		role: RoleSchema,
 		permissions: PermissionSchema.array().optional(),
+		repository_only: z.literal(true).optional(),
+		can_manage_reviewers: z.literal(true).optional(),
 		/** Missing repositories may still be accessible by their exact path. */
 		repositories_complete: z.literal(false).optional(),
 		repositories: z.array(z.object({
 			id: z.string(),
 			slug: z.string(),
 			full_name: z.string(),
-			enabled: z.boolean()
+			enabled: z.boolean(),
+			reviewer_binding: ReviewerBindingSchema.optional()
 		}))
 	}))
 });
@@ -2409,6 +2437,48 @@ const orgsMembersChange = {
 	params: organizationParams,
 	body: MembershipChangeSchema,
 	response: ManagementResultSchema,
+	status: [200],
+	errors: [
+		...organizationManagementErrors,
+		"not_found",
+		"membership_conflict"
+	]
+};
+const orgsReviewers = {
+	id: "orgs.reviewers",
+	method: "GET",
+	path: "/v1/orgs/{org}/reviewers",
+	summary: "List external reviewers invited to individual repositories in this GitHub workspace.",
+	access: "session",
+	permission: membersManage,
+	params: organizationParams,
+	response: RepositoryReviewersSchema,
+	status: [200],
+	errors: organizationManagementErrors
+};
+const orgsReviewersResolve = {
+	id: "orgs.reviewers.resolve",
+	method: "POST",
+	path: "/v1/orgs/{org}/reviewers/resolve",
+	summary: "Resolve a personal GitHub username before starting an invitation. Does not grant access.",
+	access: "session",
+	permission: membersManage,
+	params: organizationParams,
+	body: ReviewerLookupSchema,
+	response: ReviewerIdentitySchema,
+	status: [200],
+	errors: [...organizationManagementErrors, "not_found"]
+};
+const orgsReviewersChange = {
+	id: "orgs.reviewers.change",
+	method: "POST",
+	path: "/v1/orgs/{org}/reviewers",
+	summary: "Invite a GitHub account to review one repository or revoke an existing invitation. GitHub workspace admins only.",
+	access: "session",
+	permission: membersManage,
+	params: organizationParams,
+	body: ReviewerChangeSchema,
+	response: ManagementResultSchema.extend({ already_granted_to: ReviewerIdentitySchema.shape.github_id.optional() }),
 	status: [200],
 	errors: [
 		...organizationManagementErrors,
@@ -3145,6 +3215,9 @@ const endpoints = {
 	"orgs.billing": orgsBilling,
 	"orgs.billing.checkoutAttempt": orgsBillingCheckoutAttempt,
 	"orgs.billing.portal": orgsBillingPortal,
+	"orgs.reviewers": orgsReviewers,
+	"orgs.reviewers.resolve": orgsReviewersResolve,
+	"orgs.reviewers.change": orgsReviewersChange,
 	"orgs.members": orgsMembers,
 	"orgs.members.change": orgsMembersChange,
 	"orgs.api-keys": orgsApiKeys,
