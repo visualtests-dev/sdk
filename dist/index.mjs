@@ -1347,7 +1347,32 @@ z.object({
 	key: ApiKeySchema,
 	secret: z.string()
 });
-z.object({ ok: z.literal(true) });
+const ManagementResultSchema = z.object({ ok: z.literal(true) });
+z.object({ reviewers: z.array(z.object({
+	id: z.uuid(),
+	login: z.string(),
+	github_id: z.string(),
+	repository: z.string().nullable(),
+	created_at: z.number().int()
+})) });
+/** Optimistic precondition only. The server still checks the live installation and admin. */
+const ReviewerBindingSchema = z.object({
+	installation_id: Id,
+	github_home_revision: z.number().int().nonnegative()
+});
+const ReviewerLookupSchema = z.object({ login: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$/) });
+const ReviewerIdentitySchema = z.object({ github_id: z.string().regex(/^[1-9][0-9]{0,19}$/) });
+z.discriminatedUnion("action", [ReviewerLookupSchema.extend({
+	...ReviewerIdentitySchema.shape,
+	action: z.literal("invite"),
+	id: z.uuid(),
+	repository: Id,
+	repository_id: Id,
+	reviewer_binding: ReviewerBindingSchema
+}), z.object({
+	action: z.literal("revoke"),
+	id: z.uuid()
+})]);
 // ../shared/src/github.ts
 /** A GitHub id (installation, account, repository), as a decimal string. */
 const GitHubIdSchema = z.string().regex(/^[1-9][0-9]{0,19}$/, "a GitHub id: decimal digits");
@@ -1625,13 +1650,16 @@ z.object({
 		workos_org_id: z.string().nullable(),
 		role: RoleSchema,
 		permissions: PermissionSchema.array().optional(),
+		repository_only: z.literal(true).optional(),
+		can_manage_reviewers: z.literal(true).optional(),
 		/** Missing repositories may still be accessible by their exact path. */
 		repositories_complete: z.literal(false).optional(),
 		repositories: z.array(z.object({
 			id: z.string(),
 			slug: z.string(),
 			full_name: z.string(),
-			enabled: z.boolean()
+			enabled: z.boolean(),
+			reviewer_binding: ReviewerBindingSchema.optional()
 		}))
 	}))
 });
@@ -2153,6 +2181,8 @@ const organizationManagementErrors = [
 	"management_unavailable"
 ];
 [...organizationManagementErrors];
+[...organizationManagementErrors];
+ManagementResultSchema.extend({ already_granted_to: ReviewerIdentitySchema.shape.github_id.optional() }), [...organizationManagementErrors];
 [...organizationManagementErrors];
 ({ ...organizationParams }), z.string().regex(/^tok[a-z0-9]+$/), [...organizationManagementErrors];
 /** The inbox's position: the last pull request of the previous page. */
