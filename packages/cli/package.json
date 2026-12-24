@@ -1,6 +1,6 @@
 {
 	"name": "@visualtests/cli",
-	"version": "0.2.1-dev.g85ae4ad71629",
+	"version": "0.2.1-dev.g9e6aaaee8d3f",
 	"description": "Upload screenshots and review visual changes from the command line.",
 	"license": "MIT",
 	"homepage": "https://github.com/visualtests-dev/sdk/tree/main/packages/cli#readme",
