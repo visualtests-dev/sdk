@@ -1674,6 +1674,15 @@ const OrganizationClosurePreviewSchema = z.discriminatedUnion("status", [
 		confirmation: z.string()
 	})
 ]);
+const OrganizationDeparturePreviewSchema = z.discriminatedUnion("status", [
+	z.object({ status: z.literal("assistance_required") }),
+	z.object({ status: z.literal("sign_in_required") }),
+	z.object({
+		status: z.literal("eligible"),
+		organization_id: z.string(),
+		confirmation: z.string()
+	})
+]);
 /** The signed-in person: who they are, their organizations and roles, and each one's repositories. */
 const MeSchema = z.object({
 	/** The GitHub App for this environment, when configured. */
@@ -3040,6 +3049,25 @@ const currentEndpoints = {
 		status: [200],
 		errors: ["cross_origin", "session_changed"]
 	},
+	"me.leave": {
+		id: "me.leave",
+		method: "POST",
+		path: "/ui-api/me/leave",
+		summary: "Remove the signed-in person's reviewed workspace grant.",
+		access: "session",
+		body: z.strictObject({
+			organization_id: z.string().min(1).max(256),
+			confirmation: z.string().min(1).max(4096)
+		}),
+		response: ManagementResultSchema,
+		status: [200],
+		errors: [
+			"cross_origin",
+			"session_changed",
+			"membership_conflict",
+			"management_unavailable"
+		]
+	},
 	"me.close-organization": {
 		id: "me.close-organization",
 		method: "POST",
@@ -3167,6 +3195,24 @@ const currentEndpoints = {
 	"orgs.reviewers": orgsReviewers,
 	"orgs.reviewers.resolve": orgsReviewersResolve,
 	"orgs.reviewers.change": orgsReviewersChange,
+	"orgs.departure-preview": {
+		id: "orgs.departure-preview",
+		method: "GET",
+		path: "/v1/orgs/{org}/departure-preview",
+		summary: "Review whether the signed-in person can leave this workspace.",
+		access: "session",
+		permission: null,
+		params: organizationParams,
+		response: OrganizationDeparturePreviewSchema,
+		status: [200],
+		errors: [
+			"organization_not_found",
+			"cross_origin",
+			"session_changed",
+			"forbidden",
+			"management_unavailable"
+		]
+	},
 	"orgs.closure-preview": {
 		id: "orgs.closure-preview",
 		method: "GET",
