@@ -90,7 +90,7 @@ export async function startReviewEmulator() {
 		if (req.method !== "GET") return json({ error: { code: "forbidden", message: "This fixture is read-only" } }, 403);
 		const { pathname, searchParams } = new URL(req.url, "http://127.0.0.1");
 		const base = `/v1/builds/${build.id}`;
-		if (pathname === "/v1/session") return json(session);
+		if (pathname === "/v1/credential-context") return json(session);
 		if (pathname === "/v1/pulls/42") return json(pull);
 		if (pathname === base) return json(build);
 		if (pathname === `${base}/screenshots` && (!searchParams.has("name") || searchParams.get("name") === name))
