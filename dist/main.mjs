@@ -1527,7 +1527,9 @@ const InstallationViewSchema = z.object({
 		slug: z.string(),
 		name: z.string()
 	}),
-	free_allowance: z.enum(FREE_ALLOWANCE_STATES)
+	free_allowance: z.enum(FREE_ALLOWANCE_STATES),
+	/** Direct GitHub sessions can confirm single-destination workspace setup. */
+	direct_setup: z.literal(true).optional()
 });
 /** Link to an existing organization, or create one with the defaults returned by the service. */
 const LinkInstallationSchema = z.union([z.object({ org: OrgSlugSchema }), z.object({ new_org: z.object({
