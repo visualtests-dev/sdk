@@ -1443,7 +1443,7 @@ const InstallationViewSchema = z.object({
 	}),
 	free_allowance: z.enum(FREE_ALLOWANCE_STATES)
 });
-/** Link to one of the person's organizations, or make a new one (they own it). */
+/** Link to an existing organization, or create one with the defaults returned by the service. */
 const LinkInstallationSchema = z.union([z.object({ org: OrgSlugSchema }), z.object({ new_org: z.object({
 	slug: OrgSlugSchema,
 	name: z.string().trim().min(1).max(100)
