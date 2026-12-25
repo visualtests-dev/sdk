@@ -2839,6 +2839,7 @@ const currentEndpoints = {
 		response: BuildSchema,
 		status: [201],
 		errors: [
+			"fork_preview_no_baseline",
 			"nonce_conflict",
 			"pr_mismatch",
 			"ref_mismatch",
@@ -7987,6 +7988,14 @@ async function uploadCommand(dir, values, deps) {
 				build: buildInput
 			});
 		} catch (error) {
+			if (!seen.build && deps.forkPreviewToken && error instanceof ApiError && error.code === "fork_preview_no_baseline") {
+				const skipped = `Fork preview skipped. ${error.message}`;
+				deps.out(skipped);
+				return {
+					code: 0,
+					skipped
+				};
+			}
 			if (!(error instanceof StillRunning)) throw error;
 			const { reviewUrl } = seen;
 			stillRunning(error.build, reviewUrl, flags.timeoutMinutes, failOnChanges, deps);

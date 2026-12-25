@@ -2664,6 +2664,7 @@ const currentEndpoints = {
 		response: BuildSchema,
 		status: [201],
 		errors: [
+			"fork_preview_no_baseline",
 			"nonce_conflict",
 			"pr_mismatch",
 			"ref_mismatch",
