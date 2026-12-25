@@ -2758,7 +2758,7 @@ const signInOrganizations = {
 		"cross_origin"
 	]
 };
-const endpoints = {
+const currentEndpoints = {
 	"repos.builds.summary": {
 		id: "repos.builds.summary",
 		method: "GET",
@@ -2892,7 +2892,11 @@ const endpoints = {
 			"build_not_found"
 		]
 	},
-	"builds.get": buildsGet,
+	"builds.get": {
+		...buildsGet,
+		summary: "One build for older clients. GitHub Actions OIDC can poll its own pull request or ref.",
+		oidc: true
+	},
 	"builds.results": buildsResults,
 	"builds.tests": buildsTests,
 	"builds.screenshots": buildsScreenshots,
@@ -3433,6 +3437,24 @@ const endpoints = {
 		],
 		dev: true
 	}
+};
+/** Previous upload wire URLs for already-installed clients. New clients use /v1/ingest. */
+function previousUpload(endpoint, id, method, path) {
+	return {
+		...endpoint,
+		id,
+		path,
+		method,
+		internal: true
+	};
+}
+const endpoints = {
+	...currentEndpoints,
+	"legacy.ingest.create": previousUpload(currentEndpoints["builds.create"], "legacy.ingest.create", "POST", "/v1/builds"),
+	"legacy.ingest.fork-preview": previousUpload(currentEndpoints["builds.forkPreview.authorize"], "legacy.ingest.fork-preview", "POST", "/v1/builds/fork-previews"),
+	"legacy.ingest.register": previousUpload(currentEndpoints["shards.register"], "legacy.ingest.register", "POST", "/v1/builds/{id}/shards/{shard}"),
+	"legacy.ingest.pack": previousUpload(currentEndpoints["packs.upload"], "legacy.ingest.pack", "PUT", "/v1/builds/{id}/packs"),
+	"legacy.ingest.finalize": previousUpload(currentEndpoints["shards.finalize"], "legacy.ingest.finalize", "POST", "/v1/builds/{id}/shards/{shard}/finalize")
 };
 forkPreviewSettingsPut.body, repositoryAgentReviewsPut.body, repositoryCheckSettingsPut.body, suitesSettingsPut.body;
 function buildEndpointRequest(endpoint, input) {
