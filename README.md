@@ -215,7 +215,7 @@ the new numbering. The CLI never silently reassigns a number in an existing fold
 
 A server restart can invalidate a decision snapshot even if the revision is unchanged.
 Inspect current decisions before downloading again. The CLI needs a server that supports
-`POST /v1/builds/{id}/review-if-current`. It never falls back to a less restrictive write.
+`POST /v1/repos/{org}/{repo}/builds/{id}/review-decisions/apply`. It never falls back to a less restrictive write.
 
 Only one command can update a review folder at a time. If another writer is running,
 wait for it to finish. If a process was killed during a save and the folder stays busy,
