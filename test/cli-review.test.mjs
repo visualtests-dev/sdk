@@ -19,8 +19,8 @@ await test("the emulator rejects missing credentials, unknown PRs and writes", a
 	const { VISUALTESTS_API: origin, VISUALTESTS_TOKEN: token } = api.env;
 	const headers = { authorization: `Bearer ${token}` };
 	assert.equal((await fetch(`${origin}/v1/credential-context`)).status, 401);
-	assert.equal((await fetch(`${origin}/v1/pulls/43`, { headers })).status, 404);
-	assert.equal((await fetch(`${origin}/v1/pulls/42`, { method: "POST", headers })).status, 403);
+	assert.equal((await fetch(`${origin}/v1/repos/acme/site/pull-requests/43`, { headers })).status, 404);
+	assert.equal((await fetch(`${origin}/v1/repos/acme/site/pull-requests/42`, { method: "POST", headers })).status, 403);
 });
 await test("review files round-trip through a long Unicode path with spaces", async (t) => {
 	const api = await startReviewEmulator();

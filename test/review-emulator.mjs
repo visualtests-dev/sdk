@@ -47,18 +47,19 @@ const pull = {
 	suites: [{ suite: build.suite, build, history: [], latest_result_number: 1 }],
 	progress: { to_review: 1, approved: 0, rejected: 0, undecided: 1 },
 };
+const repository = "/v1/repos/acme/site";
+const buildPath = `${repository}/builds/${build.id}`;
 const page = {
 	build,
 	ready: true,
 	total: 1,
 	next_cursor: null,
-	urls_expire_at: null,
 	decision_snapshot: "example-snapshot",
-	entries: [
+	items: [
 		{
 			name,
 			status: "added",
-			head: { ...size, sha256, url: "/i/example" },
+			head: { ...size, sha256, url: `${buildPath}/images/${sha256}?name=${encodeURIComponent(name)}&layer=head` },
 			base: null,
 			ignore: [],
 			decision: null,
@@ -89,13 +90,16 @@ export async function startReviewEmulator() {
 			return json({ error: { code: "unauthorized", message: "Missing test token" } }, 401);
 		if (req.method !== "GET") return json({ error: { code: "forbidden", message: "This fixture is read-only" } }, 403);
 		const { pathname, searchParams } = new URL(req.url, "http://127.0.0.1");
-		const base = `/v1/builds/${build.id}`;
 		if (pathname === "/v1/credential-context") return json(session);
-		if (pathname === "/v1/pulls/42") return json(pull);
-		if (pathname === base) return json(build);
-		if (pathname === `${base}/screenshots` && (!searchParams.has("name") || searchParams.get("name") === name))
+		if (pathname === `${repository}/pull-requests/42`) return json(pull);
+		if (pathname === buildPath) return json(build);
+		if (pathname === `${buildPath}/screenshots` && (!searchParams.has("name") || searchParams.get("name") === name))
 			return json(page);
-		if (pathname === `${base}/render` && searchParams.get("name") === name && searchParams.get("view") === "head")
+		if (
+			pathname === `${buildPath}/screenshot-render` &&
+			searchParams.get("name") === name &&
+			searchParams.get("view") === "head"
+		)
 			return json(render);
 		return json({ error: { code: "not_found", message: "No matching review fixture" } }, 404);
 	});

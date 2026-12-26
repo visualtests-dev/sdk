@@ -218,6 +218,8 @@ const LIMITS = {
 	/** Includes the first request. Retries also consume ingress, even if the pack was already stored. */
 	packAttemptsPerImage: 8,
 	maxJsonBodyBytes: 65536,
+	/** Includes JSON escaping and base64url expansion of scoped page filters. */
+	maxPageCursorLength: 4096,
 	maxRegistrationBytes: 33554432,
 	maxMcpBodyBytes: 524288,
 	maxGithubWebhookBytes: 26214400,
@@ -752,13 +754,22 @@ const ResolveAnnotationSchema = z.strictObject({
 	thread: z.uuid(),
 	resolved: z.boolean()
 });
-const AnnotationActionSchema = z.discriminatedUnion("kind", [
+z.discriminatedUnion("kind", [
 	StartAnnotationSchema.extend({ rect: RectSchema }),
 	ReplyAnnotationSchema,
 	ResolveAnnotationSchema
 ]);
 const CommentSession = { if_reviewer: ReviewerSubjectSchema };
-const SessionAnnotationActionSchema = z.discriminatedUnion("kind", [
+const StartDiscussionSchema = StartAnnotationSchema.omit({ kind: true }).extend(CommentSession);
+const ReplyDiscussionSchema = ReplyAnnotationSchema.omit({
+	kind: true,
+	thread: true
+}).extend(CommentSession);
+const ResolveDiscussionSchema = ResolveAnnotationSchema.omit({
+	kind: true,
+	thread: true
+}).extend(CommentSession);
+z.discriminatedUnion("kind", [
 	StartAnnotationSchema.extend(CommentSession),
 	ReplyAnnotationSchema.extend(CommentSession),
 	ResolveAnnotationSchema.extend(CommentSession)
@@ -824,6 +835,9 @@ const SnapshotReviewRequestSchema = ReviewRequestSchema.safeExtend({
 	if_review_revision: ReviewRequestSchema.shape.if_review_revision.unwrap(),
 	if_decision_snapshot: z.string().min(1).max(200)
 });
+/** Applying decisions always sends the original snapshot and a stable request ID. */
+const ApplyReviewRequestSchema = SnapshotReviewRequestSchema.safeExtend({ operation_id: z.uuid() });
+const BrowserApplyReviewRequestSchema = ApplyReviewRequestSchema.safeExtend({ if_reviewer: ReviewerSubjectSchema });
 /** A browser edit also belongs to the signed-in account that produced it. */
 const SessionReviewRequestSchema = SnapshotReviewRequestSchema.safeExtend({
 	/** Fresh per browser batch. A read can confirm the commit after a lost response. */
@@ -1005,9 +1019,8 @@ const ScreenshotViewSchema = DecisionViewSchema.extend({
 	size_changed: z.boolean().optional(),
 	error: z.string().optional()
 });
-const ImageRenewalRequestSchema = z.object({ names: z.array(ScreenshotNameSchema).min(1).max(32) });
 /** Match pending image hints only when the account lookup did not rotate the session. */
-const ImageLinksRequestSchema = ImageRenewalRequestSchema.extend({ preload: z.literal(true).optional() });
+const ImageLinksRequestSchema = z.object({ names: z.array(ScreenshotNameSchema).min(1).max(32) }).extend({ preload: z.literal(true).optional() });
 const ReviewImagesSchema = ScreenshotViewSchema.pick({
 	name: true,
 	head: true,
@@ -1018,11 +1031,10 @@ const ReviewImagesSchema = ScreenshotViewSchema.pick({
 	thumb_url: true,
 	thumb_crop: true
 });
-const ImageRenewalSchema = z.object({
+const ImageLinksSchema = z.object({
 	entries: z.array(ReviewImagesSchema).min(1).max(32),
 	urls_expire_at: z.number().int().positive()
-});
-const ImageLinksSchema = ImageRenewalSchema.pick({ entries: true });
+}).pick({ entries: true });
 const summaryImage = ImageViewSchema.omit({ url: true }).nullable();
 const ScreenshotSummarySchema = ScreenshotViewSchema.pick({
 	ai_analysis: true,
@@ -1042,6 +1054,7 @@ const ScreenshotSummarySchema = ScreenshotViewSchema.pick({
 });
 const BuildSummarySchema = z.object({
 	build: BuildSchema,
+	decision_snapshot: z.string().optional(),
 	entries: z.array(ScreenshotSummarySchema).max(2 * LIMITS.screenshotsPerBuild)
 });
 const ScreenshotPageSchema = z.object({
@@ -1057,6 +1070,15 @@ const ScreenshotPageSchema = z.object({
 	/** When the image URLs stop working, in seconds since the epoch. */
 	urls_expire_at: z.number().int().nullable(),
 	image_access: z.literal("authenticated").optional()
+});
+/** HTTP list shape. Image references always point to an authenticated endpoint. */
+const RepositoryScreenshotPageSchema = ScreenshotPageSchema.omit({
+	entries: true,
+	urls_expire_at: true,
+	image_access: true
+}).extend({
+	items: z.array(ScreenshotViewSchema),
+	last_operation_id: z.uuid().optional()
 });
 /** Only immutable fields used to group, navigate and compare. No access tokens or private locations. */
 const ReviewCatalogEntrySchema = ScreenshotViewSchema.pick({
@@ -1084,6 +1106,8 @@ const ReviewDecisionPageSchema = ScreenshotPageSchema.pick({
 	next_cursor: true,
 	total: true
 }).extend({
+	/** The last immutable name covered by this sparse overlay, independent of its opaque cursor. */
+	window_end: ScreenshotNameSchema.nullable(),
 	decision_snapshot: z.string().min(1),
 	/** Present only for the caller's last committed operation at this build revision. */
 	last_operation_id: z.uuid().optional(),
@@ -1101,7 +1125,7 @@ const ReviewResultSchema = z.object({
 	/** A session receipt pins the next batch to the decisions just written. */
 	decision_snapshot: z.string().min(1).optional()
 });
-const SessionReviewResultSchema = ReviewResultSchema.required({ decision_snapshot: true });
+const ApplyReviewResultSchema = ReviewResultSchema.required({ decision_snapshot: true }).required({ operation_id: true });
 /** A pull request's latest build in one suite. */
 const SuiteSummarySchema = z.object({
 	suite: z.string(),
@@ -1971,12 +1995,6 @@ const buildsList = {
 	summary: "Builds, newest first.",
 	access: "credential",
 	permission: readBuilds,
-	query: {
-		suite: queryString("Only this suite."),
-		branch: queryString("Only this branch."),
-		before: lenientInteger("Only builds numbered below this, for paging.", (n) => n > 0),
-		limit: lenientInteger("At most this many (1 to 100, default 20).", () => true)
-	},
 	response: BuildListSchema,
 	status: [200],
 	errors: []
@@ -1985,7 +2003,7 @@ const buildsGet = {
 	id: "builds.get",
 	method: "GET",
 	path: "/v1/builds/{id}",
-	summary: "One build with its review status.",
+	summary: "One build in the named repository.",
 	access: "credential",
 	permission: readBuilds,
 	params: { id: buildId$1 },
@@ -2026,7 +2044,14 @@ const buildsScreenshots = {
 	permission: readBuilds,
 	params: { id: buildId$1 },
 	query: {
-		cursor: queryString("The `next_cursor` of the previous page."),
+		cursor: {
+			schema: z.string().max(LIMITS.maxPageCursorLength).optional(),
+			description: "The opaque next_cursor of the previous page with the same filters.",
+			invalid: {
+				code: "bad_request",
+				message: () => "invalid page cursor"
+			}
+		},
 		limit: {
 			schema: z.string().regex(/^[1-9][0-9]{0,3}$/).transform(Number).pipe(z.number().max(MAX_SCREENSHOT_PAGE)).optional(),
 			description: `Entries per page, 1 to ${MAX_SCREENSHOT_PAGE} (default 200).`,
@@ -2036,7 +2061,7 @@ const buildsScreenshots = {
 			}
 		},
 		status: {
-			schema: z.string().transform((raw) => raw.split(",")).pipe(z.array(z.enum(ENTRY_STATUSES))).optional(),
+			schema: z.string().transform((raw) => [...new Set(raw.split(","))].sort()).pipe(z.array(z.enum(ENTRY_STATUSES))).optional(),
 			description: `Only these statuses, comma separated: ${ENTRY_STATUSES.join(", ")}.`,
 			invalid: {
 				code: "bad_status",
@@ -2049,14 +2074,6 @@ const buildsScreenshots = {
 			invalid: NEVER_INVALID
 		},
 		name: queryString("Only the screenshot with this name (a page of at most one entry)."),
-		image_access: {
-			schema: z.literal("authenticated").optional(),
-			description: "Use authenticated PNG download links instead of signed URLs.",
-			invalid: {
-				code: "bad_request",
-				message: () => "image_access must be authenticated"
-			}
-		},
 		include_regions: {
 			schema: z.string().transform((raw) => raw === "1" || raw === "true").optional(),
 			description: "Load change regions for this page and cap the page at 50 entries. Exact-name reads also load regions.",
@@ -2268,7 +2285,7 @@ const pullsGet = {
 	status: [200],
 	errors: ["pull_not_found"]
 };
-const suitesList = {
+const suiteCollection = {
 	id: "suites.list",
 	method: "GET",
 	path: "/v1/suites",
@@ -2277,7 +2294,9 @@ const suitesList = {
 	permission: readBuilds,
 	response: RepositorySuitesSchema,
 	status: [200],
-	errors: []
+	errors: [],
+	response: z.object({ suites: z.array(RepositorySuitesSchema.shape.suites.element.omit({ agent_reviews: true })) }),
+	summary: "Suites with builds and their base branches."
 };
 const configureSuites = {
 	name: "suites:configure",
@@ -2313,8 +2332,8 @@ const repositoryAiSettingsPut = {
 	id: "repository.aiSettings.put",
 	method: "PUT",
 	summary: "Opt this repository and its selected suites into the AI analysis preview.",
-	body: AiSettingsUpdateSchema,
-	errors: ["stale_ai_settings"]
+	body: AiSettingsUpdateSchema.extend(settingsSession),
+	errors: ["stale_ai_settings", "session_changed"]
 };
 const repositoryCheckSettingsGet = {
 	id: "repository.checkSettings.get",
@@ -2716,6 +2735,90 @@ function inRepository(endpoint, id) {
 		}
 	};
 }
+/** Browser sessions use named repository routes with the same projections as automation. */
+function inBrowserRepository(endpoint, id, path) {
+	return {
+		...inRepository(endpoint, id),
+		access: "session",
+		path: `/ui-api/repos/{org}/{repo}${path ?? endpoint.path.slice(3)}`
+	};
+}
+const boundedText = (description) => ({
+	schema: z.string().max(256).optional(),
+	description,
+	invalid: {
+		code: "bad_request",
+		message: () => "filter is longer than 256 characters"
+	}
+});
+const pageQuery = (max) => ({
+	cursor: {
+		schema: z.string().max(LIMITS.maxPageCursorLength).optional(),
+		description: "Opaque next_cursor from this list with the same filters.",
+		invalid: {
+			code: "bad_request",
+			message: () => "invalid cursor"
+		}
+	},
+	limit: {
+		schema: z.string().regex(/^[1-9][0-9]{0,2}$/).transform(Number).pipe(z.number().max(max)).optional(),
+		description: `Maximum page size (1 to ${max}).`,
+		invalid: {
+			code: "bad_limit",
+			message: () => `limit must be 1 to ${max}`
+		}
+	}
+});
+const buildCollection = {
+	...buildsList,
+	query: {
+		...pageQuery(100),
+		suite: boundedText("Only this suite."),
+		branch: boundedText("Only this branch."),
+		status: {
+			schema: BuildSchema.shape.status.optional(),
+			description: "Only this build status.",
+			invalid: {
+				code: "bad_request",
+				message: () => "invalid build status"
+			}
+		}
+	},
+	response: z.object({
+		items: BuildListSchema,
+		next_cursor: z.string().nullable()
+	}),
+	errors: ["bad_request", "bad_limit"]
+};
+const pullCollection = {
+	...pullsList,
+	path: "/v1/pull-requests",
+	summary: "Pull requests with builds in newest-build order. Search by public PR number and branch.",
+	query: {
+		...pageQuery(50),
+		q: boundedText("Search public PR number or branch.")
+	},
+	response: z.object({
+		items: z.array(PullViewSchema),
+		next_cursor: z.string().nullable()
+	}),
+	errors: ["bad_request", "bad_limit"]
+};
+const screenshotQuery = buildsScreenshots.query;
+const screenshotCollection = {
+	...buildsScreenshots,
+	summary: "A bounded page of screenshots with decisions and authenticated image references.",
+	query: screenshotQuery,
+	response: RepositoryScreenshotPageSchema,
+	errors: ["stale_review", "bad_request"]
+};
+const reviewApply = {
+	...buildsReview,
+	path: "/v1/builds/{id}/review-decisions/apply",
+	summary: "Apply a review batch using the original screenshot renders, revision, decision snapshot and operation ID.",
+	body: ApplyReviewRequestSchema,
+	response: ApplyReviewResultSchema
+};
 const annotations = {
 	path: "/v1/repos/{org}/{repo}/builds/{id}/annotations",
 	access: "session",
@@ -2738,6 +2841,14 @@ const annotations = {
 		"wrong_object",
 		"forbidden"
 	]
+};
+const discussionThread = {
+	schema: z.uuid(),
+	description: "The discussion thread ID.",
+	invalid: {
+		code: "not_found",
+		message: () => "No such discussion thread."
+	}
 };
 const annotationUpdate = {
 	...annotations,
@@ -2770,10 +2881,173 @@ const signInOrganizations = {
 	]
 };
 const currentEndpoints = {
-	"repos.builds.summary": {
-		id: "repos.builds.summary",
+	"repos.builds.page": inRepository(buildCollection, "repos.builds.page"),
+	"ui.builds.page": inBrowserRepository(buildCollection, "ui.builds.page"),
+	"repos.pulls.page": inRepository(pullCollection, "repos.pulls.page"),
+	"ui.pulls.page": {
+		...inBrowserRepository(pullCollection, "ui.pulls.page"),
+		summary: "Search pull requests by number, title, branch or state in the signed-in repository.",
+		query: {
+			...pullCollection.query,
+			state: pullsSearch.query.state
+		}
+	},
+	"repos.pulls.detail": inRepository({
+		...pullsGet,
+		path: "/v1/pull-requests/{pr}"
+	}, "repos.pulls.detail"),
+	"ui.pulls.detail": inBrowserRepository(pullsGet, "ui.pulls.detail", "/pull-requests/{pr}"),
+	"ui.builds.get": inBrowserRepository({
+		...buildsGet,
+		oidc: void 0
+	}, "ui.builds.get"),
+	"ui.baselines.list": inBrowserRepository(baselinesList, "ui.baselines.list"),
+	"ui.suites.list": inBrowserRepository(suiteCollection, "ui.suites.list"),
+	"ui.builds.test-history": {
+		...inBrowserRepository(buildsTests, "ui.builds.test-history", "/builds/{id}/test-history"),
+		query: pageQuery(200),
+		response: z.object({
+			items: TestListSchema,
+			next_cursor: z.string().nullable()
+		}),
+		errors: [
+			"results_not_ready",
+			"bad_request",
+			"bad_limit"
+		]
+	},
+	"repos.builds.screenshot-page": inRepository(screenshotCollection, "repos.builds.screenshot-page"),
+	"ui.builds.screenshot-page": inBrowserRepository(screenshotCollection, "ui.builds.screenshot-page"),
+	"ui.builds.image": inBrowserRepository(buildsImage, "ui.builds.image"),
+	"ui.builds.preloaded-image": inBrowserRepository(buildsImage, "ui.builds.preloaded-image", "/builds/{id}/preloaded-images/{sha256}"),
+	"ui.builds.review-catalog": {
+		...inBrowserRepository(screenshotCollection, "ui.builds.review-catalog", "/builds/{id}/review-catalog"),
+		response: ReviewCatalogPageSchema,
+		errors: [
+			"results_not_ready",
+			"bad_request",
+			"stale_review"
+		]
+	},
+	"ui.builds.review-decisions": {
+		...inBrowserRepository(screenshotCollection, "ui.builds.review-decisions", "/builds/{id}/review-decisions"),
+		response: ReviewDecisionPageSchema,
+		errors: [
+			"results_not_ready",
+			"bad_request",
+			"stale_review"
+		]
+	},
+	"ui.builds.image-references": {
+		...inBrowserRepository(screenshotCollection, "ui.builds.image-references", "/builds/{id}/image-references/resolve"),
+		method: "POST",
+		summary: "Resolve authenticated images and geometry for visible screenshots.",
+		body: ImageLinksRequestSchema,
+		response: ImageLinksSchema,
+		errors: ["results_not_ready", "screenshot_not_found"]
+	},
+	"repos.review.apply": inRepository(reviewApply, "repos.review.apply"),
+	"ui.review.apply": {
+		...inBrowserRepository(reviewApply, "ui.review.apply"),
+		permission: {
+			name: "reviews:decide",
+			browserOnly: true
+		},
+		body: BrowserApplyReviewRequestSchema,
+		errors: [
+			...reviewApply.errors,
+			"session_changed",
+			"repository_not_found",
+			"repository_disabled",
+			"auth_unavailable",
+			"wrong_object"
+		]
+	},
+	"ui.discussions.summary": {
+		...annotations,
+		id: "ui.discussions.summary",
 		method: "GET",
-		path: "/v1/repos/{org}/{repo}/builds/{id}/summary",
+		permission: readComments,
+		path: "/ui-api/repos/{org}/{repo}/builds/{id}/discussion-summary",
+		query: void 0,
+		summary: "Screenshot discussion counts and first open thread.",
+		response: AnnotationSummariesSchema,
+		errors: [...annotations.errors, "build_not_found"]
+	},
+	"ui.discussions.list": {
+		...annotations,
+		id: "ui.discussions.list",
+		method: "GET",
+		permission: readComments,
+		path: "/ui-api/repos/{org}/{repo}/builds/{id}/discussion-threads",
+		summary: "List discussion threads on one screenshot."
+	},
+	"ui.discussions.start": {
+		...annotationUpdate,
+		id: "ui.discussions.start",
+		path: "/ui-api/repos/{org}/{repo}/builds/{id}/discussion-threads",
+		summary: "Start a whole-screenshot or region discussion, acting as the expected account.",
+		body: StartDiscussionSchema,
+		errors: [
+			...annotationUpdate.errors,
+			"session_changed",
+			"annotation_unavailable"
+		]
+	},
+	"ui.discussions.reply": {
+		...annotationUpdate,
+		id: "ui.discussions.reply",
+		path: "/ui-api/repos/{org}/{repo}/builds/{id}/discussion-threads/{thread}/replies",
+		params: {
+			...annotationUpdate.params,
+			thread: discussionThread
+		},
+		summary: "Reply once to a thread as the expected account.",
+		body: ReplyDiscussionSchema,
+		errors: [...annotationUpdate.errors, "session_changed"]
+	},
+	"ui.discussions.resolve": {
+		...annotationUpdate,
+		id: "ui.discussions.resolve",
+		method: "PATCH",
+		path: "/ui-api/repos/{org}/{repo}/builds/{id}/discussion-threads/{thread}",
+		params: {
+			...annotationUpdate.params,
+			thread: discussionThread
+		},
+		summary: "Set a discussion's resolved state as the expected account.",
+		body: ResolveDiscussionSchema,
+		errors: [...annotationUpdate.errors, "session_changed"]
+	},
+	"ui.settings.ai.get": inBrowserRepository(repositoryAiSettingsGet, "ui.settings.ai.get"),
+	"ui.settings.ai.put": inBrowserRepository(repositoryAiSettingsPut, "ui.settings.ai.put"),
+	"ui.settings.checks.get": inBrowserRepository(repositoryCheckSettingsGet, "ui.settings.checks.get", "/settings/github-checks"),
+	"ui.settings.checks.put": inBrowserRepository(repositoryCheckSettingsPut, "ui.settings.checks.put", "/settings/github-checks"),
+	"ui.settings.fork-previews.get": inBrowserRepository(forkPreviewSettingsGet, "ui.settings.fork-previews.get"),
+	"ui.settings.fork-previews.put": inBrowserRepository(forkPreviewSettingsPut, "ui.settings.fork-previews.put"),
+	"ui.settings.agent-reviews.get": {
+		...inBrowserRepository(suiteCollection, "ui.settings.agent-reviews.get", "/settings/agent-reviews"),
+		response: RepositoryAgentReviewsSchema,
+		summary: "The repository-wide agent review policy."
+	},
+	"ui.settings.agent-reviews.put": inBrowserRepository(repositoryAgentReviewsPut, "ui.settings.agent-reviews.put", "/settings/agent-reviews"),
+	"ui.suites.settings.get": inBrowserRepository({
+		...suitesSettingsGet,
+		response: SuiteSettingsSchema
+	}, "ui.suites.settings.get"),
+	"ui.suites.settings.patch": inBrowserRepository({
+		...suitesSettingsPut,
+		method: "PATCH"
+	}, "ui.suites.settings.patch"),
+	"repos.builds.screenshot-render": inRepository({
+		...buildsRender,
+		path: "/v1/builds/{id}/screenshot-render"
+	}, "repos.builds.screenshot-render"),
+	"repos.mcp.build-summary": {
+		id: "repos.mcp.build-summary",
+		internal: true,
+		method: "GET",
+		path: "/v1/repos/{org}/{repo}/builds/{id}/mcp/summary",
 		access: "credential",
 		permission: readBuilds,
 		params: {
@@ -2792,43 +3066,6 @@ const currentEndpoints = {
 		response: BuildSummarySchema,
 		status: [200],
 		errors: ["results_not_ready", "build_not_found"]
-	},
-	"repos.annotations.summary": {
-		id: "repos.annotations.summary",
-		method: "GET",
-		path: `${annotations.path}/summary`,
-		access: annotations.access,
-		permission: readComments,
-		params: annotations.params,
-		summary: "Open and total thread counts by screenshot, with the thread id for single discussions. Signed-in repository members only.",
-		response: AnnotationSummariesSchema,
-		status: annotations.status,
-		errors: [...annotations.errors, "build_not_found"]
-	},
-	"repos.annotations.list": {
-		...annotations,
-		id: "repos.annotations.list",
-		permission: readComments,
-		method: "GET",
-		summary: "Discussion threads on one screenshot. Signed-in repository members only."
-	},
-	"repos.annotations.update": {
-		...annotationUpdate,
-		id: "repos.annotations.update",
-		summary: "Pin a comment, reply, resolve or reopen a thread. Reuse the comment id when retrying.",
-		body: AnnotationActionSchema
-	},
-	"repos.annotations.session-update": {
-		...annotationUpdate,
-		id: "repos.annotations.session-update",
-		path: "/v1/repos/{org}/{repo}/builds/{id}/session/annotations",
-		summary: "Save a browser comment only if the signed-in user matches if_reviewer. A new thread may omit its location.",
-		body: SessionAnnotationActionSchema,
-		errors: [
-			...annotationUpdate.errors,
-			"session_changed",
-			"annotation_unavailable"
-		]
 	},
 	"health.get": {
 		id: "health.get",
@@ -2880,7 +3117,6 @@ const currentEndpoints = {
 			"request_rate_limited"
 		]
 	},
-	"builds.list": buildsList,
 	"ingest.builds.status": {
 		id: "ingest.builds.status",
 		method: "GET",
@@ -2906,117 +3142,33 @@ const currentEndpoints = {
 	},
 	"builds.get": {
 		...buildsGet,
-		summary: "One build for older clients. GitHub Actions OIDC can poll its own pull request or ref.",
+		internal: true,
+		summary: "One build for older upload clients. GitHub Actions OIDC can poll its own pull request or ref.",
 		oidc: true
 	},
-	"builds.results": buildsResults,
-	"builds.tests": buildsTests,
-	"builds.screenshots": buildsScreenshots,
-	"builds.image": buildsImage,
-	"images.preload": {
-		...buildsImage,
-		id: "images.preload",
-		path: "/v1/preload/{org}/{repo}/builds/{id}/images/{sha256}",
-		summary: "Read a published PNG without refreshing or clearing the browser session.",
-		params: {
-			...repositoryParams,
-			...buildsImage.params
-		}
+	"legacy.ingest.results": {
+		...buildsResults,
+		id: "legacy.ingest.results",
+		internal: true
 	},
-	"builds.review": buildsReview,
-	"builds.review-if-current": {
-		...buildsReview,
-		id: "builds.review-if-current",
-		path: "/v1/builds/{id}/review-if-current",
-		summary: "Save decisions only if both the review revision and the decision snapshot from the screenshot page still match. Use both values returned by the write for the next batch.",
-		body: SnapshotReviewRequestSchema,
-		response: SessionReviewResultSchema
+	"legacy.ingest.screenshots": {
+		...buildsScreenshots,
+		id: "legacy.ingest.screenshots",
+		summary: "Screenshot page for installed upload clients, with authenticated image references.",
+		internal: true,
+		errors: [
+			"bad_request",
+			"stale_review",
+			"repository_not_found"
+		]
 	},
 	"session.get": sessionGet,
-	"pulls.list": pullsList,
-	"pulls.search": pullsSearch,
-	"pulls.get": pullsGet,
-	"repos.builds.list": inRepository(buildsList, "repos.builds.list"),
 	"repos.builds.get": inRepository(buildsGet, "repos.builds.get"),
-	"repos.builds.results": inRepository(buildsResults, "repos.builds.results"),
-	"repos.builds.tests": inRepository(buildsTests, "repos.builds.tests"),
-	"repos.builds.screenshots": inRepository(buildsScreenshots, "repos.builds.screenshots"),
 	"repos.builds.image": inRepository(buildsImage, "repos.builds.image"),
-	"repos.builds.review-catalog": {
-		...inRepository(buildsScreenshots, "repos.builds.review-catalog"),
-		path: "/v1/repos/{org}/{repo}/builds/{id}/review-catalog",
-		summary: "Review metadata and a separate decision snapshot for one page, without signed image URLs.",
-		response: ReviewCatalogPageSchema,
-		errors: ["results_not_ready"]
-	},
-	"repos.builds.review-decisions": {
-		...inRepository(buildsScreenshots, "repos.builds.review-decisions"),
-		path: "/v1/repos/{org}/{repo}/builds/{id}/review-decisions",
-		summary: "Refresh current decisions for a page of a previously loaded review catalog.",
-		response: ReviewDecisionPageSchema,
-		errors: ["results_not_ready"]
-	},
-	"repos.builds.image-urls": {
-		id: "repos.builds.image-urls",
+	"ui.builds.github.replay": {
+		id: "ui.builds.github.replay",
 		method: "POST",
-		path: "/v1/repos/{org}/{repo}/builds/{id}/image-urls",
-		summary: "Renew signed image URLs for a visible window of screenshot names. Returns each requested name once.",
-		access: "credential",
-		permission: readBuilds,
-		params: {
-			...repositoryParams,
-			id: buildId$1
-		},
-		body: ImageRenewalRequestSchema,
-		response: ImageRenewalSchema,
-		status: [200],
-		errors: [
-			"results_not_ready",
-			"screenshot_not_found",
-			"images_unavailable"
-		]
-	},
-	"repos.builds.image-links": {
-		id: "repos.builds.image-links",
-		method: "POST",
-		path: "/v1/repos/{org}/{repo}/builds/{id}/image-links",
-		summary: "Authenticated image links for a visible window of screenshots.",
-		access: "credential",
-		permission: readBuilds,
-		params: {
-			...repositoryParams,
-			id: buildId$1
-		},
-		body: ImageLinksRequestSchema,
-		response: ImageLinksSchema,
-		status: [200],
-		errors: ["results_not_ready", "screenshot_not_found"]
-	},
-	"repos.builds.review": inRepository(buildsReview, "repos.builds.review"),
-	"repos.builds.session-review": {
-		...inRepository(buildsReview, "repos.builds.session-review"),
-		path: "/v1/repos/{org}/{repo}/builds/{id}/session/review",
-		summary: "Save a browser review only if the signed-in user matches if_reviewer (user:<id>) and both if_review_revision and if_decision_snapshot are current. An empty batch advances only the revision. Supply a fresh operation_id (UUID) for each batch to verify a lost response via last_operation_id on a fresh decision read. A repeated write at a consumed revision is stale.",
-		access: "session",
-		permission: {
-			name: "reviews:decide",
-			browserOnly: true
-		},
-		body: SessionReviewRequestSchema,
-		response: SessionReviewResultSchema,
-		errors: [
-			...buildsReview.errors,
-			"session_changed",
-			"repository_not_found",
-			"repository_disabled",
-			"auth_unavailable",
-			"wrong_object"
-		]
-	},
-	"repos.builds.github.replay": {
-		id: "repos.builds.github.replay",
-		method: "POST",
-		path: "/v1/repos/{org}/{repo}/builds/{id}/github/replay",
+		path: "/ui-api/repos/{org}/{repo}/builds/{id}/github-publication/replay",
 		summary: "Queue parked GitHub updates for a build as an owner or admin signed in from the browser.",
 		access: "session",
 		permission: {
@@ -3037,12 +3189,11 @@ const currentEndpoints = {
 			"github_unavailable"
 		]
 	},
-	"builds.render": buildsRender,
-	"repos.builds.render": inRepository(buildsRender, "repos.builds.render"),
-	"repos.builds.render-comparison": {
-		id: "repos.builds.render-comparison",
+	"repos.mcp.render-comparison": {
+		id: "repos.mcp.render-comparison",
+		internal: true,
 		method: "GET",
-		path: "/v1/repos/{org}/{repo}/builds/{id}/render-comparison",
+		path: "/v1/repos/{org}/{repo}/builds/{id}/mcp/render-comparison",
 		summary: "Render the available before, after and mask images of one screenshot. Missing layers are reported separately.",
 		access: "credential",
 		permission: readBuilds,
@@ -3074,10 +3225,6 @@ const currentEndpoints = {
 		summary: "The signed-in person's access to the named repository.",
 		params: repositoryParams
 	},
-	"repos.pulls.list": inRepository(pullsList, "repos.pulls.list"),
-	"repos.pulls.search": inRepository(pullsSearch, "repos.pulls.search"),
-	"repos.pulls.get": inRepository(pullsGet, "repos.pulls.get"),
-	"baselines.list": baselinesList,
 	"repos.baselines.list": inRepository(baselinesList, "repos.baselines.list"),
 	"shards.register": {
 		id: "shards.register",
@@ -3381,24 +3528,7 @@ const currentEndpoints = {
 	"orgs.api-keys.revoke": orgsApiKeysRevoke,
 	"orgs.sso.portal": orgsSsoPortal,
 	"orgs.billing.auto-top-up": orgsBillingAutoTopUp,
-	"suites.list": suitesList,
-	"repos.suites.list": inRepository(suitesList, "repos.suites.list"),
-	"suites.agentReviews.put": repositoryAgentReviewsPut,
-	"repos.suites.agentReviews.put": inRepository(repositoryAgentReviewsPut, "repos.suites.agentReviews.put"),
-	"repos.repository.aiSettings.get": inRepository(repositoryAiSettingsGet, "repos.repository.aiSettings.get"),
-	"repos.repository.aiSettings.put": inRepository(repositoryAiSettingsPut, "repos.repository.aiSettings.put"),
-	"repository.checkSettings.get": repositoryCheckSettingsGet,
-	"repos.repository.checkSettings.get": inRepository(repositoryCheckSettingsGet, "repos.repository.checkSettings.get"),
-	"repository.checkSettings.put": repositoryCheckSettingsPut,
-	"repos.repository.checkSettings.put": inRepository(repositoryCheckSettingsPut, "repos.repository.checkSettings.put"),
-	"repository.forkPreviews.get": forkPreviewSettingsGet,
-	"repos.repository.forkPreviews.get": inRepository(forkPreviewSettingsGet, "repos.repository.forkPreviews.get"),
-	"repository.forkPreviews.put": forkPreviewSettingsPut,
-	"repos.repository.forkPreviews.put": inRepository(forkPreviewSettingsPut, "repos.repository.forkPreviews.put"),
-	"suites.settings.get": suitesSettingsGet,
-	"repos.suites.settings.get": inRepository(suitesSettingsGet, "repos.suites.settings.get"),
-	"suites.settings.put": suitesSettingsPut,
-	"repos.suites.settings.put": inRepository(suitesSettingsPut, "repos.suites.settings.put"),
+	"repos.suites.list": inRepository(suiteCollection, "repos.suites.list"),
 	"dev.repositories.create": {
 		id: "dev.repositories.create",
 		method: "POST",
@@ -3970,10 +4100,6 @@ const EMPTY_PACK_BODY = /* @__PURE__ */ new Uint8Array(0);
 const REPLAYABLE_WRITES = /* @__PURE__ */ new Set([
 	"shards.register",
 	"shards.finalize",
-	"suites.agentReviews.put",
-	"repos.suites.agentReviews.put",
-	"suites.settings.put",
-	"repos.suites.settings.put",
 	"dev.suites.settings.put",
 	"dev.usage.put"
 ]);
@@ -4059,6 +4185,7 @@ var ApiClient = class {
 	retry;
 	access;
 	sdk;
+	credential;
 	constructor(options) {
 		this.baseUrl = options.baseUrl.replace(/\/+$/, "");
 		this.token = options.token;
@@ -4072,7 +4199,7 @@ var ApiClient = class {
 	}
 	/**
 	* Call any endpoint by its id in `@visualtests/shared`'s `endpoints`, typed by its definition:
-	* `client.call("builds.get", { params: { id } })`. The named methods below are shorthands.
+	* `client.call("repos.builds.get", { params: { org, repo, id } })`. The named methods below are shorthands.
 	*/
 	call(id, ...[input]) {
 		return this.execute(id, input);
@@ -4110,8 +4237,13 @@ var ApiClient = class {
 			shard
 		} });
 	}
-	getBuild(buildId, wait) {
-		return this.execute("builds.get", { params: { id: buildId } }, wait);
+	/** The credential context is fixed for a CLI invocation. A failed read may be retried. */
+	session() {
+		if (!this.credential) this.credential = this.call("session.get").catch((error) => {
+			this.credential = void 0;
+			throw error;
+		});
+		return this.credential;
 	}
 	ingestStatus(buildId, { wait, evidence } = {}) {
 		return this.execute("ingest.builds.status", {
@@ -4119,26 +4251,88 @@ var ApiClient = class {
 			query: { evidence }
 		}, wait);
 	}
-	results(buildId) {
-		return this.call("builds.results", { params: { id: buildId } });
+	async repository() {
+		const { org, repo } = await this.session();
+		return {
+			org: org.slug,
+			repo: repo.slug
+		};
 	}
-	/** One page of a build's screenshots, with decisions and image links (review scope). */
-	screenshots(buildId, query = {}) {
-		return this.call("builds.screenshots", {
-			params: { id: buildId },
+	async listBuilds(query = {}) {
+		return (await this.call("repos.builds.page", {
+			params: await this.repository(),
+			query
+		})).items;
+	}
+	async getBuild(buildId, wait) {
+		const repository = wait ? await within(wait, wait.at, new DOMException("Request deadline exceeded", "TimeoutError"), () => this.repository()) : await this.repository();
+		return this.execute("repos.builds.get", { params: {
+			...repository,
+			id: buildId
+		} }, wait);
+	}
+	/** One bounded page of a build's screenshots, with decisions and authenticated image references. */
+	async screenshots(buildId, query = {}) {
+		const { items, ...page } = await this.call("repos.builds.screenshot-page", {
+			params: {
+				...await this.repository(),
+				id: buildId
+			},
 			query
 		});
+		return {
+			...page,
+			entries: items,
+			urls_expire_at: null,
+			image_access: "authenticated"
+		};
 	}
-	/** Approve, reject or clear (null) decisions on a build's changes (review scope). */
-	review(buildId, decisions) {
-		return this.call("builds.review", {
-			params: { id: buildId },
-			body: { decisions: [...decisions] }
+	/** A consistent full walk for fixture tooling that needs every screenshot. */
+	async screenshotCatalog(buildId, query = {}) {
+		const entries = [];
+		let cursor;
+		let observed;
+		for (;;) {
+			const page = await this.screenshots(buildId, {
+				...query,
+				cursor
+			});
+			if (!page.ready) {
+				if (observed) throw new Error("The screenshot catalog changed while paging.");
+				return page;
+			}
+			if (page.build.id !== buildId || !page.decision_snapshot || observed && (page.build.review_revision !== observed.revision || page.decision_snapshot !== observed.snapshot)) throw new Error("The screenshot catalog changed while paging.");
+			observed = {
+				revision: page.build.review_revision,
+				snapshot: page.decision_snapshot
+			};
+			entries.push(...page.entries);
+			if (page.next_cursor === null) {
+				if (entries.length !== page.total) throw new Error("The screenshot catalog changed while paging.");
+				return {
+					...page,
+					entries
+				};
+			}
+			if (page.next_cursor === cursor || entries.length >= page.total) throw new Error("The screenshot catalog cursor did not advance.");
+			cursor = page.next_cursor;
+		}
+	}
+	/** Approve, reject or clear using the exact observed snapshot and stable operation ID. */
+	async review(buildId, body) {
+		return this.call("repos.review.apply", {
+			params: {
+				...await this.repository(),
+				id: buildId
+			},
+			body
 		});
 	}
-	/** A pull request's latest build per suite and its review progress (review scope). */
-	pull(pr) {
-		return this.call("pulls.get", { params: { pr } });
+	async pull(pr) {
+		return this.call("repos.pulls.detail", { params: {
+			...await this.repository(),
+			pr
+		} });
 	}
 	async request(path, { method, headers: contractHeaders, body }, repeatable, deadline, stream, responseContentType) {
 		const headers = {
@@ -6478,7 +6672,7 @@ function buildId(value) {
 }
 function pullTarget(target) {
 	const match = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/(\d+)\/?$/i.exec(target);
-	const number = endpoints["pulls.get"].params.pr.schema.safeParse(match?.[2] ?? target);
+	const number = endpoints["repos.pulls.detail"].params.pr.schema.safeParse(match?.[2] ?? target);
 	if (!number.success) throw new Error("Expected a positive PR number or GitHub pull request URL.");
 	return {
 		pr: number.data,
@@ -6488,11 +6682,10 @@ function pullTarget(target) {
 async function readPull(client, target, expected, required) {
 	if (expected !== void 0 && !CommitShaSchema.safeParse(expected).success) throw new Error("Pass the full PR head SHA with --commit.");
 	if (!required.every((name) => SuiteSchema.safeParse(name).success)) throw new Error("Invalid --expect-suite name.");
-	const [response, identity] = await Promise.all([client.pull(target.pr), client.call("session.get")]);
-	const pull = PullViewSchema.parse(response);
-	const session = SessionViewSchema.parse(identity);
-	if (pull.pr !== target.pr) throw new Error("The service returned a different pull request.");
+	const session = SessionViewSchema.parse(await client.session());
 	if (target.repository && target.repository.toLowerCase() !== session.repo.full_name.toLowerCase()) throw new Error("PR URL and VISUALTESTS_TOKEN belong to different repositories.");
+	const pull = PullViewSchema.parse(await client.pull(target.pr));
+	if (pull.pr !== target.pr) throw new Error("The service returned a different pull request.");
 	return {
 		pull,
 		session
@@ -6505,10 +6698,7 @@ function screenshotPage(id, response) {
 	return page;
 }
 async function getShot(client, id, name) {
-	const page = screenshotPage(id, await client.screenshots(id, {
-		name,
-		image_access: "authenticated"
-	}));
+	const page = screenshotPage(id, await client.screenshots(id, { name }));
 	if (!page.ready) throw new Error("Build results are not ready. Check review pr and try again.");
 	const shot = page.entries.find((entry) => entry.name === name);
 	if (!shot) throw new Error("No screenshot with this name in the build.");
@@ -6523,8 +6713,11 @@ function defaultLayer(shot) {
 }
 async function render(client, id, shot, layer, rect, maxEdge) {
 	const { name } = shot;
-	const { data, ...image } = RenderSchema.parse(await client.call("builds.render", {
-		params: { id },
+	const { data, ...image } = RenderSchema.parse(await client.call("repos.builds.screenshot-render", {
+		params: {
+			...await client.repository(),
+			id
+		},
 		query: {
 			name,
 			view: layer,
@@ -6544,11 +6737,12 @@ async function render(client, id, shot, layer, rect, maxEdge) {
 }
 async function saveReview(client, build_id, body) {
 	const { if_review_revision, decisions } = body;
-	const result = endpoints["builds.review-if-current"].response.parse(await client.call("builds.review-if-current", {
-		params: { id: build_id },
-		body
+	const operation_id = crypto.randomUUID();
+	const result = endpoints["repos.review.apply"].response.parse(await client.review(build_id, {
+		...body,
+		operation_id
 	}));
-	if (result.build.id !== build_id || result.build.review_revision !== if_review_revision + 1 || result.decisions.length !== decisions.length || !decisions.every(({ name, decision }) => result.decisions.some((d) => d.name === name && d.decision === decision))) throw new Error("Could not confirm the recorded decisions. Read the current review before trying again.");
+	if (result.build.id !== build_id || result.operation_id !== operation_id || result.build.review_revision !== if_review_revision + 1 || result.decisions.length !== decisions.length || !decisions.every(({ name, decision }) => result.decisions.some((d) => d.name === name && d.decision === decision))) throw new Error("Could not confirm the recorded decisions. Read the current review before trying again.");
 	return {
 		build: buildInfo(result.build),
 		decisions: result.decisions,
@@ -6871,7 +7065,6 @@ async function entries(client, build) {
 	do {
 		const page = screenshotPage(build.id, await client.screenshots(build.id, {
 			changed_only: true,
-			image_access: "authenticated",
 			cursor
 		}));
 		if (!page.ready || !page.decision_snapshot && page.next_cursor !== null || items.length > 0 && page.decision_snapshot !== snapshot || page.build.pr !== build.pr || page.build.suite !== build.suite || page.build.commit !== build.commit || page.build.head_sha !== build.head_sha || page.build.reference_build_id !== build.reference_build_id || page.total !== count || (page.build.review_revision ?? 0) !== (build.review_revision ?? 0) || !page.entries.length || items.length + page.entries.length > count) throw new Error(`Review changed while reading ${build.suite}. Run the command again.`);
@@ -7409,13 +7602,12 @@ async function changes(target, args, deps) {
 			"needs-review": { type: "boolean" }
 		}
 	});
-	const limit = endpoints["builds.screenshots"].query.limit.schema.safeParse(values.limit);
+	const limit = endpoints["repos.builds.screenshot-page"].query.limit.schema.safeParse(values.limit);
 	if (!limit.success || !limit.data || limit.data > 50) throw new Error("--limit must be 1 to 50.");
 	const id = buildId(target);
 	const page = screenshotPage(id, await connect(values.api, deps).screenshots(id, {
 		changed_only: true,
 		include_regions: true,
-		image_access: "authenticated",
 		limit: limit.data,
 		cursor: values.cursor
 	}));
@@ -7441,7 +7633,7 @@ async function view(target, args, deps, warnings) {
 		}
 	});
 	const id = buildId(target);
-	const query = endpoints["builds.render"].query;
+	const query = endpoints["repos.builds.screenshot-render"].query;
 	const name = query.name.schema.safeParse(values.name);
 	if (!name.success || !values.out?.endsWith(".png")) throw new Error("Pass --name and --out <new.png>.");
 	const rect = query.rect.schema.safeParse(values.rect);
@@ -7808,7 +8000,8 @@ function titleOf(fixture, pr) {
 }
 /** A reviewer's first decisions on a build's changes, in name order: approvals, then rejections. */
 async function review(client, view, plan) {
-	const { entries } = await client.results(view.id);
+	const { build, entries, decision_snapshot } = await client.screenshotCatalog(view.id, { changed_only: true });
+	if (!decision_snapshot) throw new Error("No decision snapshot for the fixture build.");
 	const changes = entries.filter((entry) => entry.status !== "unchanged");
 	const decide = (decision) => (entry) => ({
 		name: entry.name,
@@ -7817,7 +8010,12 @@ async function review(client, view, plan) {
 		...decision === "rejected" ? { reason: "The spacing is off" } : {}
 	});
 	const decisions = [...changes.slice(0, plan.approve).map(decide("approved")), ...changes.slice(plan.approve, plan.approve + plan.reject).map(decide("rejected"))];
-	return (await client.review(view.id, decisions)).build;
+	return (await client.review(view.id, {
+		decisions,
+		operation_id: crypto.randomUUID(),
+		if_review_revision: build.review_revision ?? 0,
+		if_decision_snapshot: decision_snapshot
+	})).build;
 }
 /** The seed's tokens and builds, for a person at a terminal. */
 function formatSeedReport(report, elapsedMs) {
@@ -7833,7 +8031,7 @@ function formatSeedReport(report, elapsedMs) {
 			lines.push(`  #${String(build.number).padEnd(3)} ${build.suite.padEnd(11)} ${where.padEnd(10)} ${build.status.padEnd(18)} ${changed}~ ${added}+ ${removed}- ${unchanged}=  ${title}`, `       ${repository.review_url}/builds/${build.id}`);
 		}
 	}
-	lines.push("", "Open a link and sign in with your account (the user `dev` owns every organization here). The token is for the API.", "", "Try:", `  curl -s -H "authorization: Bearer $VISUALTESTS_TOKEN" ${report.api}/v1/builds | jq '.[0]'`, `  curl -s -H "authorization: Bearer $VISUALTESTS_TOKEN" ${report.api}/v1/builds/<id>/results | jq '.entries[0]'`);
+	lines.push("", "Open a link and sign in with your account (the user `dev` owns every organization here). The token is for the API.", "", "Try:", `  curl -s -H "authorization: Bearer $VISUALTESTS_TOKEN" "${report.api}/v1/repos/<org>/<repo>/builds" | jq '.items[0]'`, `  curl -s -H "authorization: Bearer $VISUALTESTS_TOKEN" "${report.api}/v1/repos/<org>/<repo>/builds/<id>/screenshots" | jq '.items[0]'`);
 	if (surprises.length) {
 		lines.push("", "Unexpected statuses (the service or the dataset changed):");
 		for (const { key, build, expected } of surprises) lines.push(`  ${key}: ${build.status}, expected ${expected}`);
@@ -8493,12 +8691,17 @@ async function demoAncestors(client, out) {
 	};
 	const commits = /* @__PURE__ */ new Set();
 	const ids = /* @__PURE__ */ new Set();
+	const params = await client.repository();
+	let cursor;
 	let before;
 	for (let page = 0; page < DEMO_BASELINE_PAGES; page++) {
-		const builds = await client.call("builds.list", { query: {
-			...history,
-			before
-		} });
+		const { items: builds, next_cursor } = await client.call("repos.builds.page", {
+			params,
+			query: {
+				...history,
+				cursor
+			}
+		});
 		for (const build of builds) {
 			if (!Number.isSafeInteger(build.number) || build.number < 1 || before !== void 0 && build.number >= before) throw new Error("Demo history must have strictly decreasing positive build numbers.");
 			before = build.number;
@@ -8516,10 +8719,12 @@ async function demoAncestors(client, out) {
 				};
 			}
 		}
-		if (builds.length < history.limit || before === 1) return {
+		if (!next_cursor || before === 1) return {
 			commits,
 			ids
 		};
+		if (next_cursor === cursor) throw new Error("Demo history cursor did not advance.");
+		cursor = next_cursor;
 	}
 	out(`Stopped searching demo history at ${history.limit * DEMO_BASELINE_PAGES} builds. Older builds may exist.`);
 	return {
